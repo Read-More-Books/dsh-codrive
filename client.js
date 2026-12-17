@@ -1,0 +1,2474 @@
+// Co-drive browser entry. Plain browser JS — React comes from the DSH module table.
+window.__ModuleLoader__.load({
+  id: 'dsh-codrive',
+  factory(require) {
+    const React = require('react');
+    const h = React.createElement;
+    const { useState, useEffect, useCallback, useRef } = React;
+
+    const KIND_ORDER = ['constraint', 'decision', 'contract', 'artifact', 'note'];
+    const KIND_FALLBACK = {
+      constraint: '硬约束',
+      decision: '已定决策',
+      contract: '接口契约',
+      artifact: '产物索引',
+      note: '备注',
+    };
+    const KIND_COPY = {
+      constraint: { hint: '不可违背的边界：范围、预算、兼容性、验收口径…', placeholder: '例如：只改 dsh-codrive 目录，不动全局 profile' },
+      decision: { hint: '已经拍板的选择，避免其他成员重复讨论或走回头路', placeholder: '例如：数据放 <DSH_HOME>/state/codrive，不放进仓库' },
+      contract: { hint: '跨成员约定的接口、字段、错误码或命名', placeholder: '例如：POST /codrive/api/state → { ok, state }' },
+      artifact: { hint: '关键文件、路径或交付物在哪，方便别人直接接手', placeholder: '例如：lib/core.js — 状态存储与校验' },
+      note: { hint: '背景、风险提示、待观察事项（不进入系统提示简报）', placeholder: '例如：Windows 下路径比较忽略大小写' },
+    };
+    const RISK_LABEL = { low: '低风险', medium: '中风险', high: '高风险' };
+
+    // Drafts live outside Panel so Escape / closing the drawer never discards
+    // unfinished typing. They are keyed by session id and never cross sessions.
+    const DRAFTS = new Map();
+    const LAST_TAB = new Map();
+    const TAB_KEY = 'codrive.activeTab.v1';
+    const COMPACT_KEY = 'codrive.compact.v1';
+    function readTab(sessionId) {
+      try { return window.localStorage.getItem(`${TAB_KEY}:${sessionId}`) || LAST_TAB.get(sessionId) || 'flow'; } catch { return LAST_TAB.get(sessionId) || 'flow'; }
+    }
+    function rememberTab(sessionId, tab) {
+      LAST_TAB.set(sessionId, tab);
+      try { window.localStorage.setItem(`${TAB_KEY}:${sessionId}`, tab); } catch { /* storage may be disabled */ }
+    }
+    function readStoredFlag(key) { try { return window.localStorage.getItem(key) === '1'; } catch { return false; } }
+    const EMPTY_DRAFT = Object.freeze({
+      editingGoal: false,
+      goalText: '',
+      adding: false,
+      kind: 'constraint',
+      text: '',
+      rationale: '',
+      editingId: null,
+      editText: '',
+      editRationale: '',
+    });
+    function getDraft(sessionId) {
+      return { ...EMPTY_DRAFT, ...(DRAFTS.get(sessionId) || {}) };
+    }
+    function saveDraft(sessionId, patch) {
+      const next = { ...getDraft(sessionId), ...patch };
+      DRAFTS.set(sessionId, next);
+      return next;
+    }
+    // The native composer and the co-drive page share one draft per session.
+    // Only a thin React adapter touches DSH's public useInput/inputActions;
+    // no document-wide input interception and no cross-session storage.
+    const NATIVE_SYNC = new Map();
+    const LAST_SESSION = { id: '' };
+    function syncFor(sessionId) {
+      let row = NATIVE_SYNC.get(sessionId);
+      if (!row) {
+        row = { actions: null, lastSource: '', lastValue: '', listeners: new Set(), enabled: false };
+        NATIVE_SYNC.set(sessionId, row);
+      }
+      return row;
+    }
+    function publishDraft(sessionId, text) {
+      const row = syncFor(sessionId);
+      for (const listener of [...row.listeners]) {
+        try { listener(text); } catch {}
+      }
+    }
+    function fromNative(sessionId, text, actions) {
+      const row = syncFor(sessionId);
+      row.actions = actions || row.actions;
+      const value = typeof text === 'string' ? text : '';
+      if (row.lastSource === 'plugin' && value === row.lastValue) return;
+      row.lastSource = 'native';
+      row.lastValue = value;
+      saveDraft(sessionId, { sayText: value });
+      publishDraft(sessionId, value);
+    }
+    function toNative(sessionId, text) {
+      const row = syncFor(sessionId);
+      const value = typeof text === 'string' ? text : '';
+      row.lastSource = 'plugin';
+      row.lastValue = value;
+      if (row.actions && typeof row.actions.setDraft === 'function') {
+        try { row.actions.setDraft(value); } catch {}
+      }
+    }
+    function hasAddDraft(draft) {
+      return Boolean(draft.text.trim() || draft.rationale.trim());
+    }
+
+    // ───────────────────────────── API ─────────────────────────────
+    async function call(sessionId, method, payload) {
+      const url = new URL(`codrive/api/${method}`, document.baseURI).href;
+      let response;
+      try {
+        response = await fetch(url, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ ...(payload || {}), sessionId }),
+        });
+      } catch {
+        throw new Error('无法连接共驾台服务，请确认插件已加载');
+      }
+      let data = null;
+      try {
+        data = await response.json();
+      } catch {
+        data = null;
+      }
+      if (!response.ok || !data || data.ok !== true) {
+        throw new Error((data && data.error) || `共驾台服务返回错误（HTTP ${response.status}）`);
+      }
+      return data;
+    }
+
+    // ───────────────────────────── Icons ─────────────────────────────
+    function Wheel({ size = 14 }) {
+      return h(
+        'svg',
+        { width: size, height: size, viewBox: '0 0 24 24', fill: 'none', 'aria-hidden': true },
+        h('circle', { cx: 12, cy: 12, r: 8.6, stroke: 'currentColor', strokeWidth: 1.9 }),
+        h('circle', { cx: 12, cy: 12, r: 2.3, fill: 'currentColor' }),
+        h('path', {
+          d: 'M12 14.3v6.1M10.1 12.9L4.1 10.6M13.9 12.9l6-2.3',
+          stroke: 'currentColor',
+          strokeWidth: 1.9,
+          strokeLinecap: 'round',
+        }),
+      );
+    }
+    function Icon({ name, size = 14 }) {
+      const paths = {
+        close: ['M3.5 3.5l9 9', 'M12.5 3.5l-9 9'],
+        plus: ['M8 3.2v9.6', 'M3.2 8h9.6'],
+        edit: ['M10.8 2.9l2.3 2.3-7 7-2.8.5.5-2.8 7-7z'],
+        check: ['M2.8 8.4l3.3 3.3 7.1-7.4'],
+        send: ['M2.2 7.6l11.6-5.3-3.5 11.2-2.5-4.3-5.6-1.6z', 'M7.8 9.2l6-6.2'],
+        inbox: ['M2 9.2l2-5.2h8l2 5.2v3.8H2V9.2z', 'M2 9.2h3.6l1 1.8h2.8l1-1.8H14'],
+        lock: ['M4.3 7.2V5.4a3.7 3.7 0 017.4 0v1.8', 'M3.2 7.2h9.6v6H3.2z'],
+        retry: ['M13 8a5 5 0 10-1.5 3.6', 'M13 3.5V8H8.5'],
+        alert: ['M8 1.9l6.5 11.1h-13L8 1.9z', 'M8 6.1v3.6', 'M8 11.7v.1'],
+        info: ['M8 1.5a6.5 6.5 0 100 13 6.5 6.5 0 000-13z', 'M8 7.2V11.3', 'M8 4.7v.1'],
+        pause: ['M5.5 3.5v9', 'M10.5 3.5v9'],
+        settings: ['M2.3 4.2h6.2', 'M11.2 4.2h2.5', 'M2.3 11.8h2.5', 'M7.5 11.8h6.2', 'M10.3 4.2a1.6 1.6 0 100 .1', 'M5.7 11.8a1.6 1.6 0 100 .1'],
+      };
+      const list = paths[name] || paths.check;
+      return h(
+        'svg',
+        {
+          width: size,
+          height: size,
+          viewBox: '0 0 16 16',
+          fill: 'none',
+          stroke: 'currentColor',
+          strokeWidth: 1.6,
+          strokeLinecap: 'round',
+          strokeLinejoin: 'round',
+          'aria-hidden': true,
+          style: { flexShrink: 0 },
+        },
+        list.map((d, i) => h('path', { key: i, d })),
+      );
+    }
+
+    // ───────────────────────────── Helpers ─────────────────────────────
+    function workspaceLabel(path) {
+      const parts = String(path || '').split(/[\\/]+/).filter(Boolean);
+      return parts.length ? parts[parts.length - 1] : String(path || '当前工作区');
+    }
+    function workspaceTrail(path) {
+      const parts = String(path || '').split(/[\\/]+/).filter(Boolean);
+      if (parts.length > 1) return `${parts[parts.length - 2]} / ${parts[parts.length - 1]}`;
+      return parts[0] || '当前工作区';
+    }
+    function whoLabel(by) {
+      if (!by) return '未知来源';
+      if (by.role === 'human') return '你';
+      return `Agent · ${by.name || '协作者'}`;
+    }
+    function isHumanOwned(item) {
+      return item?.by?.role === 'human' || item?.protectedByHuman === true;
+    }
+    function fmtTime(value) {
+      const d = new Date(value);
+      if (Number.isNaN(d.getTime())) return '';
+      const diff = Date.now() - d.getTime();
+      if (diff < 0) return '刚刚';
+      if (diff < 60000) return '刚刚';
+      if (diff < 3600000) return `${Math.floor(diff / 60000)} 分钟前`;
+      if (diff < 86400000) return `${Math.floor(diff / 3600000)} 小时前`;
+      return `${d.getMonth() + 1}/${d.getDate()}`;
+    }
+    function fullTime(value) {
+      const d = new Date(value);
+      return Number.isNaN(d.getTime()) ? '' : d.toLocaleString('zh-CN', { hour12: false });
+    }
+
+    // ───────────────────────────── Styles ─────────────────────────────
+    const CSS = `
+.cdv-entry-btn{display:inline-flex;align-items:center;gap:6px;height:30px;padding:0 11px;border-radius:999px;border:1px solid var(--dsw-alias-border-l2,rgba(128,128,128,.28));background:var(--dsw-alias-bg-layer-2,rgba(128,128,128,.08));color:var(--dsw-alias-label-secondary,#5b6472);font:500 12.5px/1 system-ui,-apple-system,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;cursor:pointer;white-space:nowrap;user-select:none;transition:background .15s,color .15s,border-color .15s;}
+.cdv-entry-btn:hover{background:var(--dsw-alias-interactive-bg-hover,rgba(128,128,128,.15));color:var(--dsw-alias-label-primary,#1f2328);}
+.cdv-entry-btn[data-open="true"]{border-color:var(--dsw-alias-brand-primary,#2563eb);color:var(--dsw-alias-brand-primary,#2563eb);}
+.cdv-entry-btn:focus-visible,.cdv-btn:focus-visible,.cdv-iconbtn:focus-visible,.cdv-tab:focus-visible,.cdv-linkbtn:focus-visible,.cdv-actionbtn:focus-visible,.cdv-chip-btn:focus-visible,.cdv-toast-action:focus-visible,.cdv-toast-close:focus-visible{outline:2px solid var(--dsw-alias-brand-primary,#2563eb);outline-offset:2px;}
+.cdv-badge{min-width:18px;height:18px;padding:0 5px;box-sizing:border-box;border-radius:999px;background:var(--dsw-alias-state-warn-primary,#d97706);color:#fff;font-size:12px;font-weight:700;line-height:18px;text-align:center;}
+.cdv-page{position:relative;width:100%;height:100%;min-height:0;flex:1 1 auto;align-self:stretch;display:flex;flex-direction:column;overflow:hidden;box-sizing:border-box;background:var(--dsw-alias-bg-layer-1,#ffffff);color:var(--dsw-alias-label-primary,#1f2328);font:13.5px/1.55 system-ui,-apple-system,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;}
+.cdv-page[data-visible="false"]{display:none;}
+.cdv-page *,.cdv-page *::before,.cdv-page *::after{box-sizing:border-box;}
+.cdv-head{display:flex;align-items:center;gap:10px;padding:14px 12px 12px 16px;background:var(--dsw-alias-bg-layer-2,rgba(128,128,128,.06));border-bottom:1px solid var(--dsw-alias-border-l1,rgba(128,128,128,.16));}
+.cdv-logo{width:36px;height:36px;border-radius:10px;display:grid;place-items:center;flex-shrink:0;color:#fff;background:linear-gradient(135deg,#2563eb,#0d9488);box-shadow:0 3px 8px rgba(37,99,235,.28);}
+.cdv-titles{flex:1;min-width:0;}
+.cdv-title{font-size:16px;font-weight:700;line-height:1.3;display:flex;align-items:center;gap:6px;}
+.cdv-sub{font-size:12px;color:var(--dsw-alias-label-tertiary,#8a94a3);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;margin-top:2px;}
+.cdv-iconbtn{width:32px;height:32px;border-radius:8px;border:none;background:transparent;color:var(--dsw-alias-label-secondary,#5b6472);display:grid;place-items:center;cursor:pointer;flex-shrink:0;}
+.cdv-iconbtn:hover{background:var(--dsw-alias-interactive-bg-hover,rgba(128,128,128,.15));color:var(--dsw-alias-label-primary,#1f2328);}
+.cdv-tabs{display:flex;gap:4px;padding:8px 12px 0;border-bottom:1px solid var(--dsw-alias-border-l1,rgba(128,128,128,.16));}
+.cdv-tab{position:relative;display:inline-flex;align-items:center;gap:6px;min-height:34px;border:none;background:transparent;color:var(--dsw-alias-label-secondary,#5b6472);font:500 13px/1 inherit;padding:7px 10px 9px;border-radius:8px 8px 0 0;cursor:pointer;}
+.cdv-tab:hover{color:var(--dsw-alias-label-primary,#1f2328);background:var(--dsw-alias-interactive-bg-hover,rgba(128,128,128,.1));}
+.cdv-tab[data-active="true"]{color:var(--dsw-alias-brand-primary,#2563eb);font-weight:600;}
+.cdv-tab[data-active="true"]::after{content:"";position:absolute;left:10px;right:10px;bottom:-1px;height:2px;border-radius:2px;background:var(--dsw-alias-brand-primary,#2563eb);}
+.cdv-tab-count{min-width:19px;height:19px;padding:0 5px;border-radius:999px;background:var(--dsw-alias-state-warn-primary,#d97706);color:#fff;font-size:12px;font-weight:700;line-height:19px;text-align:center;font-family:system-ui,sans-serif;}
+.cdv-body{flex:1;min-height:0;overflow-y:auto;padding:16px 18px 22px;display:flex;flex-direction:column;gap:16px;scrollbar-width:thin;overscroll-behavior:contain;}
+.cdv-banner{display:flex;align-items:flex-start;gap:7px;padding:9px 11px;border-radius:9px;font-size:12.5px;line-height:1.55;word-break:break-word;}
+.cdv-banner-ok{color:var(--dsw-alias-state-success-primary,#15803d);background:rgba(21,128,61,.1);}
+.cdv-banner-bad{color:var(--dsw-alias-state-error-primary,#dc2626);background:rgba(220,38,38,.09);}
+.cdv-banner-warn{color:var(--dsw-alias-state-warn-primary,#b45309);background:rgba(217,119,6,.12);}
+.cdv-banner button{margin-left:auto;border:none;background:transparent;color:inherit;text-decoration:underline;cursor:pointer;font:inherit;padding:4px 6px;min-height:28px;flex-shrink:0;}
+.cdv-alerts{display:flex;flex-direction:column;gap:6px;padding:10px 12px 0;}
+.cdv-card{border:1px solid var(--dsw-alias-border-l2,rgba(128,128,128,.24));border-radius:12px;padding:12px 13px;background:var(--dsw-alias-bg-base,#fafafa);}
+.cdv-eyebrow{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:12px;font-weight:600;color:var(--dsw-alias-label-tertiary,#8a94a3);letter-spacing:.03em;margin-bottom:6px;}
+.cdv-eyebrow-count{font-weight:500;font-family:system-ui,sans-serif;letter-spacing:0;font-size:12px;}
+.cdv-goal{border-left:3px solid var(--dsw-alias-brand-primary,#2563eb);padding:12px 13px 11px 14px;}
+.cdv-goal-text{font-size:14px;line-height:1.6;white-space:pre-wrap;word-break:break-word;font-weight:500;}
+.cdv-goal-empty{font-size:13px;color:var(--dsw-alias-label-tertiary,#8a94a3);}
+.cdv-row{display:flex;align-items:center;gap:8px;flex-wrap:wrap;}
+.cdv-spread{justify-content:space-between;}
+.cdv-grow{flex:1;min-width:0;}
+.cdv-btn{display:inline-flex;align-items:center;justify-content:center;gap:5px;min-height:32px;padding:0 12px;border-radius:8px;border:1px solid transparent;font:500 13px/1.2 inherit;cursor:pointer;white-space:nowrap;transition:background .15s,filter .15s,opacity .15s;}
+.cdv-btn:disabled{opacity:.45;cursor:default;}
+.cdv-readonly-content{display:flex;flex-direction:column;flex:1;min-height:0;width:100%;}
+.cdv-readonly-content button,.cdv-readonly-content input,.cdv-readonly-content textarea,.cdv-readonly-content select{display:none!important;}
+.cdv-btn-primary{background:var(--dsw-alias-button-primary-fill,#2563eb);color:var(--dsw-alias-label-primary-foreground,#ffffff);}
+.cdv-btn-primary:not(:disabled):hover{filter:brightness(1.08);}
+.cdv-btn-ghost{background:transparent;border-color:var(--dsw-alias-border-l2,rgba(128,128,128,.3));color:var(--dsw-alias-label-secondary,#5b6472);}
+.cdv-btn-ghost:not(:disabled):hover{background:var(--dsw-alias-interactive-bg-hover,rgba(128,128,128,.12));color:var(--dsw-alias-label-primary,#1f2328);}
+.cdv-btn-soft{background:var(--dsw-alias-bg-layer-2,rgba(128,128,128,.1));color:var(--dsw-alias-label-primary,#1f2328);}
+.cdv-btn-soft:not(:disabled):hover{background:var(--dsw-alias-interactive-bg-hover,rgba(128,128,128,.18));}
+.cdv-btn-danger-soft{background:rgba(220,38,38,.1);color:var(--dsw-alias-state-error-primary,#dc2626);}
+.cdv-linkbtn{display:inline-flex;align-items:center;justify-content:center;min-height:30px;border:none;background:transparent;padding:4px 8px;color:var(--dsw-alias-label-tertiary,#8a94a3);font:inherit;font-size:12.5px;font-weight:500;cursor:pointer;border-radius:6px;}
+.cdv-linkbtn:hover{color:var(--dsw-alias-label-primary,#1f2328);background:var(--dsw-alias-interactive-bg-hover,rgba(128,128,128,.1));}
+.cdv-linkbtn:disabled{opacity:.45;cursor:default;}
+.cdv-linkbtn[data-danger="true"]{color:var(--dsw-alias-state-error-primary,#dc2626);}
+.cdv-actionbtn{display:inline-flex;align-items:center;gap:4px;min-height:30px;padding:4px 8px;border-radius:6px;border:none;background:transparent;color:var(--dsw-alias-label-secondary,#5b6472);font:500 12.5px/1.2 inherit;cursor:pointer;}
+.cdv-actionbtn:hover{background:var(--dsw-alias-interactive-bg-hover,rgba(128,128,128,.12));color:var(--dsw-alias-label-primary,#1f2328);}
+.cdv-actionbtn:disabled{opacity:.45;cursor:default;}
+.cdv-actionbtn[data-danger="true"]:hover{color:var(--dsw-alias-state-error-primary,#dc2626);}
+.cdv-meta{display:flex;align-items:center;gap:6px;flex-wrap:wrap;font-size:12px;color:var(--dsw-alias-label-tertiary,#8a94a3);line-height:1.45;}
+.cdv-meta .who{max-width:190px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
+.cdv-dot-sep{width:2px;height:2px;border-radius:50%;background:currentColor;opacity:.65;flex-shrink:0;}
+.cdv-group{padding:4px 12px 6px;}
+.cdv-group-title{display:flex;align-items:center;gap:6px;padding:7px 0 3px;font-size:12px;font-weight:600;color:var(--dsw-alias-label-tertiary,#8a94a3);letter-spacing:.03em;}
+.cdv-entry{padding:9px 0 8px;}
+.cdv-entry + .cdv-entry{border-top:1px solid var(--dsw-alias-border-l1,rgba(128,128,128,.16));}
+.cdv-entry-top{display:flex;align-items:flex-start;gap:6px;}
+.cdv-id{display:inline-block;flex-shrink:0;font:600 12px/19px ui-monospace,SFMono-Regular,Consolas,monospace;padding:0 6px;height:19px;border-radius:5px;background:var(--dsw-alias-bg-layer-2,rgba(128,128,128,.12));color:var(--dsw-alias-label-tertiary,#8a94a3);margin-top:1px;}
+.cdv-text{flex:1;min-width:0;font-size:13.5px;line-height:1.65;white-space:pre-wrap;word-break:break-word;}
+.cdv-rationale{margin:4px 0 0 30px;padding-left:8px;border-left:2px solid var(--dsw-alias-border-l2,rgba(128,128,128,.25));font-size:12.5px;line-height:1.6;color:var(--dsw-alias-label-secondary,#5b6472);white-space:pre-wrap;word-break:break-word;}
+.cdv-entry .cdv-meta{margin:5px 0 0 30px;}
+.cdv-entry-actions{display:flex;align-items:center;gap:2px;margin-left:auto;}
+.cdv-goal .cdv-meta{margin-left:0;margin-top:6px;}
+.cdv-field{display:flex;flex-direction:column;gap:4px;}
+.cdv-field-label{font-size:12px;font-weight:500;line-height:1.45;color:var(--dsw-alias-label-secondary,#5b6472);}
+.cdv-input,.cdv-textarea{width:100%;display:block;border:1px solid var(--dsw-alias-border-l2,rgba(128,128,128,.3));border-radius:8px;background:var(--dsw-alias-bg-layer-1,#ffffff);color:var(--dsw-alias-label-primary,#1f2328);font:inherit;font-size:13px;padding:8px 10px;outline:none;transition:border-color .15s,box-shadow .15s;}
+.cdv-input::placeholder,.cdv-textarea::placeholder{color:var(--dsw-alias-label-tertiary,#8a94a3);}
+.cdv-input:focus,.cdv-textarea:focus{border-color:var(--dsw-alias-brand-primary,#2563eb);box-shadow:0 0 0 2px rgba(37,99,235,.16);}
+.cdv-textarea{resize:vertical;min-height:68px;line-height:1.6;}
+.cdv-form{display:flex;flex-direction:column;gap:9px;}
+.cdv-chips{display:flex;flex-wrap:wrap;gap:5px;}
+.cdv-chip-btn{min-height:30px;padding:0 10px;border-radius:7px;border:1px solid var(--dsw-alias-border-l2,rgba(128,128,128,.25));background:transparent;color:var(--dsw-alias-label-secondary,#5b6472);font:500 12.5px/1.2 inherit;cursor:pointer;}
+.cdv-chip-btn:hover{background:var(--dsw-alias-interactive-bg-hover,rgba(128,128,128,.12));color:var(--dsw-alias-label-primary,#1f2328);}
+.cdv-chip-btn[data-active="true"]{border-color:var(--dsw-alias-brand-primary,#2563eb);background:rgba(37,99,235,.1);color:var(--dsw-alias-brand-primary,#2563eb);font-weight:600;}
+.cdv-hint{font-size:12px;line-height:1.55;color:var(--dsw-alias-label-tertiary,#8a94a3);}
+.cdv-draft-note{display:inline-flex;align-items:center;gap:4px;color:var(--dsw-alias-label-tertiary,#8a94a3);}
+.cdv-chip{display:inline-flex;align-items:center;height:21px;padding:0 7px;border-radius:5px;font-size:12px;font-weight:600;line-height:1;white-space:nowrap;}
+.cdv-chip-brand{color:var(--dsw-alias-brand-primary,#2563eb);background:rgba(37,99,235,.12);}
+.cdv-chip-neutral{color:var(--dsw-alias-label-secondary,#5b6472);background:var(--dsw-alias-bg-layer-2,rgba(128,128,128,.12));}
+.cdv-chip-human{color:var(--dsw-alias-state-success-primary,#0f766e);background:rgba(13,148,136,.12);}
+.cdv-chip-low{color:var(--dsw-alias-state-success-primary,#15803d);background:rgba(21,128,61,.12);}
+.cdv-chip-medium{color:var(--dsw-alias-state-warn-primary,#b45309);background:rgba(217,119,6,.14);}
+.cdv-chip-high{color:var(--dsw-alias-state-error-primary,#dc2626);background:rgba(220,38,38,.12);}
+.cdv-qcard{display:flex;flex-direction:column;gap:9px;padding:12px 13px;border:1px solid var(--dsw-alias-border-l2,rgba(128,128,128,.24));border-radius:12px;background:var(--dsw-alias-bg-base,#fafafa);}
+.cdv-qhead{display:flex;align-items:center;gap:6px;flex-wrap:wrap;}
+.cdv-qhead .cdv-meta{margin-left:auto;}
+.cdv-qtitle{font-size:14.5px;font-weight:600;line-height:1.55;word-break:break-word;white-space:pre-wrap;}
+.cdv-context{font-size:12.5px;line-height:1.6;color:var(--dsw-alias-label-secondary,#5b6472);white-space:pre-wrap;word-break:break-word;padding:8px 10px;border-radius:8px;background:var(--dsw-alias-bg-layer-2,rgba(128,128,128,.07));}
+.cdv-reco{font-size:12.5px;line-height:1.6;color:var(--dsw-alias-label-secondary,#5b6472);padding:8px 10px;border-radius:8px;background:rgba(37,99,235,.07);border:1px solid rgba(37,99,235,.18);white-space:pre-wrap;word-break:break-word;}
+.cdv-reco b{color:var(--dsw-alias-brand-primary,#2563eb);font-weight:600;margin-right:4px;}
+.cdv-options{display:flex;flex-direction:column;gap:6px;}
+.cdv-opt{display:flex;align-items:flex-start;gap:8px;padding:10px;border:1px solid var(--dsw-alias-border-l2,rgba(128,128,128,.26));border-radius:10px;background:var(--dsw-alias-bg-layer-1,#ffffff);cursor:pointer;transition:border-color .15s,background .15s,box-shadow .15s;}
+.cdv-opt:hover{border-color:var(--dsw-alias-border-l3,rgba(128,128,128,.45));}
+.cdv-opt:focus-within{border-color:var(--dsw-alias-brand-primary,#2563eb);box-shadow:0 0 0 2px rgba(37,99,235,.14);}
+.cdv-opt[data-selected="true"]{border-color:var(--dsw-alias-brand-primary,#2563eb);background:rgba(37,99,235,.06);}
+.cdv-opt input[type="radio"]{width:15px;height:15px;margin:2px 0 0;accent-color:var(--dsw-alias-brand-primary,#2563eb);flex-shrink:0;}
+.cdv-opt-body{flex:1;min-width:0;}
+.cdv-opt-label{display:flex;align-items:center;gap:6px;flex-wrap:wrap;font-size:13.5px;font-weight:600;line-height:1.5;word-break:break-word;}
+.cdv-opt-id{font:600 12px/18px ui-monospace,SFMono-Regular,Consolas,monospace;color:var(--dsw-alias-label-tertiary,#8a94a3);text-transform:uppercase;}
+.cdv-opt-desc{display:block;font-size:12.5px;line-height:1.55;color:var(--dsw-alias-label-secondary,#5b6472);white-space:pre-wrap;word-break:break-word;margin-top:2px;}
+.cdv-confirm{display:flex;flex-direction:column;gap:8px;padding:10px 11px;border-radius:10px;border:1px solid rgba(217,119,6,.45);background:rgba(217,119,6,.09);}
+.cdv-confirm-title{display:flex;align-items:center;gap:6px;font-weight:600;font-size:13.5px;color:var(--dsw-alias-state-warn-primary,#b45309);}
+.cdv-confirm-text{font-size:12.5px;line-height:1.65;color:var(--dsw-alias-label-primary,#1f2328);word-break:break-word;}
+.cdv-empty{display:flex;flex-direction:column;align-items:center;text-align:center;gap:6px;padding:26px 16px 22px;color:var(--dsw-alias-label-secondary,#5b6472);}
+.cdv-empty-icon{width:44px;height:44px;border-radius:13px;display:grid;place-items:center;background:var(--dsw-alias-bg-layer-2,rgba(128,128,128,.1));color:var(--dsw-alias-label-tertiary,#8a94a3);margin-bottom:2px;}
+.cdv-empty-title{font-size:14px;font-weight:600;color:var(--dsw-alias-label-primary,#1f2328);}
+.cdv-empty-desc{font-size:12.5px;line-height:1.65;max-width:300px;color:var(--dsw-alias-label-tertiary,#8a94a3);}
+.cdv-section-title{display:flex;align-items:center;gap:6px;font-size:12.5px;font-weight:600;color:var(--dsw-alias-label-tertiary,#8a94a3);letter-spacing:.02em;margin-bottom:7px;}
+.cdv-history-item{padding:10px 11px;border-radius:10px;border:1px solid var(--dsw-alias-border-l1,rgba(128,128,128,.18));background:transparent;}
+.cdv-history-item + .cdv-history-item{margin-top:6px;}
+.cdv-history-q{display:flex;align-items:flex-start;gap:6px;font-size:13px;line-height:1.55;color:var(--dsw-alias-label-secondary,#5b6472);word-break:break-word;white-space:pre-wrap;}
+.cdv-history-a{margin:5px 0 0 28px;font-size:12.5px;line-height:1.6;color:var(--dsw-alias-label-primary,#1f2328);word-break:break-word;white-space:pre-wrap;}
+.cdv-history-a b{font-weight:600;}
+.cdv-delivery-row{display:flex;align-items:flex-start;gap:6px;flex-wrap:wrap;margin:5px 0 0 28px;font-size:12px;line-height:1.5;}
+.cdv-delivery{display:inline-flex;align-items:center;gap:4px;font-size:12px;line-height:1.45;color:var(--dsw-alias-label-tertiary,#8a94a3);}
+.cdv-delivery[data-state="ok"]{color:var(--dsw-alias-state-success-primary,#15803d);}
+.cdv-delivery[data-state="warn"]{color:var(--dsw-alias-state-warn-primary,#b45309);}
+.cdv-delivery-error{flex-basis:100%;font-size:12px;line-height:1.5;color:var(--dsw-alias-label-tertiary,#8a94a3);word-break:break-word;}
+.cdv-revisions{margin:6px 0 0 30px;font-size:12px;line-height:1.55;}
+.cdv-revisions summary{cursor:pointer;color:var(--dsw-alias-label-tertiary,#8a94a3);padding:4px 0;min-height:28px;user-select:none;}
+.cdv-revisions summary:hover{color:var(--dsw-alias-label-primary,#1f2328);}
+.cdv-revision{margin:5px 0;padding:7px 9px;border-left:2px solid var(--dsw-alias-border-l2,rgba(128,128,128,.3));border-radius:0 7px 7px 0;background:var(--dsw-alias-bg-layer-2,rgba(128,128,128,.06));}
+.cdv-revision-text{color:var(--dsw-alias-label-secondary,#5b6472);white-space:pre-wrap;word-break:break-word;}
+.cdv-revisions-empty{margin:4px 0 0 0;color:var(--dsw-alias-label-tertiary,#8a94a3);}
+.cdv-archive{padding:0 4px;}
+.cdv-archive > summary{cursor:pointer;color:var(--dsw-alias-label-tertiary,#8a94a3);font-size:12.5px;font-weight:500;padding:6px 0;min-height:30px;user-select:none;list-style-position:inside;}
+.cdv-archive > summary:hover{color:var(--dsw-alias-label-primary,#1f2328);}
+.cdv-archived-item{display:flex;align-items:flex-start;gap:6px;padding:8px 2px;border-top:1px solid var(--dsw-alias-border-l1,rgba(128,128,128,.16));}
+.cdv-archived-text{flex:1;min-width:0;font-size:12.5px;line-height:1.55;color:var(--dsw-alias-label-secondary,#5b6472);word-break:break-word;white-space:pre-wrap;}
+.cdv-activity{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:7px;}
+.cdv-activity li{display:flex;align-items:flex-start;gap:7px;font-size:12px;line-height:1.55;color:var(--dsw-alias-label-secondary,#5b6472);}
+.cdv-activity-dot{width:5px;height:5px;border-radius:50%;background:var(--dsw-alias-border-l4,rgba(128,128,128,.5));margin-top:7px;flex-shrink:0;}
+.cdv-activity-text{flex:1;min-width:0;word-break:break-word;overflow-wrap:anywhere;}
+.cdv-activity time{flex-shrink:0;font-size:12px;color:var(--dsw-alias-label-tertiary,#8a94a3);white-space:nowrap;margin-top:0;}
+.cdv-toast{display:flex;align-items:flex-start;gap:7px;padding:9px 10px 9px 12px;border-top:1px solid var(--dsw-alias-border-l1,rgba(128,128,128,.16));font-size:12.5px;line-height:1.55;flex-shrink:0;}
+.cdv-toast[data-tone="ok"]{color:var(--dsw-alias-state-success-primary,#15803d);background:rgba(21,128,61,.1);}
+.cdv-toast[data-tone="warn"]{color:var(--dsw-alias-state-warn-primary,#b45309);background:rgba(217,119,6,.12);}
+.cdv-toast[data-tone="bad"]{color:var(--dsw-alias-state-error-primary,#dc2626);background:rgba(220,38,38,.1);}
+.cdv-toast[data-tone="info"]{color:var(--dsw-alias-brand-primary,#2563eb);background:rgba(37,99,235,.08);}
+.cdv-toast > svg{margin-top:3px;}
+.cdv-toast-text{flex:1;min-width:0;word-break:break-word;}
+.cdv-toast-action{flex-shrink:0;min-height:28px;border:none;background:transparent;color:inherit;font:600 12.5px/1.2 inherit;cursor:pointer;text-decoration:underline;border-radius:6px;padding:4px 6px;}
+.cdv-toast-close{flex-shrink:0;width:28px;height:28px;border:none;border-radius:6px;background:transparent;color:inherit;display:grid;place-items:center;cursor:pointer;opacity:.8;}
+.cdv-toast-close:hover{opacity:1;background:rgba(128,128,128,.14);}
+.cdv-foot{display:flex;align-items:center;justify-content:center;gap:6px;padding:8px 14px;border-top:1px solid var(--dsw-alias-border-l1,rgba(128,128,128,.16));font-size:12px;line-height:1.45;color:var(--dsw-alias-label-tertiary,#8a94a3);text-align:center;background:var(--dsw-alias-bg-layer-2,rgba(128,128,128,.04));flex-shrink:0;}
+.cdv-flow{display:flex;flex-direction:column;gap:16px;min-width:0;}
+.cdv-policy{display:flex;align-items:center;gap:10px;flex-wrap:wrap;padding:11px 12px;border-radius:12px;border:1px solid var(--dsw-alias-border-l2,rgba(128,128,128,.24));background:var(--dsw-alias-bg-base,#fafafa);}
+.cdv-policy[data-mode="auto"]{border-color:rgba(13,148,136,.38);background:rgba(13,148,136,.07);}
+.cdv-policy-copy{flex:1;min-width:170px;}
+.cdv-policy-title{display:flex;align-items:center;gap:6px;font-size:13.5px;font-weight:650;line-height:1.5;color:var(--dsw-alias-label-primary,#1f2328);}
+.cdv-policy-dot{width:7px;height:7px;border-radius:50%;background:var(--dsw-alias-brand-primary,#2563eb);flex-shrink:0;}
+.cdv-policy[data-mode="auto"] .cdv-policy-dot{background:#0d9488;box-shadow:0 0 0 3px rgba(13,148,136,.16);}
+.cdv-policy-desc{font-size:12px;line-height:1.6;color:var(--dsw-alias-label-tertiary,#7b8492);margin-top:2px;}
+.cdv-policy-note{font-size:11.5px;color:var(--dsw-alias-label-tertiary,#8a94a3);margin-top:2px;}
+.cdv-policy-confirm{display:flex;flex-direction:column;gap:8px;padding:11px 12px;border-radius:10px;border:1px solid rgba(13,148,136,.42);background:rgba(13,148,136,.08);}
+.cdv-policy-confirm-title{font-size:13.5px;font-weight:650;color:#0f766e;}
+.cdv-policy-confirm-text{font-size:12.5px;line-height:1.7;color:var(--dsw-alias-label-primary,#1f2328);}
+.cdv-policy-confirm-actions{display:flex;align-items:center;justify-content:flex-end;gap:8px;flex-wrap:wrap;}
+.cdv-compose{padding:13px 14px;display:flex;flex-direction:column;gap:9px;}
+.cdv-compose-title{display:flex;align-items:center;gap:6px;font-size:13.5px;font-weight:650;color:var(--dsw-alias-label-primary,#1f2328);}
+.cdv-compose .cdv-textarea{min-height:96px;font-size:14px;line-height:1.65;}
+.cdv-compose-foot{display:flex;align-items:center;gap:10px;flex-wrap:wrap;}
+.cdv-compose-actions{display:flex;align-items:center;gap:8px;margin-left:auto;}
+.cdv-counter{font-size:11.5px;color:var(--dsw-alias-label-tertiary,#8a94a3);font-variant-numeric:tabular-nums;}
+.cdv-section-head{display:flex;align-items:center;gap:8px;flex-wrap:wrap;}
+.cdv-section-head .cdv-section-title{margin-bottom:0;}
+.cdv-lane-list{display:flex;flex-direction:column;gap:10px;}
+.cdv-lane{border:1px solid var(--dsw-alias-border-l2,rgba(128,128,128,.24));border-left:3px solid var(--dsw-alias-border-l3,rgba(128,128,128,.4));border-radius:12px;padding:12px 13px;background:var(--dsw-alias-bg-base,#fafafa);display:flex;flex-direction:column;gap:8px;min-width:0;}
+.cdv-lane[data-status="ready"]{border-left-color:#3b82f6;}
+.cdv-lane[data-status="running"]{border-left-color:#0d9488;}
+.cdv-lane[data-status="parked"]{border-left-color:#d97706;}
+.cdv-lane[data-status="done"]{border-left-color:#16a34a;}
+.cdv-lane[data-status="failed"]{border-left-color:#dc2626;}
+.cdv-lane[data-status="cancelled"]{border-left-color:#9ca3af;opacity:.82;}
+.cdv-lane-head{display:flex;align-items:flex-start;gap:7px;flex-wrap:wrap;}
+.cdv-lane-title{flex:1;min-width:140px;font-size:14px;font-weight:650;line-height:1.55;word-break:break-word;color:var(--dsw-alias-label-primary,#1f2328);}
+.cdv-lane-status{display:inline-flex;align-items:center;gap:5px;padding:2px 8px;border-radius:999px;font-size:11.5px;font-weight:650;line-height:1.6;white-space:nowrap;background:var(--dsw-alias-bg-layer-2,rgba(128,128,128,.12));color:var(--dsw-alias-label-secondary,#5b6472);}
+.cdv-lane-status[data-status="running"]{background:rgba(13,148,136,.14);color:#0f766e;}
+.cdv-lane-status[data-status="ready"]{background:rgba(37,99,235,.12);color:#2563eb;}
+.cdv-lane-status[data-status="parked"]{background:rgba(217,119,6,.15);color:#b45309;}
+.cdv-lane-status[data-status="done"]{background:rgba(22,163,74,.13);color:#15803d;}
+.cdv-lane-status[data-status="failed"]{background:rgba(220,38,38,.12);color:#dc2626;}
+.cdv-lane-text{font-size:12.5px;line-height:1.65;color:var(--dsw-alias-label-secondary,#5b6472);white-space:pre-wrap;word-break:break-word;}
+.cdv-lane-meta{display:flex;align-items:center;gap:6px;flex-wrap:wrap;font-size:11.5px;line-height:1.5;color:var(--dsw-alias-label-tertiary,#8a94a3);}
+.cdv-lane-output{font-size:12.5px;line-height:1.68;white-space:pre-wrap;word-break:break-word;overflow-wrap:anywhere;max-height:260px;overflow-y:auto;padding:9px 10px;border-radius:9px;background:var(--dsw-alias-bg-layer-2,rgba(128,128,128,.07));color:var(--dsw-alias-label-primary,#1f2328);}
+.cdv-lane-updates{display:flex;flex-direction:column;gap:5px;padding-top:7px;border-top:1px dashed var(--dsw-alias-border-l2,rgba(128,128,128,.22));}
+.cdv-lane-update{display:flex;align-items:flex-start;gap:7px;font-size:12px;line-height:1.55;color:var(--dsw-alias-label-secondary,#5b6472);word-break:break-word;}
+.cdv-lane-update-mark{flex-shrink:0;font-size:11px;color:#0d9488;line-height:1.7;}
+.cdv-lane-note{font-size:12px;line-height:1.55;color:var(--dsw-alias-state-warn-primary,#b45309);}
+.cdv-queue-guide{font-size:12px;line-height:1.6;color:var(--dsw-alias-label-tertiary,#7b8492);border:1px dashed var(--dsw-alias-border-l2,rgba(128,128,128,.24));border-radius:10px;padding:8px 10px;background:var(--dsw-alias-bg-layer-2,rgba(128,128,128,.035));}
+.cdv-queue-guide b{font-weight:600;color:var(--dsw-alias-label-secondary,#5b6472);margin-right:6px;}
+.cdv-queue-guide summary{cursor:pointer;font-weight:600;color:var(--dsw-alias-label-secondary,#5b6472);}
+.cdv-queue-guide[open] summary{margin-bottom:4px;}
+.cdv-queue-reason{display:flex;flex-direction:column;gap:2px;font-size:11.5px;line-height:1.55;color:var(--dsw-alias-label-secondary,#5b6472);padding:6px 8px;border-radius:8px;background:var(--dsw-alias-bg-layer-2,rgba(128,128,128,.055));word-break:break-word;}
+.cdv-queue-reason b{font-weight:600;color:var(--dsw-alias-label-primary,#1f2328);}
+.cdv-checkpoint{display:flex;flex-direction:column;gap:3px;font-size:11.5px;line-height:1.6;color:var(--dsw-alias-label-secondary,#5b6472);padding:7px 9px;border-left:2px solid var(--dsw-alias-brand-primary,#4d6bfe);border-radius:0 8px 8px 0;background:var(--dsw-alias-bg-layer-2,rgba(128,128,128,.055));white-space:pre-wrap;overflow-wrap:anywhere;}
+.cdv-checkpoint b{font-weight:600;color:var(--dsw-alias-label-primary,#1f2328);}
+.cdv-lane[data-next="true"]{box-shadow:inset 3px 0 0 rgba(37,99,235,.12);}
+.cdv-lane-actions{display:flex;align-items:center;gap:2px;flex-wrap:wrap;margin-top:1px;}
+.cdv-lane-actions .cdv-actionbtn{min-height:32px;padding:5px 9px;}
+.cdv-utterances{display:flex;flex-direction:column;gap:7px;}
+.cdv-utterance{padding:9px 10px;border-radius:10px;border:1px solid var(--dsw-alias-border-l1,rgba(128,128,128,.18));background:transparent;}
+.cdv-utterance-top{display:flex;align-items:center;gap:6px;margin-bottom:3px;}
+.cdv-utterance-text{font-size:12.5px;line-height:1.65;color:var(--dsw-alias-label-primary,#1f2328);white-space:pre-wrap;word-break:break-word;}
+.cdv-utterance-dispatch{margin:4px 0 0 0;padding:0;list-style:none;display:flex;flex-direction:column;gap:2px;font-size:11.5px;line-height:1.55;color:var(--dsw-alias-label-secondary,#5b6472);}
+.cdv-utterance-dispatch li{word-break:break-word;}
+/* ── Semantic colour system: crimson = settled / confirmed; blue = coordination; purple = design; amber = waiting; green = completed; slate = paused/cancelled. ── */
+.cdv-page,.cdv-settings{--cdv-certain:#e5484d;--cdv-certain-soft:rgba(229,72,77,.12);--cdv-blue:#3b82f6;--cdv-violet:#8b5cf6;--cdv-amber:#f59e0b;--cdv-green:#22c55e;--cdv-slate:#94a3b8;}
+.cdv-page{background-image:radial-gradient(120% 55% at 100% 0,rgba(59,130,246,.08),transparent 55%),radial-gradient(85% 45% at 0 0,rgba(229,72,77,.07),transparent 65%);}
+.cdv-head{background:linear-gradient(110deg,rgba(229,72,77,.15),rgba(139,92,246,.10) 38%,rgba(59,130,246,.12));border-bottom:1px solid rgba(139,92,246,.32);}
+.cdv-logo{background:linear-gradient(140deg,#be123c 0%,#e5484d 44%,#4f46e5 100%);box-shadow:0 4px 12px rgba(229,72,77,.30);color:#fff;}
+.cdv-title{background:linear-gradient(90deg,#f87171,#c4b5fd 48%,#60a5fa);-webkit-background-clip:text;background-clip:text;color:transparent;}
+.cdv-tab[data-testid="tab-flow"][data-active="true"]{color:#60a5fa;}.cdv-tab[data-testid="tab-flow"][data-active="true"]::after{background:#3b82f6;}
+.cdv-tab[data-testid="tab-design"][data-active="true"]{color:#a78bfa;}.cdv-tab[data-testid="tab-design"][data-active="true"]::after{background:#8b5cf6;}
+.cdv-tab[data-testid="tab-brief"][data-active="true"]{color:#f87171;}.cdv-tab[data-testid="tab-brief"][data-active="true"]::after{background:#e5484d;}
+.cdv-tab[data-testid="tab-inbox"][data-active="true"]{color:#fbbf24;}.cdv-tab[data-testid="tab-inbox"][data-active="true"]::after{background:#f59e0b;}
+.cdv-entry-btn{border-color:rgba(96,165,250,.45);background:linear-gradient(110deg,rgba(229,72,77,.13),rgba(59,130,246,.13));color:var(--dsw-alias-label-primary,#1f2328);box-shadow:inset 0 0 0 1px rgba(255,255,255,.03);}
+.cdv-entry-btn:hover{border-color:#60a5fa;background:linear-gradient(110deg,rgba(229,72,77,.22),rgba(59,130,246,.22));}
+.cdv-entry-btn[data-open="true"]{border-color:#a78bfa;color:#a78bfa;box-shadow:0 0 0 2px rgba(139,92,246,.18);}
+.cdv-badge{background:linear-gradient(135deg,#f59e0b,#ef4444);box-shadow:0 0 0 2px rgba(245,158,11,.18);}
+.cdv-goal{border:1px solid rgba(229,72,77,.34);border-left:4px solid var(--cdv-certain);background:linear-gradient(100deg,rgba(229,72,77,.11),rgba(229,72,77,.025));}
+.cdv-goal .cdv-id{color:#f87171;background:rgba(229,72,77,.14);}
+.cdv-group[data-kind]{border-left:4px solid var(--kind-color,#94a3b8);background:linear-gradient(100deg,var(--kind-bg,rgba(148,163,184,.06)),transparent 72%),var(--dsw-alias-bg-base,#fafafa);}
+.cdv-group[data-kind] .cdv-group-title{color:var(--kind-color,#94a3b8);}
+.cdv-group[data-kind="decision"]{--kind-color:#f87171;--kind-bg:rgba(229,72,77,.11);border-color:rgba(229,72,77,.34);border-left-color:var(--kind-color);}
+.cdv-group[data-kind="constraint"]{--kind-color:#a78bfa;--kind-bg:rgba(139,92,246,.10);}
+.cdv-group[data-kind="contract"]{--kind-color:#2dd4bf;--kind-bg:rgba(20,184,166,.09);}
+.cdv-group[data-kind="artifact"]{--kind-color:#fbbf24;--kind-bg:rgba(245,158,11,.09);}
+.cdv-group[data-kind="note"]{--kind-color:#94a3b8;--kind-bg:rgba(148,163,184,.08);}
+.cdv-entry[data-kind="decision"] .cdv-id{color:#fecaca;background:rgba(220,38,38,.30);}
+.cdv-entry[data-kind="constraint"] .cdv-id{color:#ddd6fe;background:rgba(124,58,237,.24);}
+.cdv-entry[data-kind="contract"] .cdv-id{color:#99f6e4;background:rgba(13,148,136,.24);}
+.cdv-entry[data-kind="artifact"] .cdv-id{color:#fde68a;background:rgba(217,119,6,.24);}
+.cdv-chip{letter-spacing:.01em;}
+.cdv-chip-human{color:#fca5a5;background:rgba(229,72,77,.16);box-shadow:inset 0 0 0 1px rgba(229,72,77,.32);}
+.cdv-chip-certain{color:#fecaca;background:rgba(220,38,38,.26);box-shadow:inset 0 0 0 1px rgba(248,113,113,.46);}
+.cdv-chip-brand{color:#93c5fd;background:rgba(59,130,246,.16);}
+.cdv-chip-low{color:#86efac;background:rgba(34,197,94,.13);}
+.cdv-chip-medium{color:#fcd34d;background:rgba(245,158,11,.15);}
+.cdv-chip-high{color:#fca5a5;background:rgba(220,38,38,.18);}
+.cdv-chip-neutral{color:#cbd5e1;background:rgba(100,116,139,.18);}
+.cdv-btn-primary{background:linear-gradient(135deg,#2563eb,#4f46e5);color:#fff;box-shadow:0 2px 8px rgba(37,99,235,.22);}
+.cdv-btn-soft{background:rgba(59,130,246,.10);color:#93c5fd;border-color:rgba(59,130,246,.25);}
+.cdv-btn-danger-soft{color:#fee2e2;background:linear-gradient(135deg,#b91c1c,#dc2626);box-shadow:0 2px 8px rgba(220,38,38,.20);}
+.cdv-linkbtn[data-danger="true"],.cdv-actionbtn[data-danger="true"]{color:#f87171;}
+.cdv-actionbtn[data-testid^="confirm-veto-"]{color:#fff;background:#b91c1c;}
+.cdv-actionbtn[data-testid^="pause-"]{color:#fbbf24;background:rgba(245,158,11,.12);}
+.cdv-actionbtn[data-testid^="resume-"]{color:#5eead4;background:rgba(13,148,136,.16);}
+.cdv-policy{border-left:4px solid #3b82f6;background:linear-gradient(100deg,rgba(59,130,246,.09),rgba(59,130,246,.02));}
+.cdv-policy[data-mode="auto"]{border-color:rgba(16,185,129,.35);border-left-color:#10b981;background:linear-gradient(100deg,rgba(16,185,129,.13),rgba(16,185,129,.025));}
+.cdv-policy[data-mode="ask"] .cdv-policy-dot{background:#60a5fa;box-shadow:0 0 0 3px rgba(59,130,246,.20);}
+.cdv-policy[data-mode="auto"] .cdv-policy-title{color:#6ee7b7;}
+.cdv-policy-confirm{border-color:rgba(139,92,246,.48);background:linear-gradient(120deg,rgba(139,92,246,.14),rgba(229,72,77,.08));}
+.cdv-policy-confirm-title{color:#c4b5fd;font-weight:700;}
+.cdv-compose{border-left:4px solid #3b82f6;background:linear-gradient(180deg,rgba(59,130,246,.055),rgba(59,130,246,.015));}
+.cdv-compose textarea{border-color:rgba(96,165,250,.40);}
+.cdv-compose textarea:focus{border-color:#60a5fa;box-shadow:0 0 0 3px rgba(59,130,246,.22);}
+.cdv-lane[data-status="ready"]{border-left-color:#3b82f6;background:linear-gradient(100deg,rgba(59,130,246,.075),transparent 58%),var(--dsw-alias-bg-base,#fafafa);}
+.cdv-lane[data-status="running"]{border-left-color:#14b8a6;background:linear-gradient(100deg,rgba(20,184,166,.09),transparent 58%),var(--dsw-alias-bg-base,#fafafa);}
+.cdv-lane[data-status="parked"]{border-left-color:#f59e0b;background:linear-gradient(100deg,rgba(245,158,11,.10),transparent 58%),var(--dsw-alias-bg-base,#fafafa);}
+.cdv-lane[data-status="done"]{border-left-color:#22c55e;background:linear-gradient(100deg,rgba(34,197,94,.075),transparent 58%),var(--dsw-alias-bg-base,#fafafa);}
+.cdv-lane[data-status="failed"]{border-left-color:#ef4444;background:linear-gradient(100deg,rgba(239,68,68,.10),transparent 58%),var(--dsw-alias-bg-base,#fafafa);}
+.cdv-lane[data-status="cancelled"]{border-left-color:#94a3b8;background:linear-gradient(100deg,rgba(148,163,184,.09),transparent 58%),var(--dsw-alias-bg-base,#fafafa);}
+.cdv-lane[data-verified="true"]{border-color:rgba(229,72,77,.48);border-left:4px solid #e5484d;box-shadow:0 0 0 1px rgba(229,72,77,.12),0 6px 18px rgba(229,72,77,.08);}
+.cdv-lane-status[data-status="running"]{color:#5eead4;background:rgba(20,184,166,.18);}
+.cdv-lane-status[data-status="ready"]{color:#93c5fd;background:rgba(59,130,246,.17);}
+.cdv-lane-status[data-status="parked"]{color:#fcd34d;background:rgba(245,158,11,.18);}
+.cdv-lane-status[data-status="done"]{color:#86efac;background:rgba(34,197,94,.16);}
+.cdv-lane-status[data-status="failed"]{color:#fca5a5;background:rgba(239,68,68,.18);}
+.cdv-lane-status[data-status="cancelled"]{color:#cbd5e1;background:rgba(148,163,184,.18);}
+.cdv-queue-guide{border-color:rgba(245,158,11,.32);background:rgba(245,158,11,.055);}
+.cdv-queue-reason{background:rgba(59,130,246,.07);border-left:2px solid rgba(96,165,250,.42);}
+.cdv-checkpoint{border-left-color:#8b5cf6;background:rgba(139,92,246,.075);}
+.cdv-verification{border:1px solid rgba(229,72,77,.36);border-left:4px solid #e5484d;background:linear-gradient(100deg,rgba(229,72,77,.11),rgba(229,72,77,.025));}
+.cdv-verification b{color:#fca5a5;}
+.cdv-lane-update-mark{color:#5eead4;}
+.cdv-reco{border-color:rgba(139,92,246,.30);background:rgba(139,92,246,.08);}
+.cdv-reco b{color:#c4b5fd;}
+.cdv-opt[data-selected="true"]{border-color:#60a5fa;background:rgba(59,130,246,.11);box-shadow:inset 3px 0 0 #3b82f6;}
+.cdv-opt input[type="radio"]{accent-color:#3b82f6;}
+.cdv-qcard{border-left:4px solid #f59e0b;background:linear-gradient(100deg,rgba(245,158,11,.065),transparent 62%),var(--dsw-alias-bg-base,#fafafa);}
+.cdv-confirm{border-color:rgba(245,158,11,.48);background:rgba(245,158,11,.11);}
+.cdv-input:focus,.cdv-textarea:focus{border-color:#60a5fa;box-shadow:0 0 0 3px rgba(59,130,246,.20);}
+.cdv-toast[data-tone="ok"]{color:#86efac;background:rgba(34,197,94,.12);}
+.cdv-toast[data-tone="info"]{color:#93c5fd;background:rgba(59,130,246,.12);}
+.cdv-toast[data-tone="warn"]{color:#fcd34d;background:rgba(245,158,11,.13);}
+.cdv-toast[data-tone="bad"]{color:#fca5a5;background:rgba(220,38,38,.15);}
+.cdv-banner-ok{color:#86efac;background:rgba(34,197,94,.11);}
+.cdv-banner-warn{color:#fcd34d;background:rgba(245,158,11,.12);}
+.cdv-banner-bad{color:#fca5a5;background:rgba(220,38,38,.14);}
+.cdv-foot{color:#94a3b8;background:linear-gradient(90deg,rgba(229,72,77,.07),rgba(59,130,246,.07));}
+.cdv-disabled{display:flex;flex-direction:column;align-items:center;gap:10px;padding:54px 22px;text-align:center;color:var(--dsw-alias-label-secondary,#cbd5e1);}
+.cdv-disabled-icon{width:48px;height:48px;border-radius:14px;display:grid;place-items:center;background:rgba(148,163,184,.14);color:#94a3b8;}
+.cdv-disabled-title{font-size:15px;font-weight:700;color:var(--dsw-alias-label-primary,#e5e7eb);}
+.cdv-disabled-desc{max-width:320px;font-size:12.5px;line-height:1.7;color:var(--dsw-alias-label-tertiary,#94a3b8);}
+.cdv-legend{display:flex;flex-wrap:wrap;gap:6px;font-size:11.5px;color:var(--dsw-alias-label-secondary,#5b6472);}
+.cdv-legend span{display:inline-flex;align-items:center;gap:4px;padding:2px 7px;border-radius:999px;border:1px solid currentColor;}
+.cdv-legend .is-certain{color:#f87171;}.cdv-legend .is-doing{color:#60a5fa;}.cdv-legend .is-wait{color:#fbbf24;}.cdv-legend .is-done{color:#86efac;}.cdv-legend .is-design{color:#a78bfa;}
+.cdv-settings{display:flex;flex-direction:column;gap:14px;padding:4px 2px 22px;color:inherit;font:13.5px/1.6 system-ui,-apple-system,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;max-width:720px;}
+.cdv-settings *{box-sizing:border-box;}
+.cdv-settings-card{border:1px solid var(--dsw-alias-border-l2,rgba(128,128,128,.26));border-left:4px solid var(--cdv-blue);border-radius:12px;padding:14px 15px;background:var(--dsw-alias-bg-layer-1,#ffffff);display:flex;flex-direction:column;gap:9px;}
+.cdv-settings-card[data-tone="red"]{border-left-color:var(--cdv-certain);background:linear-gradient(110deg,rgba(229,72,77,.07),transparent 70%);}
+.cdv-settings-card[data-tone="amber"]{border-left-color:var(--cdv-amber);}
+.cdv-settings-card[data-tone="violet"]{border-left-color:var(--cdv-violet);}
+.cdv-settings-title{font-size:14px;font-weight:700;display:flex;align-items:center;gap:7px;}
+.cdv-settings-desc{font-size:12.5px;line-height:1.7;color:var(--dsw-alias-label-secondary,#64748b);}
+.cdv-settings-row{display:flex;align-items:center;gap:8px;flex-wrap:wrap;}
+.cdv-switch{position:relative;width:44px;height:24px;border-radius:999px;border:none;padding:0;background:#64748b;cursor:pointer;transition:background .18s;flex-shrink:0;}
+.cdv-switch::after{content:"";position:absolute;top:3px;left:3px;width:18px;height:18px;border-radius:50%;background:#fff;transition:transform .18s;box-shadow:0 1px 3px rgba(0,0,0,.3);}
+.cdv-switch[aria-checked="true"]{background:linear-gradient(135deg,#10b981,#0d9488);}
+.cdv-switch[aria-checked="true"]::after{transform:translateX(20px);}
+.cdv-settings code,.cdv-workspace-path{font:12px/1.6 ui-monospace,SFMono-Regular,Consolas,monospace;padding:2px 6px;border-radius:5px;background:rgba(139,92,246,.10);color:#a78bfa;word-break:break-all;}
+.cdv-settings-warning{font-size:12px;line-height:1.65;color:#fbbf24;background:rgba(245,158,11,.09);border:1px solid rgba(245,158,11,.26);border-radius:8px;padding:8px 10px;}
+.cdv-settings-ok{font-size:12.5px;color:#86efac;}
+.cdv-settings-err{font-size:12.5px;color:#fca5a5;}
+.cdv-settings-input{width:100%;min-height:36px;border-radius:9px;border:1px solid var(--dsw-alias-border-l2,rgba(128,128,128,.32));background:var(--dsw-alias-bg-layer-2,rgba(127,127,127,.08));color:inherit;padding:8px 10px;font:12.5px/1.6 ui-monospace,SFMono-Regular,Consolas,monospace;outline:none;}
+.cdv-settings-input:focus{border-color:var(--cdv-violet);box-shadow:0 0 0 2px rgba(139,92,246,.2);}
+.cdv-settings-btn{height:32px;border-radius:8px;border:1px solid var(--dsw-alias-border-l2,rgba(128,128,128,.32));background:var(--dsw-alias-bg-layer-2,rgba(127,127,127,.08));color:inherit;padding:0 12px;font:600 12.5px/1 inherit;cursor:pointer;}
+.cdv-settings a.cdv-settings-btn{display:inline-flex;align-items:center;text-decoration:none;box-sizing:border-box;}
+.cdv-settings-btn:hover{border-color:var(--cdv-blue);}
+.cdv-settings-btn[disabled]{opacity:.5;cursor:default;}
+.cdv-settings-btn[data-tone="red"]{color:#fff;background:var(--cdv-certain);border-color:transparent;}
+.cdv-settings-btn[data-tone="violet"]{color:#fff;background:var(--cdv-violet);border-color:transparent;}
+.cdv-settings-btn[data-tone="amber"]{color:#3b2500;background:var(--cdv-amber);border-color:transparent;}
+.cdv-settings-btn[aria-pressed="true"]{outline:2px solid var(--cdv-blue);outline-offset:1px;}
+.cdv-settings-badge{display:inline-flex;align-items:center;padding:1px 7px;border-radius:999px;font-size:11px;font-weight:700;}
+.cdv-settings-badge[data-tone="red"]{color:#b91c1c;background:rgba(229,72,77,.14);}
+.cdv-settings-badge[data-tone="green"]{color:#15803d;background:rgba(34,197,94,.16);}
+.cdv-settings-badge[data-tone="gray"]{color:#64748b;background:rgba(148,163,184,.18);}
+.cdv-settings-muted{font-size:12px;color:var(--dsw-alias-label-tertiary,#7b8794);}
+.cdv-entry-group{display:inline-flex;align-items:center;gap:4px;vertical-align:middle;}
+.cdv-quick-btn{padding:0 9px;min-width:0;}
+.cdv-quick-btn[data-state="on"]{color:#fca5a5;border-color:rgba(248,113,113,.38);background:rgba(248,113,113,.08);}
+.cdv-quick-btn[data-state="on"]:hover{color:#fff;background:rgba(220,38,38,.34);border-color:rgba(248,113,113,.65);}
+.cdv-quick-btn[data-state="paused"]{color:#fde68a;border-color:rgba(245,158,11,.5);background:rgba(245,158,11,.16);font-weight:650;}
+.cdv-quick-btn[data-state="off"]{color:#93c5fd;border-color:rgba(96,165,250,.5);background:rgba(59,130,246,.16);font-weight:650;}
+.cdv-quick-btn:focus-visible,.cdv-head-toggle:focus-visible,.cdv-resume-btn:focus-visible{outline:2px solid var(--dsw-alias-brand-primary,#60a5fa);outline-offset:2px;}
+.cdv-head-toggle{display:inline-flex;align-items:center;gap:5px;flex:0 0 auto;height:28px;padding:0 10px;border-radius:999px;border:1px solid rgba(148,163,184,.42);background:rgba(15,23,42,.32);color:var(--dsw-alias-label-primary,#e5e7eb);font:600 12px/1 inherit;cursor:pointer;white-space:nowrap;}
+.cdv-head-toggle:hover{border-color:#fbbf24;background:rgba(245,158,11,.16);}
+.cdv-head-toggle[data-state="paused"],.cdv-head-toggle[data-state="off"]{color:#93c5fd;border-color:rgba(96,165,250,.52);background:rgba(59,130,246,.15);}
+.cdv-head-toggle[disabled],.cdv-resume-btn[disabled],.cdv-quick-btn[disabled]{opacity:.6;cursor:default;}
+.cdv-resume-btn{display:inline-flex;align-items:center;justify-content:center;gap:6px;height:36px;padding:0 18px;border-radius:10px;border:1px solid rgba(96,165,250,.55);background:linear-gradient(135deg,#2563eb,#0d9488);color:#fff;font:650 13px/1 inherit;cursor:pointer;box-shadow:0 5px 18px rgba(37,99,235,.2);}
+.cdv-resume-btn:hover{filter:brightness(1.08);}
+.cdv-disabled-note{font-size:11.5px;color:var(--dsw-alias-label-tertiary,#94a3b8);}
+.cdv-page[data-paused="true"] .cdv-disabled-icon{background:rgba(245,158,11,.15);color:#fbbf24;}
+.cdv-page[data-enabled="false"] .cdv-disabled-icon{background:rgba(148,163,184,.14);color:#94a3b8;}
+.cdv-settings-advice{display:flex;align-items:flex-start;gap:9px;padding:11px 13px;border-radius:11px;color:var(--dsw-alias-label-primary,#1f2328);background:linear-gradient(100deg,rgba(59,130,246,.14),rgba(139,92,246,.09));border:1px solid rgba(96,165,250,.36);font-size:12.5px;line-height:1.75;}
+.cdv-settings-advice>div{display:flex;flex-direction:column;gap:2px;}
+.cdv-settings-advice b{font-weight:700;}
+.cdv-settings-advice span{color:var(--dsw-alias-label-secondary,#64748b);}
+.cdv-settings-card[data-tone="blue"]{border-left-color:#3b82f6;background:linear-gradient(110deg,rgba(59,130,246,.08),transparent 70%);}
+.cdv-settings-card[data-tone="green"]{border-left-color:#10b981;background:linear-gradient(110deg,rgba(16,185,129,.08),transparent 70%);}
+.cdv-settings-btn[data-tone="green"]{color:#fff;background:linear-gradient(135deg,#0d9488,#059669);border-color:transparent;}
+.cdv-settings-badge[data-tone="blue"]{color:#93c5fd;background:rgba(59,130,246,.18);}
+.cdv-settings-badge[data-tone="green"]{color:#6ee7b7;background:rgba(16,185,129,.18);}
+.cdv-settings-badge[data-tone="amber"]{color:#fde68a;background:rgba(245,158,11,.18);}
+.cdv-policy-choice{min-width:170px;justify-content:center;font-weight:650;}
+.cdv-policy-choice[aria-pressed="false"]{opacity:1;color:var(--dsw-alias-label-primary,#cbd5e1);background:rgba(148,163,184,.12);border-color:rgba(148,163,184,.48);box-shadow:none;outline:none;}
+.cdv-policy-choice[data-choice="ask"][aria-pressed="true"]{color:#fff;background:linear-gradient(135deg,#2563eb,#1d4ed8);border-color:transparent;box-shadow:0 0 0 2px rgba(96,165,250,.30);outline:none;}
+.cdv-policy-choice[data-choice="auto"][aria-pressed="true"]{color:#fff;background:linear-gradient(135deg,#0d9488,#059669);border-color:transparent;box-shadow:0 0 0 2px rgba(45,212,191,.30);outline:none;}
+.cdv-settings-ok[data-tone="green"]{color:#6ee7b7;}
+.cdv-settings-ok[data-tone="gray"]{color:#cbd5e1;}
+.cdv-banner-info{color:#93c5fd;background:rgba(59,130,246,.11);border-color:rgba(96,165,250,.30);}
+@media (min-width:720px){.cdv-head{padding:16px 20px 14px;}.cdv-tabs{padding:8px 20px 0;}.cdv-body{padding:18px 20px 24px;}.cdv-foot{padding:9px 20px;}.cdv-alerts{padding:10px 20px 0;}}
+@media (max-width:520px){.cdv-head{padding:12px 12px 10px;}.cdv-tabs{padding:6px 10px 0;}.cdv-body{padding:12px 12px 16px;gap:12px;}.cdv-alerts{padding:8px 12px 0;}}
+.cdv-translate-btn{align-self:flex-start;margin-top:2px;color:#93c5fd;background:rgba(59,130,246,.12);border-color:rgba(96,165,250,.34);}
+.cdv-translation{margin-top:5px;padding:10px 11px;border-radius:9px;border:1px solid rgba(96,165,250,.32);border-left:3px solid #60a5fa;background:rgba(59,130,246,.085);display:flex;flex-direction:column;gap:5px;}
+.cdv-translation-note{font-size:11.5px;line-height:1.55;color:#93c5fd;font-weight:600;}
+.cdv-translation-text{font-size:13px;line-height:1.75;white-space:pre-wrap;overflow-wrap:anywhere;color:var(--dsw-alias-label-primary,#e5edf8);}
+.cdv-settings-select{width:auto;min-width:118px;padding-right:30px;cursor:pointer;}
+.cdv-page[data-compact="true"] .cdv-lane>.cdv-lane-text,
+.cdv-page[data-compact="true"] .cdv-lane>.cdv-hint,
+.cdv-page[data-compact="true"] .cdv-lane>.cdv-queue-reason,
+.cdv-page[data-compact="true"] .cdv-lane>.cdv-checkpoint,
+.cdv-page[data-compact="true"] .cdv-lane>.cdv-lane-note,
+.cdv-page[data-compact="true"] .cdv-lane>.cdv-lane-updates{display:none;}
+.cdv-page[data-compact="true"] .cdv-lane{padding:9px 11px;gap:5px;}
+.cdv-page[data-compact="true"] .cdv-lane-output{max-height:114px;}
+.cdv-page[data-compact="true"] .cdv-group .cdv-entry-actions,.cdv-page[data-compact="true"] .cdv-group .cdv-revisions,.cdv-page[data-compact="true"] .cdv-group .cdv-entry-rationale,.cdv-page[data-compact="true"] .cdv-card>.cdv-hint,.cdv-page[data-compact="true"] .cdv-utterances{display:none;}
+.cdv-intake textarea{display:block;width:100%;box-sizing:border-box;margin:5px 0 9px;font:inherit;color:var(--dsw-alias-label-primary,#cbd5e1);background:rgba(148,163,184,.10);border:1px solid rgba(148,163,184,.38);border-radius:8px;padding:8px;resize:vertical;}
+.cdv-intake .cdv-compose-actions{justify-content:flex-end;margin-top:4px;}
+.cdv-fold-bar{display:flex;flex-wrap:wrap;gap:5px;padding:2px 0 3px;}
+.cdv-fold-chip{font-size:11px;padding:3px 8px;border-radius:999px;border:1px solid rgba(148,163,184,.35);}
+
+`;
+
+    // ───────────────────────────── Shared UI ─────────────────────────────
+    function Flash({ flash, onDismiss }) {
+      if (!flash) return null;
+      const icon = flash.tone === 'ok' ? 'check' : flash.tone === 'warn' || flash.tone === 'bad' ? 'alert' : 'info';
+      const runAction = () => {
+        const action = flash.onAction;
+        onDismiss();
+        if (typeof action === 'function') action();
+      };
+      return h(
+        'div',
+        { className: 'cdv-toast', 'data-tone': flash.tone || 'info', role: flash.tone === 'bad' || flash.tone === 'warn' ? 'alert' : 'status', 'aria-live': flash.tone === 'ok' ? 'polite' : 'assertive' },
+        h(Icon, { name: icon, size: 14 }),
+        h('span', { className: 'cdv-toast-text' }, flash.text),
+        flash.actionLabel && h('button', { type: 'button', className: 'cdv-toast-action', onClick: runAction }, flash.actionLabel),
+        h('button', { type: 'button', className: 'cdv-toast-close', 'aria-label': '关闭提示', title: '关闭提示', onClick: onDismiss }, h(Icon, { name: 'close', size: 12 })),
+      );
+    }
+
+    // ───────────────────────────── Brief tab ─────────────────────────────
+    function BriefTab({ view, sessionId, busy, mutate, setFlash }) {
+      const initial = getDraft(sessionId);
+      const [editingGoal, setEditingGoal] = useState(initial.editingGoal);
+      const [goalDraft, setGoalDraft] = useState(initial.goalText);
+      const [adding, setAdding] = useState(initial.adding);
+      const [kind, setKind] = useState(initial.kind || 'constraint');
+      const [text, setText] = useState(initial.text);
+      const [rationale, setRationale] = useState(initial.rationale);
+      const [editingId, setEditingId] = useState(initial.editingId);
+      const [editText, setEditText] = useState(initial.editText);
+      const [editRationale, setEditRationale] = useState(initial.editRationale);
+      const [confirmClearGoal, setConfirmClearGoal] = useState(false);
+      const [folds, toggleFold] = useSectionFolds('brief', sessionId);
+      const limits = view.limits || {};
+      const active = view.entries.filter((e) => e.status === 'active');
+      const retired = view.entries.filter((e) => e.status === 'retired');
+      const foldItems = [['goal', '目标']];
+      KIND_ORDER.forEach((k) => { if (active.some((e) => e.kind === k)) foldItems.push([`kind-${k}`, view.kinds?.[k]?.label || KIND_FALLBACK[k]]); });
+      foldItems.push(['add', '添加共识']);
+      if (view.events.length > 0) foldItems.push(['activity', '最近动态']);
+      const isEmpty = !view.goal && active.length === 0;
+      const draft = getDraft(sessionId);
+      const addHasDraft = hasAddDraft(draft);
+      const goalDirty = goalDraft.trim() !== (view.goal ? view.goal.text : '');
+
+      const startGoal = () => {
+        const initialText = view.goal ? view.goal.text : '';
+        setGoalDraft(initialText);
+        setEditingGoal(true);
+        setConfirmClearGoal(false);
+        saveDraft(sessionId, { editingGoal: true, goalText: initialText });
+        setFlash(null);
+      };
+      const changeGoal = (value) => {
+        setGoalDraft(value);
+        setConfirmClearGoal(false);
+        saveDraft(sessionId, { editingGoal: true, goalText: value });
+      };
+      const discardGoal = () => {
+        setEditingGoal(false);
+        setGoalDraft('');
+        setConfirmClearGoal(false);
+        saveDraft(sessionId, { editingGoal: false, goalText: '' });
+      };
+      const saveGoal = async () => {
+        if (!goalDraft.trim() || busy || !goalDirty) return;
+        const done = await mutate('set_goal', { text: goalDraft }, 'set_goal');
+        if (done) {
+          setEditingGoal(false);
+          setGoalDraft('');
+          saveDraft(sessionId, { editingGoal: false, goalText: '' });
+          setFlash({ tone: 'ok', text: '目标已保存，同工作区的成员会立即看到。' });
+        }
+      };
+      const clearGoal = async () => {
+        if (busy) return;
+        if (!confirmClearGoal) {
+          setConfirmClearGoal(true);
+          return;
+        }
+        const done = await mutate('clear_goal', {}, 'clear_goal');
+        if (done) {
+          setEditingGoal(false);
+          setGoalDraft('');
+          setConfirmClearGoal(false);
+          saveDraft(sessionId, { editingGoal: false, goalText: '' });
+          setFlash({ tone: 'ok', text: '目标已清除，可以随时写下新的目标。' });
+        }
+      };
+
+      const startAdding = () => {
+        setAdding(true);
+        saveDraft(sessionId, { adding: true });
+        setFlash(null);
+      };
+      const stashAdd = () => {
+        setAdding(false);
+        saveDraft(sessionId, { adding: false });
+      };
+      const discardAdd = () => {
+        setAdding(false);
+        setKind('constraint');
+        setText('');
+        setRationale('');
+        saveDraft(sessionId, { adding: false, kind: 'constraint', text: '', rationale: '' });
+        setFlash({ tone: 'info', text: '未提交的草稿已丢弃。' });
+      };
+      const chooseKind = (next) => {
+        setKind(next);
+        saveDraft(sessionId, { kind: next });
+      };
+      const changeAddText = (value) => {
+        setText(value);
+        saveDraft(sessionId, { adding: true, text: value });
+      };
+      const changeAddRationale = (value) => {
+        setRationale(value);
+        saveDraft(sessionId, { adding: true, rationale: value });
+      };
+      const submitEntry = async () => {
+        if (!text.trim() || busy) return;
+        const done = await mutate('add_entry', { kind, text, rationale: rationale.trim() || undefined }, 'add_entry');
+        if (done) {
+          setText('');
+          setRationale('');
+          setAdding(false);
+          saveDraft(sessionId, { adding: false, text: '', rationale: '', kind });
+          setFlash({ tone: 'ok', text: `已记下这条${view.kinds?.[kind]?.label || KIND_FALLBACK[kind]}，同工作区的成员已可见。` });
+        }
+      };
+
+      const startEdit = (e) => {
+        setEditingId(e.id);
+        setEditText(e.text);
+        setEditRationale(e.rationale || '');
+        saveDraft(sessionId, { editingId: e.id, editText: e.text, editRationale: e.rationale || '' });
+        setFlash(null);
+      };
+      const changeEditText = (value) => {
+        setEditText(value);
+        saveDraft(sessionId, { editingId, editText: value });
+      };
+      const changeEditRationale = (value) => {
+        setEditRationale(value);
+        saveDraft(sessionId, { editingId, editRationale: value });
+      };
+      const cancelEdit = () => {
+        setEditingId(null);
+        setEditText('');
+        setEditRationale('');
+        saveDraft(sessionId, { editingId: null, editText: '', editRationale: '' });
+      };
+      const submitEdit = async (id) => {
+        if (!editText.trim() || busy) return;
+        const done = await mutate('update_entry', { id, text: editText, rationale: editRationale.trim() }, `edit:${id}`);
+        if (done) {
+          setEditingId(null);
+          setEditText('');
+          setEditRationale('');
+          saveDraft(sessionId, { editingId: null, editText: '', editRationale: '' });
+          setFlash({ tone: 'ok', text: `已修订 ${id} 并记录修订前后内容。` });
+        }
+      };
+
+      const restoreEntry = async (id) => {
+        const done = await mutate('restore_entry', { id }, `restore:${id}`);
+        if (done) setFlash({ tone: 'ok', text: `已恢复 ${id}，它重新进入共享简报。` });
+      };
+      const retireEntry = async (id) => {
+        const done = await mutate('retire_entry', { id }, `retire:${id}`);
+        if (done) {
+          setFlash({ tone: 'ok', text: `已移除 ${id}，它不再进入简报。`, actionLabel: '撤销', onAction: () => restoreEntry(id) });
+        }
+      };
+      const eventLimit = [10, 20, 30, 50].includes(Number(view.eventLimit)) ? Number(view.eventLimit) : 10;
+      const events = view.events.slice(-eventLimit).reverse();
+
+      const goalView = h(
+        'div',
+        { className: 'cdv-card cdv-goal' },
+        h(
+          'div',
+          { className: 'cdv-eyebrow' },
+          h('span', null, '目标'),
+          view.goal && !editingGoal && h('button', { type: 'button', className: 'cdv-linkbtn', onClick: startGoal }, h(Icon, { name: 'edit', size: 12 }), '编辑'),
+        ),
+        editingGoal
+          ? h(
+              'div',
+              { className: 'cdv-form' },
+              h('textarea', {
+                className: 'cdv-textarea',
+                value: goalDraft,
+                autoFocus: true,
+                maxLength: limits.goal || 600,
+                placeholder: '大家要一起完成什么？写成一句话。',
+                'aria-label': '共享目标',
+                onChange: (e) => changeGoal(e.target.value),
+                onKeyDown: (e) => {
+                  if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+                    e.preventDefault();
+                    saveGoal();
+                  }
+                },
+              }),
+              h(
+                'div',
+                { className: 'cdv-row' },
+                h('button', { type: 'button', className: 'cdv-btn cdv-btn-primary', disabled: !!busy || !goalDraft.trim() || !goalDirty, onClick: saveGoal }, busy === 'set_goal' ? '保存中…' : '保存目标'),
+                h('button', { type: 'button', className: 'cdv-btn cdv-btn-ghost', disabled: !!busy, onClick: discardGoal }, '放弃修改'),
+                view.goal &&
+                  h(
+                    'button',
+                    { type: 'button', className: `cdv-btn ${confirmClearGoal ? 'cdv-btn-danger-soft' : 'cdv-linkbtn'}`, style: { marginLeft: 'auto' }, disabled: !!busy, onClick: clearGoal, title: '清除后共享目标为空' },
+                    busy === 'clear_goal' ? '清除中…' : confirmClearGoal ? '再点一次确认清除' : '清除目标',
+                  ),
+              ),
+              h('div', { className: 'cdv-hint cdv-draft-note' }, h(Icon, { name: 'check', size: 11 }), '草稿会自动保留，关闭面板不会丢失。'),
+            )
+          : view.goal
+            ? h(
+                React.Fragment,
+                null,
+                h('div', { className: 'cdv-goal-text' }, view.goal.text),
+                h(
+                  'div',
+                  { className: 'cdv-meta' },
+                  isHumanOwned(view.goal) && h('span', { className: 'cdv-chip cdv-chip-human', title: '用户手写的目标受保护，Agent 不能直接覆盖' }, '你手写 · 受保护'),
+                  h('span', { title: fullTime(view.goal.at) }, `${whoLabel(view.goal.by)} · ${fmtTime(view.goal.at)} 更新`),
+                ),
+              )
+            : h(
+                React.Fragment,
+                null,
+                h('div', { className: 'cdv-goal-empty' }, '还没有共享目标。写下来，所有成员和每次新回合都会看到。'),
+                h('div', { className: 'cdv-row', style: { marginTop: 8 } }, h('button', { type: 'button', className: 'cdv-btn cdv-btn-primary', onClick: startGoal }, '设定目标')),
+              ),
+      );
+
+      const entryView = (e) => {
+        const editing = editingId === e.id;
+        if (editing) {
+          return h(
+            'div',
+            { className: 'cdv-card cdv-form', key: e.id },
+            h('div', { className: 'cdv-eyebrow', style: { marginBottom: 0 } }, h('span', null, `修订 ${e.id} · ${view.kinds?.[e.kind]?.label || KIND_FALLBACK[e.kind]}`)),
+            h('textarea', {
+              className: 'cdv-textarea',
+              value: editText,
+              autoFocus: true,
+              maxLength: limits.entryText || 2000,
+              'aria-label': `修订 ${e.id} 的内容`,
+              onChange: (ev) => changeEditText(ev.target.value),
+              onKeyDown: (ev) => {
+                if ((ev.metaKey || ev.ctrlKey) && ev.key === 'Enter') {
+                  ev.preventDefault();
+                  submitEdit(e.id);
+                }
+              },
+            }),
+            h(
+              'label',
+              { className: 'cdv-field' },
+              h('span', { className: 'cdv-field-label' }, '理由 / 补充说明（可选）'),
+              h('input', {
+                className: 'cdv-input',
+                value: editRationale,
+                maxLength: limits.rationale || 1000,
+                placeholder: '留空可清除原有理由',
+                'aria-label': '修订后的理由或补充说明',
+                onChange: (ev) => changeEditRationale(ev.target.value),
+              }),
+            ),
+            h(
+              'div',
+              { className: 'cdv-row' },
+              h('button', { type: 'button', className: 'cdv-btn cdv-btn-primary', disabled: !!busy || !editText.trim() || (editText === e.text && editRationale.trim() === (e.rationale || '')), onClick: () => submitEdit(e.id) }, busy === `edit:${e.id}` ? '保存中…' : '保存修订'),
+              h('button', { type: 'button', className: 'cdv-btn cdv-btn-ghost', disabled: !!busy, onClick: cancelEdit }, '取消'),
+              h('span', { className: 'cdv-hint', style: { marginLeft: 'auto' } }, `${editText.length}/${limits.entryText || 2000}`),
+            ),
+            h('div', { className: 'cdv-hint cdv-draft-note' }, h(Icon, { name: 'check', size: 11 }), '旧版本会写入修订记录；草稿关闭面板也不会丢失。'),
+          );
+        }
+        const revisions = Array.isArray(e.revisions) ? e.revisions : [];
+        return h(
+          'div',
+          { className: 'cdv-entry', key: e.id, 'data-kind': e.kind },
+          h('div', { className: 'cdv-entry-top' }, h('span', { className: 'cdv-id', title: `条目 ${e.id}` }, e.id), h('div', { className: 'cdv-text' }, e.text)),
+          e.rationale && h('div', { className: 'cdv-rationale' }, e.rationale),
+          h(
+            'div',
+            { className: 'cdv-meta' },
+                isHumanOwned(e) && h('span', { className: 'cdv-chip cdv-chip-human', title: '用户手写或确认过的内容受保护，Agent 不能直接改写或移除' }, e.by?.role === 'human' ? '用户写的 · 受保护' : '用户确认的 · 受保护'),
+            h('span', { className: 'who', title: whoLabel(e.by) }, whoLabel(e.by)),
+            h('span', { className: 'cdv-dot-sep' }),
+            h('span', { title: fullTime(e.at) }, fmtTime(e.at)),
+            e.editedAt && h('span', { className: 'cdv-chip cdv-chip-neutral', title: fullTime(e.editedAt) }, `已修订 ${revisions.length || ''}`.trim()),
+            h(
+              'div',
+              { className: 'cdv-entry-actions' },
+              h('button', { type: 'button', className: 'cdv-actionbtn', disabled: !!busy, onClick: () => startEdit(e), title: `修订 ${e.id}`, 'aria-label': `编辑 ${e.id}` }, h(Icon, { name: 'edit', size: 12 }), '编辑'),
+              h('button', { type: 'button', className: 'cdv-actionbtn', disabled: !!busy, 'data-danger': 'true', onClick: () => retireEntry(e.id), title: '移除后不再生效，可在提示条撤销', 'aria-label': `移除 ${e.id}` }, '移除'),
+            ),
+          ),
+          e.editedAt && revisions.length > 0 &&
+            h(
+              'details',
+              { className: 'cdv-revisions' },
+              h('summary', null, `修订记录（${revisions.length}）· 查看此前版本`),
+              [...revisions].reverse().map((r, i) =>
+                h(
+                  'div',
+                  { className: 'cdv-revision', key: `${r.at}-${i}` },
+                  h('div', { className: 'cdv-meta', style: { marginLeft: 0 } }, `${whoLabel(r.by)} 修改 · ${fmtTime(r.at)}`),
+                  h('div', { className: 'cdv-revision-text' }, r.previous?.text || '（旧版本内容未记录）'),
+                  r.previous?.rationale && h('div', { className: 'cdv-rationale', style: { margin: '3px 0 0 0' } }, `原理由：${r.previous.rationale}`),
+                ),
+              ),
+            ),
+          e.editedAt && revisions.length === 0 && h('div', { className: 'cdv-revisions-empty' }, '此前由旧版插件修订，未记录修改前后差异。'),
+        );
+      };
+
+      const addBox = adding
+        ? h(
+            'div',
+            { className: 'cdv-card cdv-form' },
+            h('div', { className: 'cdv-eyebrow', style: { marginBottom: 0 } }, h('span', null, '添加共识'), addHasDraft && h('span', { className: 'cdv-draft-note', style: { fontWeight: 400 } }, '草稿已保留')),
+            h(
+              'div',
+              { className: 'cdv-chips', role: 'group', 'aria-label': '条目类型' },
+              KIND_ORDER.map((k) =>
+                h('button', { key: k, type: 'button', className: 'cdv-chip-btn', 'data-active': kind === k ? 'true' : undefined, 'aria-pressed': kind === k, onClick: () => chooseKind(k) }, view.kinds?.[k]?.label || KIND_FALLBACK[k]),
+              ),
+            ),
+            h('div', { className: 'cdv-hint' }, KIND_COPY[kind].hint),
+            h('textarea', {
+              className: 'cdv-textarea',
+              value: text,
+              autoFocus: true,
+              maxLength: limits.entryText || 2000,
+              placeholder: KIND_COPY[kind].placeholder,
+              'aria-label': '共识内容',
+              onChange: (e) => changeAddText(e.target.value),
+              onKeyDown: (e) => {
+                if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+                  e.preventDefault();
+                  submitEntry();
+                }
+              },
+            }),
+            h(
+              'label',
+              { className: 'cdv-field' },
+              h('span', { className: 'cdv-field-label' }, '理由 / 补充说明（可选）'),
+              h('input', {
+                className: 'cdv-input',
+                value: rationale,
+                maxLength: limits.rationale || 1000,
+                placeholder: '为什么定下这条？写下来，后来的人更容易判断。',
+                'aria-label': '理由或补充说明',
+                onChange: (e) => changeAddRationale(e.target.value),
+              }),
+            ),
+            h(
+              'div',
+              { className: 'cdv-row' },
+              h('button', { type: 'button', className: 'cdv-btn cdv-btn-primary', disabled: !!busy || !text.trim(), onClick: submitEntry }, busy === 'add_entry' ? '保存中…' : '记下这条'),
+              h('button', { type: 'button', className: 'cdv-btn cdv-btn-ghost', disabled: !!busy, onClick: stashAdd }, '暂存并收起'),
+              h('span', { className: 'cdv-hint', style: { marginLeft: 'auto' } }, `${text.length}/${limits.entryText || 2000}`),
+            ),
+            h('div', { className: 'cdv-hint cdv-draft-note' }, h(Icon, { name: 'check', size: 11 }), '草稿会自动保留，关闭面板不会丢失；⌘/Ctrl + Enter 可保存。'),
+          )
+        : addHasDraft
+          ? h(
+              'div',
+              { className: 'cdv-row' },
+              h('button', { type: 'button', className: 'cdv-btn cdv-btn-soft', onClick: startAdding }, h(Icon, { name: 'edit', size: 13 }), `继续编辑草稿（${text.trim().length} 字）`),
+              h('button', { type: 'button', className: 'cdv-linkbtn', onClick: discardAdd }, '丢弃草稿'),
+            )
+          : h('button', { type: 'button', className: 'cdv-btn cdv-btn-soft', style: { alignSelf: 'flex-start' }, onClick: startAdding }, h(Icon, { name: 'plus', size: 13 }), '添加一条共识');
+
+      return h(
+        React.Fragment,
+        null,
+        h(FoldControls, { namespace: 'brief', items: foldItems, folds, toggle: toggleFold }),
+        h(FoldBlock, { namespace: 'brief', id: 'goal', folds }, goalView),
+        isEmpty && !adding &&
+          h(
+            'div',
+            { className: 'cdv-empty' },
+            h('div', { className: 'cdv-empty-icon' }, h(Icon, { name: 'inbox', size: 20 })),
+            h('div', { className: 'cdv-empty-title' }, '把共识放在明面上'),
+            h('div', { className: 'cdv-empty-desc' }, '硬约束、已定决策、接口契约和产物索引都会自动同步给同工作区的 agent，也会成为它们的系统提示简报。'),
+          ),
+        KIND_ORDER.map((k) => {
+          const list = active.filter((e) => e.kind === k);
+          if (!list.length) return null;
+          return h(
+            FoldBlock,
+            { namespace: 'brief', id: `kind-${k}`, key: k, folds },
+            h(
+              'div',
+              { className: 'cdv-card cdv-group', 'data-kind': k },
+              h('div', { className: 'cdv-group-title' }, h('span', null, view.kinds?.[k]?.label || KIND_FALLBACK[k]), h('span', { className: 'cdv-eyebrow-count', style: { marginLeft: 'auto', fontWeight: 500 } }, list.length)),
+              list.map(entryView),
+            ),
+          );
+        }),
+        h(FoldBlock, { namespace: 'brief', id: 'add', folds }, addBox),
+        retired.length > 0 &&
+          h(
+            'details',
+            { className: 'cdv-archive' },
+            h('summary', null, `已移除的条目（${retired.length}）· 可恢复`),
+            retired.map((e) =>
+              h(
+                'div',
+                { className: 'cdv-archived-item', key: e.id },
+                h(
+                  'div',
+                  { className: 'cdv-archived-text' },
+                  h('span', { className: 'cdv-id', style: { marginRight: 5 } }, e.id),
+                  e.text,
+                ),
+                h('button', { type: 'button', className: 'cdv-actionbtn', disabled: !!busy, onClick: () => restoreEntry(e.id) }, busy === `restore:${e.id}` ? '恢复中…' : '恢复'),
+              ),
+            ),
+          ),
+        events.length > 0 &&
+          h(FoldBlock, { namespace: 'brief', id: 'activity', folds },
+            h(
+              'div',
+              null,
+              h('div', { className: 'cdv-section-title', 'data-testid': 'recent-activity-title' }, `最近动态 · 显示 ${events.length} / ${view.events.length} 条`),
+              h(
+                'ul',
+                { className: 'cdv-activity' },
+                events.map((ev, i) =>
+                  h(
+                    'li',
+                    { key: `${ev.at}-${i}` },
+                    h('span', { className: 'cdv-activity-dot' }),
+                    h('span', { className: 'cdv-activity-text' }, ev.text),
+                    h('time', { title: fullTime(ev.at) }, fmtTime(ev.at)),
+                  ),
+                ),
+              ),
+            ),
+          ),
+      );
+    }
+
+    // ───────────────────────────── Inbox tab ─────────────────────────────
+    function QuestionCard({ q, view, busy, mutate, setFlash, queueMeta }) {
+      const [selected, setSelected] = useState(null);
+      const [comment, setComment] = useState('');
+      const [confirming, setConfirming] = useState(false);
+      const busyKey = `answer:${q.id}`;
+      const answering = busy === busyKey;
+      const risky = q.risk === 'high' || q.reversible !== true;
+      const selectedOption = q.options.find((o) => o.id === selected) || null;
+      const submit = async () => {
+        if (!selected || busy) return;
+        if (risky && !confirming) {
+          setConfirming(true);
+          return;
+        }
+        const done = await mutate('answer', { questionId: q.id, optionId: selected, comment: comment.trim() || undefined }, busyKey);
+        if (done) {
+          const name = whoLabel(q.by);
+          setFlash(
+            done.delivered
+              ? { tone: 'ok', text: `已答复 ${q.id}。结论已写入共享简报，并进入 ${name} 的会话队列等待处理；入队不等于已被读取。` }
+              : { tone: 'warn', text: `已答复 ${q.id}，结论已安全写入共享简报；但尚未送达 ${name} 的原会话。可在下方历史记录中重试送回。` },
+          );
+        }
+      };
+      return h(
+        'div',
+        { className: 'cdv-qcard' },
+        h(
+          'div',
+          { className: 'cdv-qhead' },
+          h('span', { className: 'cdv-id', style: { marginTop: 0, color: 'var(--dsw-alias-brand-primary,#2563eb)', background: 'rgba(37,99,235,.1)' } }, q.id),
+          h('span', { className: `cdv-chip cdv-chip-${q.risk}` }, RISK_LABEL[q.risk] || q.risk),
+          h('span', { className: 'cdv-chip cdv-chip-neutral' }, q.reversible ? '可逆' : '不可逆'),
+          h('span', { className: 'cdv-meta' }, `${whoLabel(q.by)} 提出`),
+        ),
+        queueMeta && h('div', { className: 'cdv-queue-reason', 'data-testid': `question-why-${q.id}` }, h('b', null, `收件箱第 ${queueMeta.rank} 位`), h('span', null, queueMeta.reasons.join(' · '))),
+        h('div', { className: 'cdv-qtitle' }, q.question),
+        q.context && h('div', { className: 'cdv-context' }, q.context),
+        q.rationale && h('div', { className: 'cdv-reco' }, h('b', null, q.recommended ? '提问者推荐' : '推荐理由'), q.rationale),
+        h(
+          'div',
+          { className: 'cdv-options', role: 'radiogroup', 'aria-label': q.question },
+          q.options.map((o) =>
+            h(
+              'label',
+              { className: 'cdv-opt', 'data-selected': selected === o.id ? 'true' : undefined, key: o.id },
+              h('input', {
+                type: 'radio',
+                name: `cdv-${view.workspace}-${q.id}`,
+                value: o.id,
+                checked: selected === o.id,
+                disabled: answering || (confirming && selected === o.id),
+                onChange: () => {
+                  setSelected(o.id);
+                  setConfirming(false);
+                },
+              }),
+              h(
+                'span',
+                { className: 'cdv-opt-body' },
+                h('span', { className: 'cdv-opt-label' }, h('span', { className: 'cdv-opt-id' }, o.id), h('span', null, o.label), o.id === q.recommended && h('span', { className: 'cdv-chip cdv-chip-brand' }, '推荐')),
+                o.description && h('span', { className: 'cdv-opt-desc' }, o.description),
+              ),
+            ),
+          ),
+        ),
+        h(
+          'label',
+          { className: 'cdv-field' },
+          h('span', { className: 'cdv-field-label' }, '补充说明 / 附加条件（可选，会写进共享简报）'),
+          h('textarea', {
+            className: 'cdv-textarea',
+            style: { minHeight: 52 },
+            rows: 2,
+            value: comment,
+            disabled: answering,
+            maxLength: (view.limits && view.limits.comment) || 1000,
+            placeholder: '例如：可以按推荐方案做，但先别动线上数据',
+            onChange: (e) => setComment(e.target.value),
+          }),
+        ),
+        confirming &&
+          selectedOption &&
+          h(
+            'div',
+            { className: 'cdv-confirm', role: 'alert' },
+            h('div', { className: 'cdv-confirm-title' }, h(Icon, { name: 'alert', size: 15 }), `请确认：${RISK_LABEL[q.risk] || q.risk} · ${q.reversible ? '可逆' : '不可逆'}`),
+            h(
+              'div',
+              { className: 'cdv-confirm-text' },
+              `你将选择「${selectedOption.label}」。提交后会立即把结论写入共享简报并生成已定决策${q.reversible ? '' : '，且这里没有撤回或改选入口'}。`,
+              q.risk === 'high' ? ' 提问者把这项标记为高风险，请再读一遍选项说明。' : '',
+            ),
+            h(
+              'div',
+              { className: 'cdv-row' },
+              h('button', { type: 'button', className: 'cdv-btn cdv-btn-primary', disabled: !!busy, onClick: submit }, answering ? '发送中…' : '确认提交答复'),
+              h('button', { type: 'button', className: 'cdv-btn cdv-btn-ghost', disabled: answering, onClick: () => setConfirming(false) }, '返回修改'),
+            ),
+          ),
+        h(
+          'div',
+          { className: 'cdv-row cdv-spread' },
+          h('span', { className: 'cdv-meta' }, `由 ${whoLabel(q.by)} 提出 · ${fmtTime(q.createdAt)}`),
+          !confirming &&
+            h(
+              'button',
+              { type: 'button', className: 'cdv-btn cdv-btn-primary', disabled: !!busy || !selected, onClick: submit },
+              h(Icon, { name: 'send', size: 13 }),
+              answering ? '发送中…' : risky && selected ? '提交答复（需确认）' : '发送答复',
+            ),
+        ),
+      );
+    }
+
+    function InboxTab({ view, sessionId, busy, mutate, setFlash }) {
+      const [folds, toggleFold] = useSectionFolds('inbox', sessionId);
+      const queueById = Object.fromEntries((view.questionQueue || []).map((row) => [row.id, row]));
+      const open = view.questions.filter((q) => q.status === 'open').sort((a, b) => (queueById[a.id]?.rank ?? 999) - (queueById[b.id]?.rank ?? 999));
+      const closed = view.questions.filter((q) => q.status !== 'open').slice(-8).reverse();
+      const foldItems = [];
+      if (open.length > 0) foldItems.push(['open', `待决问题（${open.length}）`]);
+      if (closed.length > 0) foldItems.push(['closed', `已结束（${closed.length}）`]);
+      const queuePolicy = view.queuePolicy?.questions;
+      const retry = async (q) => {
+        const busyKey = `retry:${q.id}`;
+        const done = await mutate('retry_delivery', { questionId: q.id }, busyKey);
+        if (done) {
+          setFlash(
+            done.delivered
+              ? done.alreadyQueued
+                ? { tone: 'info', text: `${q.id} 已经在原会话队列中，无需重复发送。` }
+                : { tone: 'ok', text: `已重新送回 ${q.id}，消息已进入 ${whoLabel(q.by)} 的会话队列等待处理。` }
+              : { tone: 'warn', text: `仍未送达 ${q.id}：${done.deliveryError || '原会话暂不可用'}。结论仍安全保存在共享简报。` },
+          );
+        }
+      };
+      return h(
+        React.Fragment,
+        null,
+        foldItems.length > 0 && h(FoldControls, { namespace: 'inbox', items: foldItems, folds, toggle: toggleFold }),
+        open.length === 0
+          ? h(
+              'div',
+              { className: 'cdv-empty' },
+              h('div', { className: 'cdv-empty-icon' }, h(Icon, { name: 'inbox', size: 20 })),
+              h('div', { className: 'cdv-empty-title' }, '没有待你拍板的问题'),
+              h('div', { className: 'cdv-empty-desc' }, 'agent 拿不准、需要你定方向时，会带着选项和推荐出现在这里。你可以继续做自己的事，不必守着。'),
+            )
+          : h(
+            FoldBlock,
+            { namespace: 'inbox', id: 'open', folds },
+            h(
+              React.Fragment,
+              null,
+              queuePolicy && h('details', { className: 'cdv-queue-guide', 'data-testid': 'question-queue-policy' }, h('summary', null, `为什么这样排？${queuePolicy.title}`), h('div', null, queuePolicy.detail)),
+              open.map((q) => h(QuestionCard, { key: `${q.id}-${q.createdAt}`, q, view, busy, mutate, setFlash, queueMeta: queueById[q.id] })),
+            ),
+          ),
+        closed.length > 0 &&
+          h(FoldBlock, { namespace: 'inbox', id: 'closed', folds },
+            h(
+              'div',
+              null,
+              h('div', { className: 'cdv-section-title' }, '已结束', h('span', { style: { fontWeight: 500 } }, closed.length)),
+              closed.map((q) =>
+                h(
+                  'div',
+                  { className: 'cdv-history-item', key: q.id },
+                h('div', { className: 'cdv-history-q' }, h('span', { className: 'cdv-id' }, q.id), h('span', { className: 'cdv-grow' }, q.question)),
+                q.status === 'answered'
+                  ? h(
+                      React.Fragment,
+                      null,
+                      h('div', { className: 'cdv-history-a' }, h('b', null, `你的选择：${q.answer.optionId}. ${q.answer.label}`), q.answer.comment ? `；${q.answer.comment}` : ''),
+                      h(
+                        'div',
+                        { className: 'cdv-delivery-row' },
+                        h(
+                          'span',
+                          { className: 'cdv-delivery', 'data-state': q.answer.delivered ? 'ok' : 'warn', title: fullTime(q.answer.deliveryUpdatedAt || q.answer.at) },
+                          h(Icon, { name: q.answer.delivered ? 'check' : 'alert', size: 12 }),
+                          q.answer.delivered ? `已入队 · 等待 ${whoLabel(q.by)} 处理（不等于已读）` : '尚未送达原会话 · 结论已保存',
+                        ),
+                        h('span', { className: 'cdv-meta' }, fmtTime(q.answer.at)),
+                        !q.answer.delivered &&
+                          h('button', { type: 'button', className: 'cdv-linkbtn', disabled: !!busy, onClick: () => retry(q) }, busy === `retry:${q.id}` ? '重试中…' : '重试送回'),
+                        !q.answer.delivered && q.answer.deliveryError && h('span', { className: 'cdv-delivery-error' }, `原因：${q.answer.deliveryError}`),
+                      ),
+                    )
+                  : h('div', { className: 'cdv-history-a', style: { color: 'var(--dsw-alias-label-tertiary,#8a94a3)' } }, '提问者已撤回这条请求'),
+                ),
+              ),
+            ),
+          ),
+      );
+    }
+
+    // ───────────────────────────── Data + native right-sidebar page ─────────────────────────────
+    // Each mounted surface owns a session-keyed feed. Switching sessions derives
+    // an empty view immediately (never the previous workspace for one frame),
+    // and successful mutations broadcast so the composer badge stays in sync.
+    function useCodriveData(sessionId, active, intervalMs) {
+      const key = sessionId || '';
+      const blank = () => ({ key, view: null, error: '', flash: null, busy: '' });
+      const [state, setState] = useState(blank);
+      const mounted = useRef(true);
+      const keyRef = useRef(key);
+      keyRef.current = key;
+      const refreshSeq = useRef(0);
+      const patch = useCallback((forKey, next) => {
+        setState((prev) => {
+          if (!mounted.current || keyRef.current !== forKey) return prev;
+          const base = prev.key === forKey ? prev : { key: forKey, view: null, error: '', flash: null, busy: '' };
+          return typeof next === 'function' ? next(base) : { ...base, ...next };
+        });
+      }, []);
+      useEffect(() => {
+        mounted.current = true;
+        return () => {
+          mounted.current = false;
+          refreshSeq.current += 1;
+        };
+      }, []);
+      useEffect(() => {
+        refreshSeq.current += 1;
+        setState({ key, view: null, error: '', flash: null, busy: '' });
+      }, [key]);
+
+      const refresh = useCallback(async () => {
+        if (!key) return;
+        const seq = ++refreshSeq.current;
+        try {
+          const data = await call(key, 'state');
+          if (!mounted.current || keyRef.current !== key || seq !== refreshSeq.current) return;
+          patch(key, (prev) => {
+            if (prev.view && JSON.stringify(prev.view) === JSON.stringify(data.state) && !prev.error) return prev;
+            return { ...prev, view: data.state, error: '' };
+          });
+        } catch (e) {
+          if (!mounted.current || keyRef.current !== key || seq !== refreshSeq.current) return;
+          patch(key, { error: e.message || String(e) });
+        }
+      }, [key, patch]);
+
+      useEffect(() => {
+        // Keep polling while globally off or locally paused: the quick toggle
+        // must remain available and reflect changes made from the settings page.
+        if (!key || !active) return undefined;
+        let stopped = false;
+        let timer = null;
+        const schedule = (ms) => { if (!stopped) timer = setTimeout(tick, ms); };
+        const tick = async () => {
+          if (stopped) return;
+          const hidden = typeof document !== 'undefined' && document.visibilityState === 'hidden';
+          if (hidden) { schedule(6000); return; }
+          await refresh();
+          const away = typeof document !== 'undefined' && document.hasFocus && !document.hasFocus();
+          // Hidden, unfocused panels back off to 6 s; mutations and regaining
+          // focus refresh immediately. Identical snapshots never re-render.
+          schedule(away ? Math.max(intervalMs, 6000) : Math.max(1500, intervalMs));
+        };
+        const onVisible = () => { if (!stopped && document.visibilityState === 'visible') { clearTimeout(timer); tick(); } };
+        document.addEventListener('visibilitychange', onVisible);
+        window.addEventListener('focus', onVisible);
+        schedule(Math.min(intervalMs, 800));
+        return () => { stopped = true; clearTimeout(timer); document.removeEventListener('visibilitychange', onVisible); window.removeEventListener('focus', onVisible); };
+      }, [key, active, intervalMs, refresh]);
+
+      useEffect(() => {
+        if (!key || typeof window === 'undefined' || typeof window.addEventListener !== 'function') return undefined;
+        const onSync = (event) => {
+          const detail = event && event.detail;
+          if (!detail || detail.sessionId !== key || !detail.state) return;
+          refreshSeq.current += 1;
+          patch(key, { view: detail.state, error: '' });
+        };
+        window.addEventListener('codrive:state', onSync);
+        const onSettings = (event) => {
+          const detail = event && event.detail;
+          if (!detail || typeof detail.enabled !== 'boolean') return;
+          patch(key, (prev) => (prev.view ? { ...prev, view: { ...prev.view, enabled: detail.enabled, ...(Number.isInteger(detail.eventLimit) ? { eventLimit: detail.eventLimit } : {}), ...(typeof detail.paused === 'boolean' ? { paused: detail.paused } : {}) } } : prev));
+        };
+        window.addEventListener('codrive:settings', onSettings);
+        return () => {
+          window.removeEventListener('codrive:state', onSync);
+          window.removeEventListener('codrive:settings', onSettings);
+        };
+      }, [key, patch]);
+
+      const mutate = useCallback(
+        async (method, payload, busyKey) => {
+          const forKey = key;
+          if (!forKey) return null;
+          patch(forKey, { busy: busyKey || method, flash: null });
+          try {
+            const data = await call(forKey, method, payload);
+            if (!mounted.current || keyRef.current !== forKey) return data;
+            refreshSeq.current += 1;
+            if (data.state) {
+              patch(forKey, { view: data.state, error: '', busy: '' });
+              try {
+                window.dispatchEvent(new CustomEvent('codrive:state', { detail: { sessionId: forKey, state: data.state } }));
+              } catch {}
+            } else {
+              patch(forKey, { busy: '' });
+            }
+            return data;
+          } catch (e) {
+            if (mounted.current && keyRef.current === forKey) patch(forKey, { busy: '', flash: { tone: 'bad', text: e.message || String(e) } });
+            return null;
+          }
+        },
+        [key, patch],
+      );
+      const setFlash = useCallback((flash) => patch(key, { flash }), [key, patch]);
+      const live = state.key === key ? state : { key, view: null, error: '', flash: null, busy: '' };
+      return { view: live.view, error: live.error, flash: live.flash, busy: live.busy, refresh, mutate, setFlash };
+    }
+
+    // ───────────────────────────── Collaboration tab ─────────────────────────────
+    // The human types only their own words. The host-side router decides whether
+    // an existing lane needs a steer, a veto, a priority change, or a new child
+    // Agent. The UI never asks the human to pre-classify a sentence.
+    const DISPATCH_LABELS = { create: '新建任务', update: '补充 / 修正', veto: '叫停', priority: '调整优先级', clarify: '需要向用户确认', note: '主会话已记录' };
+    const UTTERANCE_STATUS = {
+      received: '已收到原文',
+      routing: '正在理解并分派…',
+      awaiting_main: '原文已送达主会话，等待理解与修订设计',
+      delivery_failed: '原文已保存，但暂未送达主会话',
+      needs_user: '主会话需要你确认一点信息',
+      noted: '主会话已记录',
+      routed: '已转达',
+      fallback: '已按默认规则分派',
+      failed: '分派失败',
+    };
+    function excerpt(value, max) {
+      const s = String(value || '');
+      return s.length > max ? `${s.slice(0, max)}…（完整内容见共享简报或原会话）` : s;
+    }
+
+    function FlowTab({ view, sessionId, busy, mutate, flash, setFlash, draft, setDraft, refresh, compact, onCompact }) {
+      const [confirmPolicy, setConfirmPolicy] = useState(false);
+      const [stopId, setStopId] = useState('');
+      const [intake, setIntakeState] = useState(() => getDraft(sessionId).intake || null);
+      const setIntake = (next) => { setIntakeState(next); saveDraft(sessionId, { intake: next }); };
+      const [intakeBusy, setIntakeBusy] = useState(false);
+      const [cost, setCost] = useState(null);
+      const FOLD_KEY = `codrive.columns.v1:${sessionId}`;
+      const [folds, setFolds] = useState(() => { try { return JSON.parse(window.localStorage.getItem(FOLD_KEY) || '{}') || {}; } catch { return {}; } });
+      const toggleFold = (key) => setFolds((prev) => { const next = { ...prev, [key]: !prev[key] }; try { window.localStorage.setItem(FOLD_KEY, JSON.stringify(next)); } catch { /* private mode */ } return next; });
+      const foldBar = h('div', { className: 'cdv-fold-bar', 'data-testid': 'column-folds', 'aria-label': '逐栏折叠' },
+        [['cost', '费用'], ['policy', '决策方式'], ['compose', '请求输入'], ['intake', '解析草案'], ['tasks', '任务协作'], ['utterances', '最近原话']].filter(([key]) => key !== 'intake' || Boolean(intake)).map(([key, label]) => h('button', { key, type: 'button', className: 'cdv-actionbtn cdv-fold-chip', 'data-testid': `fold-${key}`, 'aria-expanded': folds[key] ? 'false' : 'true', onClick: () => toggleFold(key) }, `${folds[key] ? '展开' : '收起'}${label}`)));
+      useEffect(() => {
+        let stopped = false;
+        const loadCost = () => call(sessionId, 'cost_summary', {}).then((d) => { if (!stopped) setCost(d && d.cost ? d.cost : { available: false, reason: '未返回费用数据' }); }).catch(() => { if (!stopped) setCost({ available: false, reason: '暂时无法读取费用' }); });
+        loadCost();
+        const timer = setInterval(loadCost, 15000);
+        return () => { stopped = true; clearInterval(timer); };
+      }, [sessionId, view.updatedAt]);
+      const [translations, setTranslations] = useState({});
+      const [translatingId, setTranslatingId] = useState('');
+      const policy = view.policy || { mode: 'ask' };
+      const auto = policy.mode === 'auto';
+      const maxText = view.limits?.utterance || 4000;
+      const lanes = Array.isArray(view.lanes) ? view.lanes : [];
+      const utterances = Array.isArray(view.utterances) ? view.utterances : [];
+      const statuses = view.laneStatuses || {};
+      const laneQueue = view.laneQueue || { items: {}, capacities: {}, policy: view.queuePolicy?.lanes };
+      const sortedLanes = lanes.slice().sort((a, b) => (Number.isInteger(a.priority) ? a.priority : 5) - (Number.isInteger(b.priority) ? b.priority : 5) || String(a.createdAt || '').localeCompare(String(b.createdAt || '')) || String(a.id).localeCompare(String(b.id), undefined, { numeric: true }));
+      const recentUtterances = utterances.slice().reverse().slice(0, 5);
+      const text = draft;
+      const submitting = busy === 'utterance';
+      const savingPolicy = busy === 'set_policy';
+      const identity = view.identity || { role: 'main', isPrimary: true };
+      const isMain = identity.role === 'main';
+      const translateLane = async (lane) => {
+        if (!lane.lastOutput || translatingId) return;
+        if (translations[lane.id]) {
+          setTranslations((prev) => { const next = { ...prev }; delete next[lane.id]; return next; });
+          return;
+        }
+        setTranslatingId(lane.id);
+        try {
+          const data = await call(sessionId, 'translate', { text: lane.lastOutput });
+          if (data && data.translation && data.translation.text) setTranslations((prev) => ({ ...prev, [lane.id]: data.translation.text }));
+        } catch (error) {
+          setFlash({ tone: 'bad', text: (error && error.message) || '翻译暂时不可用，原文不受影响。' });
+        } finally {
+          setTranslatingId('');
+        }
+      };
+
+      const setMode = async (mode, confirm) => {
+        if (!isMain) return;
+        const data = await mutate('set_policy', { mode, confirm: confirm === true }, 'set_policy');
+        if (!data) return;
+        setConfirmPolicy(false);
+        if (mode === 'auto') {
+          const count = Array.isArray(data.autoResolved) ? data.autoResolved.length : 0;
+          setFlash({ tone: 'ok', text: count > 0 ? `已放宽为按推荐自动放行，并顺带处理了 ${count} 个已有待决请求；之后由这份授权沿用。` : '已放宽为按推荐自动放行。需要拍板且带推荐的请求会自动采用推荐继续；随时可在设置中改回「先询问用户」。' });
+        } else {
+          setFlash({ tone: 'info', text: '已改回「先询问用户」。此后仅确需用户决定的事项会留在决策收件箱。' });
+        }
+      };
+
+      const submit = async () => {
+        const value = text.trim();
+        if (!value || submitting || intakeBusy || !isMain) return;
+        setIntakeBusy(true);
+        try {
+          const data = await call(sessionId, 'intake_analyze', { text: value });
+          setIntake(data.intake);
+          setFlash({ tone: 'info', text: '已生成可编辑的解析草案；尚未发送给主会话，也尚未改动任务。请检查并修改后再确认。' });
+        } catch (error) {
+          setFlash({ tone: 'bad', text: (error && error.message) || String(error) });
+        } finally { setIntakeBusy(false); }
+      };
+      const confirmIntake = async () => {
+        if (!intake || intakeBusy || submitting) return;
+        setIntakeBusy(true);
+        try {
+          const fields = { raw: intake.raw, goal: intake.goal, constraints: intake.constraints, tasks: intake.tasks };
+          const row = syncFor(sessionId);
+          const nativeActions = row.actions;
+          if (nativeActions && typeof nativeActions.submit === 'function') {
+            // Record the user's edited draft locally, then let DSH submit the
+            // untouched human words. The visible bubble is the original text;
+            // no internal routing envelope is shown or sent as a second turn.
+            const recorded = await mutate('intake_record', fields, 'intake_record');
+            if (!recorded) return;
+            toNative(sessionId, intake.raw);
+            nativeActions.submit();
+            setIntake(null);
+            saveDraft(sessionId, { sayText: '', intake: null });
+            publishDraft(sessionId, '');
+            toNative(sessionId, '');
+            setFlash({ tone: 'ok', text: '已保存确认后的目标、硬约束与任务草案，并把你的原话交回 DSH 原生提交。内部解析与路由不会显示为你的消息。' });
+            return;
+          }
+          const data = await mutate('intake_confirm', fields, 'intake_confirm');
+          if (data) {
+            setIntake(null);
+            setDraft('');
+            setFlash({ tone: data.delivered ? 'ok' : 'warn', text: data.delivered ? '已按你确认的草案保存目标、硬约束与任务索引，并把原话与草案内部送达唯一主会话。' : `草案已保存，但暂未送达主会话${data.deliveryError ? `（${data.deliveryError}）` : ''}。` });
+          }
+        } finally { setIntakeBusy(false); }
+      };
+
+      const claimPrimary = async () => {
+        const data = await mutate('claim_primary', {}, 'claim_primary');
+        if (data) setFlash({ tone: 'ok', text: '已由你在本页显式指定新的主会话；之前的原话、设计版本与任务记录全部保留。' });
+      };
+
+      const actOnLane = async (method, lane, busyKey, okText) => {
+        const data = await mutate(method, { id: lane.id }, busyKey);
+        if (!data) return;
+        if (data.blockedBy && data.blockedBy.length) {
+          setFlash({ tone: 'warn', text: `${lane.id} 还依赖 ${data.blockedBy.join('、')} 完成，暂时不能启动。其他任务不受影响。` });
+          return;
+        }
+        setStopId('');
+        setFlash({ tone: method === 'lane_veto' ? 'info' : 'ok', text: okText });
+      };
+      const budgetLabel = (c) => {
+        if (!c) return '正在读取真实费用…';
+        if (!c.available) return c.installHint ? '费用显示：未检测到 dsh-cost-meter 费用插件。可从 DSH 插件市场安装并启用 dsh-cost-meter；安装后本卡会自动联动显示真实费用，无需重装共驾台。' : `费用暂不可用：${c.reason || '未接入费用账本'}`;
+        const money = (v) => `¥${(Number(v) || 0).toFixed(4)}`;
+        const session = c.sessionCost == null ? '未匹配到本会话记录' : money(c.sessionCost);
+        return `费用（真实账本，非估算）｜本会话 ${session} · 今日 ${money(c.todayCost)} · 今日调用 ${c.todayCalls || 0} 次`;
+      };
+
+      return h(
+        'div',
+        { className: 'cdv-flow', 'data-testid': 'codrive-flow' },
+        foldBar,
+        h(
+          'div',
+          { className: 'cdv-hint', 'data-testid': 'primary-status' },
+          isMain
+            ? `你是本工作区的唯一主会话：完整原话、活设计总览与跨任务协调只在这里；执行子 Agent 只拿各自切片。`
+            : `当前身份：${identity.role === 'worker' ? '执行子会话（只读）' : '只读会话'}${identity.primary ? ` · 主会话 ${excerpt(identity.primary, 28)}` : ''}`,
+        ),
+        h('div', { className: 'cdv-card cdv-cost', 'data-testid': 'cost-card', 'data-folded': folds.cost === true ? 'true' : undefined, style: { display: folds.cost ? 'none' : undefined, padding: '8px 11px', fontSize: '12px', lineHeight: 1.65 } },
+          budgetLabel(cost) && h('div', null, budgetLabel(cost)),
+        ),
+        h(
+          'div',
+          { className: 'cdv-policy', 'data-mode': policy.mode || 'ask', 'data-testid': 'policy-mode', style: folds.policy ? { display: 'none' } : undefined },
+          h('span', { className: 'cdv-policy-dot', 'aria-hidden': true }),
+          h(
+            'div',
+            { className: 'cdv-policy-copy' },
+            h('div', { className: 'cdv-policy-title' }, auto ? '决策方式：按推荐自动放行' : '决策方式：先询问用户'),
+            h('div', { className: 'cdv-policy-desc' }, auto
+              ? '需要你拍板且带推荐的请求，会直接采用推荐并继续推进；没有推荐的仍留在收件箱。'
+              : '只有确实需要你定方向时，Agent 才会带着选项和推荐来问你；能自行验证的它会自己完成。'),
+            policy.confirmedAt && h('div', { className: 'cdv-policy-note' }, `你已授权过自动放行（${fmtTime(policy.confirmedAt)}）· 仅本工作区有效`),
+          ),
+          auto
+            ? h('button', { type: 'button', className: 'cdv-btn cdv-btn-ghost', disabled: savingPolicy || !isMain, onClick: () => setMode('ask', false), 'data-testid': 'policy-ask' }, savingPolicy ? '正在保存…' : '改回先询问用户')
+            : policy.confirmedAt
+              ? h('button', { type: 'button', className: 'cdv-btn cdv-btn-soft', disabled: savingPolicy || !isMain, onClick: () => setMode('auto', false), 'data-testid': 'policy-auto' }, savingPolicy ? '正在保存…' : '放宽：按推荐自动放行')
+              : h('button', { type: 'button', className: 'cdv-btn cdv-btn-soft', disabled: savingPolicy || !isMain, onClick: () => setConfirmPolicy(true), 'data-testid': 'policy-request-auto' }, '放宽放行…'),
+        ),
+        confirmPolicy && !auto && isMain && h(
+          'div',
+          { className: 'cdv-policy-confirm', role: 'dialog', 'aria-label': '确认放宽决策方式', 'data-testid': 'policy-confirm' },
+          h('div', { className: 'cdv-policy-confirm-title' }, '要放宽本工作区的决策方式吗？'),
+          h('div', { className: 'cdv-policy-confirm-text' }, '放宽后：需要你拍板且带推荐项的请求，会按推荐自动放行并继续，不再停下来等点击。它不会替你选没有推荐的问题，也不会把已答过的再答一次。'),
+          h('div', { className: 'cdv-policy-confirm-text' }, '这是一个只属于当前工作区的持久授权，下一次沿用、不用重复确认；按钮会一直保留，随时可以在设置页改回「先询问用户」。'),
+          h(
+            'div',
+            { className: 'cdv-policy-confirm-actions' },
+            h('button', { type: 'button', className: 'cdv-btn cdv-btn-ghost', disabled: savingPolicy, onClick: () => setConfirmPolicy(false) }, '先不放宽'),
+            h('button', { type: 'button', className: 'cdv-btn cdv-btn-primary', disabled: savingPolicy, onClick: () => setMode('auto', true), 'data-testid': 'policy-confirm-auto' }, savingPolicy ? '正在保存…' : '确认放宽，之后沿用'),
+          ),
+        ),
+        h(
+          'form',
+          { className: 'cdv-card cdv-compose', noValidate: true, style: folds.compose ? { display: 'none' } : undefined, onSubmit: (e) => { e.preventDefault(); if (isMain) submit(); } },
+          h('label', { className: 'cdv-compose-title', htmlFor: 'cdv-say-input' }, h(Icon, { name: 'send', size: 14 }), '用一句话告诉共驾台'),
+          h('textarea', {
+            id: 'cdv-say-input',
+            className: 'cdv-textarea',
+            value: text,
+            maxLength: maxText,
+            rows: 4,
+            disabled: submitting || !isMain,
+            'aria-label': '用一句话告诉共驾台',
+            'data-testid': 'utterance-input',
+            placeholder: '直接写下原话，例如：先别改登录，把设置页配色换掉；或者：刚才的方向需要调整，先做移动端……',
+            onChange: (e) => setDraft(e.target.value),
+            onKeyDown: (e) => { if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); submit(); } },
+          }),
+          h('div', { className: 'cdv-hint' }, '不用先分类。是补充、改方向、否决还是新想法都直接说：对应的会补充给原 Agent 或叫停它；新想法会新建 Agent。原文始终保留。'),
+          h(
+            'div',
+            { className: 'cdv-compose-foot' },
+            h('span', { className: 'cdv-counter', 'data-testid': 'utterance-count' }, `${text.length} / ${maxText}`),
+            h(
+              'div',
+              { className: 'cdv-compose-actions' },
+              h('span', { className: 'cdv-hint' }, 'Ctrl / ⌘ + Enter 解析 · Alt+Shift+P 暂停/恢复'),
+              h('button', { type: 'submit', className: 'cdv-btn cdv-btn-primary', disabled: submitting || intakeBusy || !text.trim() || !isMain, 'data-testid': 'utterance-send' }, h(Icon, { name: 'send', size: 14 }), intakeBusy ? '正在解析…' : '解析原话（先预览）'),
+            ),
+          ),
+        ),
+        intake && !folds.intake && h('section', { className: 'cdv-card cdv-intake', 'data-testid': 'intake-preview', 'aria-label': '可编辑请求解析草案' },
+          h('div', { className: 'cdv-section-title' }, '请求解析草案 · 尚未发送，可修改'),
+          h('div', { className: 'cdv-hint' }, intake.analysis),
+          h('label', { className: 'cdv-settings-muted', htmlFor: 'cdv-intake-goal' }, '目标'),
+          h('textarea', { id: 'cdv-intake-goal', className: 'cdv-settings-input', 'data-testid': 'intake-goal', rows: 2, value: intake.goal, onChange: (e) => setIntake({ ...intake, goal: e.target.value }) }),
+          h('label', { className: 'cdv-settings-muted', htmlFor: 'cdv-intake-constraints' }, '硬约束 · 每行一条'),
+          h('textarea', { id: 'cdv-intake-constraints', className: 'cdv-settings-input', 'data-testid': 'intake-constraints', rows: 3, value: intake.constraints.join('\n'), onChange: (e) => setIntake({ ...intake, constraints: e.target.value.split('\n') }) }),
+          h('label', { className: 'cdv-settings-muted', htmlFor: 'cdv-intake-tasks' }, '任务 · 每行一条'),
+          h('textarea', { id: 'cdv-intake-tasks', className: 'cdv-settings-input', 'data-testid': 'intake-tasks', rows: 3, value: intake.tasks.join('\n'), onChange: (e) => setIntake({ ...intake, tasks: e.target.value.split('\n') }) }),
+          h('div', { className: 'cdv-compose-actions' },
+            h('button', { type: 'button', className: 'cdv-btn', 'data-testid': 'intake-discard', onClick: () => { setIntake(null); setFlash({ tone: 'info', text: '已丢弃解析草案；原话仍保留在输入框，可继续修改。' }); } }, '丢弃草案'),
+            h('button', { type: 'button', className: 'cdv-btn cdv-btn-primary', 'data-testid': 'intake-confirm', disabled: intakeBusy, onClick: confirmIntake }, intakeBusy ? '正在保存并内部送达…' : '确认并送入后台解析'),
+          ),
+        ),
+        h(
+          'section',
+          { 'aria-label': '任务协作', style: folds.tasks ? { display: 'none' } : undefined },
+          h('div', { className: 'cdv-section-head' }, h('div', { className: 'cdv-section-title' }, `任务协作（${lanes.length}）`),
+            lanes.length > 0 && h('button', { type: 'button', className: 'cdv-actionbtn', 'data-testid': 'codrive-compact-toggle', 'aria-pressed': compact ? 'true' : 'false', title: '快捷键 Alt+Shift+C；折叠只影响显示，不改变任务与数据', onClick: () => onCompact(!compact) }, compact ? '展开详情' : '收起详情'),
+            h('span', { className: 'cdv-hint' }, lanes.length ? '主会话把需求拆成切片交给独立 Agent；子 Agent 完成只是自报，验收由主会话记录' : '还没有任务。主会话收到你的原话后，会先形成设计版本再拆分任务')),
+          lanes.length === 0
+            ? h('div', { className: 'cdv-empty' }, h('div', { className: 'cdv-empty-icon' }, h(Wheel, { size: 22 })), h('div', { className: 'cdv-empty-title' }, '把想法交出来，剩下的有人接着做'), h('div', { className: 'cdv-empty-desc' }, '只输入一两句就行。共驾台会安排 Agent 推进并在关键处回来找你；想看过程就点开任务，不想看就等结果。'))
+            : h(React.Fragment, null,
+              laneQueue.policy && h('div', { className: 'cdv-queue-guide', 'data-testid': 'lane-queue-policy' }, h('b', null, laneQueue.policy.title), h('span', null, laneQueue.policy.detail)),
+              h('div', { className: 'cdv-lane-list', 'data-testid': 'lane-list' }, sortedLanes.map((lane) => {
+                const status = lane.status || 'ready';
+                const statusLabel = statuses[status] || status;
+                const queueInfo = laneQueue.items?.[lane.id];
+                const isNext = lane.id === laneQueue.nextReadyId;
+                const working = typeof busy === 'string' && busy.startsWith('lane_');
+                const laneBusy = (key) => busy === `${key}:${lane.id}`;
+                const waitingFor = Array.isArray(lane.dependsOn) && lane.dependsOn.length ? lane.dependsOn.join('、') : '';
+                const updates = Array.isArray(lane.updates) ? lane.updates : [];
+                return h(
+                  'article',
+                  { key: lane.id, className: 'cdv-lane', 'data-status': status, 'data-next': isNext ? 'true' : undefined, 'data-verified': lane.verificationStatus === 'accepted' ? 'true' : undefined, 'data-testid': `lane-${lane.id}` },
+                  h(
+                    'div',
+                    { className: 'cdv-lane-head' },
+                    h('span', { className: 'cdv-id' }, lane.id),
+                    h('span', { className: 'cdv-lane-title' }, lane.title),
+                    h('span', { className: 'cdv-chip cdv-chip-neutral' }, `P${lane.priority}`),
+                    h('span', { className: 'cdv-lane-status', 'data-status': status }, statusLabel),
+                    lane.specVersion && h('span', { className: 'cdv-chip cdv-chip-neutral', title: `绑定设计基线；需求 ${(lane.requirementIds || []).join('、') || '未指定'}` }, `${lane.specVersion} · ${(lane.requirementIds || []).join('、') || '基线'}`),
+                    lane.verificationStatus === 'accepted' && h('span', { className: 'cdv-chip cdv-chip-certain', 'data-testid': `lane-verified-${lane.id}` }, '✓ 主会话已验收'),
+                    lane.verificationStatus === 'stale' && h('span', { className: 'cdv-chip cdv-chip-medium', 'data-testid': `lane-stale-${lane.id}` }, '设计已变更 · 待复核'),
+                    lane.verificationStatus === 'rejected' && h('span', { className: 'cdv-chip cdv-chip-high' }, '验收退回'),
+                    isNext && h('span', { className: 'cdv-chip cdv-chip-brand', 'data-testid': `lane-next-${lane.id}` }, '下一位'),
+                  ),
+                  (lane.text || lane.brief) && h('div', { className: 'cdv-lane-text', title: [lane.text, lane.brief].filter(Boolean).join('\n\n') }, excerpt(lane.brief || lane.text, 280)),
+                  lane.acceptance && h('div', { className: 'cdv-hint' }, `验收条件：${lane.acceptance}`),
+                  queueInfo && h('div', { className: 'cdv-queue-reason', 'data-code': queueInfo.code, 'data-testid': `lane-why-${lane.id}` }, h('b', null, '为什么排在这里'), h('span', null, queueInfo.reason)),
+                  lane.checkpoint && h('div', { className: 'cdv-checkpoint', 'data-testid': `lane-checkpoint-${lane.id}` },
+                    h('b', null, `阶段交接点 v${lane.checkpoint.revision}`, lane.relayRequested ? ' · 正在换新执行者接力' : ''),
+                    h('span', null, `进展：${lane.checkpoint.summary}`),
+                    lane.checkpoint.verified && h('span', null, `已验证：${lane.checkpoint.verified}`),
+                    lane.checkpoint.open && h('span', null, `遗留/风险：${lane.checkpoint.open}`),
+                    lane.checkpoint.next && h('span', null, `下一步：${lane.checkpoint.next}`),
+                  ),
+                  lane.verification && h('div', { className: 'cdv-checkpoint cdv-verification', 'data-testid': `lane-verification-${lane.id}` },
+                    h('b', null, lane.verification.verdict === 'accepted' ? '主会话验收记录 · 通过' : '主会话验收记录 · 退回'),
+                    h('span', null, `结论：${lane.verification.summary}`),
+                    lane.verification.evidence && h('span', null, `证据：${lane.verification.evidence}`),
+                    lane.verification.specVersion && h('span', null, `对照基线：${lane.verification.specVersion}`),
+                  ),
+                  h(
+                    'div',
+                    { className: 'cdv-lane-meta' },
+                    lane.ownerName && h('span', null, `执行者：${lane.ownerName}`),
+                    waitingFor && h('span', null, status === 'parked' ? `等待 ${waitingFor} 完成后自动启动` : `依赖：${waitingFor}`),
+                    status === 'parked' && lane.parkReason === 'manual' && h('span', null, '已暂停，保留上下文，可随时恢复'),
+                    lane.runCount > 0 && h('span', null, `已推进 ${lane.runCount} 轮`),
+                    lane.updatedAt && h('span', { title: fullTime(lane.updatedAt) }, `更新于 ${fmtTime(lane.updatedAt)}`),
+                  ),
+                  lane.parkNote && h('div', { className: 'cdv-lane-note' }, `挂起说明：${lane.parkNote}`),
+                  lane.cancelReason && h('div', { className: 'cdv-lane-note' }, `否决原因：${lane.cancelReason}`),
+                  lane.lastError && h('div', { className: 'cdv-banner cdv-banner-bad', role: 'alert' }, h(Icon, { name: 'alert', size: 13 }), h('span', { className: 'cdv-grow' }, lane.lastError)),
+                  lane.lastOutput && h(
+                    'div',
+                    { className: 'cdv-lane-result' },
+                    h('div', { className: 'cdv-section-title' }, status === 'done' ? (lane.verificationStatus === 'accepted' ? '已验收结果' : '自报结果（待主会话验收）') : '最近输出'),
+                    h('div', { className: 'cdv-lane-output', tabIndex: 0, 'aria-label': `${lane.id} ${status === 'done' ? '结果' : '最近输出'}` }, lane.lastOutput),
+                    h('button', { type: 'button', className: 'cdv-actionbtn cdv-translate-btn', 'data-testid': `translate-${lane.id}`, disabled: translatingId === lane.id, onClick: () => translateLane(lane) }, translatingId === lane.id ? '正在翻译…' : translations[lane.id] ? '隐藏翻译' : '翻译成中文（机器翻译）'),
+                    translations[lane.id] && h('div', { className: 'cdv-translation', 'data-testid': `translation-${lane.id}` },
+                      h('div', { className: 'cdv-translation-note' }, '机器翻译 · 可能不准确，仅供参考；原文完整保留在上方。'),
+                      h('div', { className: 'cdv-translation-text' }, translations[lane.id]),
+                    ),
+                  ),
+                  updates.length > 0 && h(
+                    'div',
+                    { className: 'cdv-lane-updates' },
+                    updates.slice(-4).map((u) => h('div', { key: u.id, className: 'cdv-lane-update' }, h('span', { className: 'cdv-lane-update-mark' }, u.delivered ? '✓ 已送达 Agent' : '… 等待送达'), h('span', null, u.text))),
+                  ),
+                  h(
+                    'div',
+                    { className: 'cdv-lane-actions' },
+                    status === 'running' && h('button', { type: 'button', className: 'cdv-actionbtn', disabled: working, 'data-testid': `pause-${lane.id}`, onClick: () => actOnLane('lane_pause', lane, `lane_pause:${lane.id}`, `${lane.id} 已暂停。这个 Agent 的当前轮已取消，其他任务继续运行；需要时点「继续」从原上下文恢复。`) }, laneBusy('lane_pause') ? '正在暂停…' : '暂停'),
+                    status === 'parked' && lane.parkReason !== 'dependency' && h('button', { type: 'button', className: 'cdv-actionbtn', disabled: working, 'data-testid': `resume-${lane.id}`, onClick: () => actOnLane('lane_resume', lane, `lane_resume:${lane.id}`, `${lane.id} 已继续，正在唤醒原来的 Agent。`) }, laneBusy('lane_resume') ? '正在恢复…' : '继续'),
+                    status === 'failed' && h('button', { type: 'button', className: 'cdv-actionbtn', disabled: working, 'data-testid': `resume-${lane.id}`, onClick: () => actOnLane('lane_resume', lane, `lane_resume:${lane.id}`, `${lane.id} 正在重试，原来的 Agent 会被唤醒。`) }, laneBusy('lane_resume') ? '正在重试…' : '重试'),
+                    ['running', 'ready', 'parked'].includes(status) && stopId !== lane.id && h('button', { type: 'button', className: 'cdv-actionbtn', disabled: working, 'data-danger': 'true', 'data-testid': `veto-${lane.id}`, onClick: () => setStopId(lane.id) }, '叫停'),
+                    stopId === lane.id && h(
+                      React.Fragment,
+                      null,
+                      h('span', { className: 'cdv-hint' }, `叫停会中断 ${lane.id} 的 Agent 并把任务标为已否决，其他任务不受影响。`),
+                      h('button', { type: 'button', className: 'cdv-btn cdv-btn-danger-soft', disabled: working, 'data-testid': `confirm-veto-${lane.id}`, onClick: () => actOnLane('lane_veto', lane, `lane_veto:${lane.id}`, `已叫停 ${lane.id}，正在中断它的 Agent；其他任务继续。`) }, laneBusy('lane_veto') ? '正在叫停…' : '确认叫停'),
+                      h('button', { type: 'button', className: 'cdv-linkbtn', onClick: () => setStopId('') }, '不叫停'),
+                    ),
+                  ),
+                );
+              }))),
+        ),
+        recentUtterances.length > 0 && h(
+          'section',
+          { 'aria-label': '最近交给共驾台的话', style: folds.utterances ? { display: 'none' } : undefined },
+          h('div', { className: 'cdv-section-title' }, '最近说过的（原文）'),
+          h(
+            'div',
+            { className: 'cdv-utterances' },
+            recentUtterances.map((u) => h(
+              'div',
+              { key: u.id, className: 'cdv-utterance' },
+              h(
+                'div',
+                { className: 'cdv-utterance-top' },
+                h('span', { className: 'cdv-id' }, u.id),
+                h('span', { className: 'cdv-chip ' + (u.status === 'failed' ? 'cdv-chip-high' : u.status === 'routed' || u.status === 'fallback' ? 'cdv-chip-low' : 'cdv-chip-brand') }, UTTERANCE_STATUS[u.status] || u.status),
+                h('span', { className: 'cdv-meta', style: { marginLeft: 'auto' } }, fmtTime(u.at)),
+              ),
+              h('div', { className: 'cdv-utterance-text' }, u.text),
+              Array.isArray(u.dispatches) && u.dispatches.length > 0 && h('ul', { className: 'cdv-utterance-dispatch' }, u.dispatches.map((d, i) => h('li', { key: i }, `${DISPATCH_LABELS[d.action] || d.action}${d.laneId ? ` → ${d.laneId}` : ''}${d.detail ? `：${d.detail}` : ''}`))),
+              u.note && h('div', { className: 'cdv-hint', style: { marginTop: '4px' } }, u.note),
+            )),
+          ),
+        ),
+      );
+    }
+
+    // Full-height page rendered INSIDE DSH's native right sidebar. It is not a
+    // dialog: no portal, no floating card, no close-on-Escape or focus trap.
+    // The native tab strip owns opening/closing and keyboard focus movement.
+    // Human-readable view of the single living design. Only the main session
+    // writes new versions; the human can inspect every immutable version and
+    // explicitly restore an earlier one (which itself becomes a new version).
+    function DesignTab({ view, sessionId, busy, mutate, setFlash }) {
+      const design = view.design || {};
+      const spec = design.current;
+      const versions = Array.isArray(design.versions) ? design.versions : [];
+      const isMain = !view.identity || view.identity.role === 'main';
+      const [folds, toggleFold] = useSectionFolds('design', sessionId);
+      if (!spec) {
+        return h('div', { className: 'cdv-flow', 'data-testid': 'design-tab' },
+          h('div', { className: 'cdv-empty' },
+            h('div', { className: 'cdv-empty-icon' }, h(Wheel, { size: 22 })),
+            h('div', { className: 'cdv-empty-title' }, '还没有活设计文档'),
+            h('div', { className: 'cdv-empty-desc' }, '在协作台告诉主会话你的想法。主会话会保留全部原话，把理解写成第一版设计，再分派给执行 Agent。'),
+          ));
+      }
+      const rows = Array.isArray(spec.requirements) ? spec.requirements : [];
+      const active = rows.filter((r) => r.status === 'active');
+      const retired = rows.filter((r) => r.status !== 'active');
+      const hasQualifiers = (spec.assumptions || []).length > 0 || (spec.unknowns || []).length > 0;
+      const foldItems = [['summary', '版本概览'], ['goals', '目标与约束'], ['requirements', '有效需求']];
+      if (hasQualifiers) foldItems.push(['qualifiers', '假设与待确认']);
+      if (retired.length > 0) foldItems.push(['retired', '已撤回需求']);
+      if (versions.length > 0) foldItems.push(['versions', '版本历史']);
+      const restore = async (id) => {
+        const data = await mutate('restore_spec', { version: id, reason: '用户从设计文档界面恢复此版本' }, `restore_spec:${id}`);
+        if (data) setFlash({ tone: 'ok', text: `已把 ${id} 恢复为新的活设计版本 ${data.restored || ''}${data.stale && data.stale.length ? `；受影响的旧验收已失效：${data.stale.join('、')}` : ''}。旧版本全部保留。` });
+      };
+      const reqRow = (r, tombstone) => h('div', { key: r.id, className: 'cdv-history-item', 'data-testid': `design-req-${r.id}`, style: { opacity: tombstone ? 0.62 : 1 } },
+        h('div', { className: 'cdv-history-q' },
+          h('span', { className: 'cdv-id' }, r.id),
+          h('span', { className: 'cdv-chip ' + (tombstone ? 'cdv-chip-neutral' : r.kind === 'constraint' ? 'cdv-chip-medium' : 'cdv-chip-brand') }, tombstone ? '已撤回 · 留墓碑' : r.kind === 'constraint' ? '约束' : r.kind === 'non_goal' ? '非目标' : '需求'),
+          h('span', { style: { whiteSpace: 'pre-wrap', wordBreak: 'break-word' } }, tombstone ? (r.tombstoneText || r.text) : r.text),
+        ),
+        !tombstone && r.acceptance && h('div', { className: 'cdv-hint', style: { margin: '4px 0 0 28px' } }, `验收：${r.acceptance}`),
+        Array.isArray(r.sources) && r.sources.length > 0 && h('div', { className: 'cdv-hint', style: { margin: '4px 0 0 28px' } }, `来自原话：${r.sources.join('、')}`),
+      );
+      return h('div', { className: 'cdv-flow', 'data-testid': 'design-tab' },
+        h(FoldControls, { namespace: 'design', items: foldItems, folds, toggle: toggleFold }),
+        h(FoldBlock, { namespace: 'design', id: 'summary', folds },
+          h('div', { className: 'cdv-policy', 'data-testid': 'design-current' },
+            h('span', { className: 'cdv-policy-dot', 'aria-hidden': true }),
+            h('div', { className: 'cdv-policy-copy' },
+              h('div', { className: 'cdv-policy-title' }, `${spec.id} · ${spec.title}`),
+              h('div', { className: 'cdv-policy-desc' }, `${spec.change?.kind || '修订'}：${spec.change?.summary || ''}`),
+              h('div', { className: 'cdv-policy-note' }, `主会话理解后的活文档 · 基于 ${spec.parent || '起点'} · 原话 ${design.rawCount ?? view.journal?.rawCount ?? 0} 条永久保留 · 变更前请对照版本`),
+            ),
+          ),
+        ),
+        h(FoldBlock, { namespace: 'design', id: 'goals', folds },
+          h('section', { className: 'cdv-card' },
+            h('div', { className: 'cdv-section-title' }, '目标'),
+            (spec.goals || []).length ? h('ul', { style: { margin: '0', paddingLeft: '20px', lineHeight: 1.7 } }, spec.goals.map((g, i) => h('li', { key: i }, g))) : h('div', { className: 'cdv-hint' }, '（尚未写明）'),
+            (spec.constraints || []).length > 0 && h(React.Fragment, null, h('div', { className: 'cdv-section-title', style: { marginTop: '12px' } }, '全局约束'), h('ul', { style: { margin: '0', paddingLeft: '20px', lineHeight: 1.7 } }, spec.constraints.map((g, i) => h('li', { key: i }, typeof g === 'string' ? g : JSON.stringify(g))))),
+          ),
+        ),
+        h(FoldBlock, { namespace: 'design', id: 'requirements', folds },
+          h('section', null,
+            h('div', { className: 'cdv-section-head' }, h('div', { className: 'cdv-section-title' }, `当前有效需求（${active.length}）`), h('span', { className: 'cdv-hint' }, '执行 Agent 只收到与自己任务绑定的切片')),
+            active.length ? h('div', { className: 'cdv-lane-list' }, active.map((r) => reqRow(r, false))) : h('div', { className: 'cdv-hint' }, '当前版本没有有效需求条目。'),
+          ),
+        ),
+        hasQualifiers && h(FoldBlock, { namespace: 'design', id: 'qualifiers', folds },
+          h('section', { className: 'cdv-card' },
+            (spec.assumptions || []).length > 0 && h(React.Fragment, null, h('div', { className: 'cdv-section-title' }, '主会话的暂定假设（不是用户确认的事实）'), h('ul', { style: { margin: '0 0 8px', paddingLeft: '20px', lineHeight: 1.7 } }, spec.assumptions.map((x, i) => h('li', { key: i }, x)))),
+            (spec.unknowns || []).length > 0 && h(React.Fragment, null, h('div', { className: 'cdv-section-title' }, '还需要确认'), h('ul', { style: { margin: '0', paddingLeft: '20px', lineHeight: 1.7 } }, spec.unknowns.map((x, i) => h('li', { key: i }, x)))),
+          ),
+        ),
+        retired.length > 0 && h(FoldBlock, { namespace: 'design', id: 'retired', folds },
+          h('section', null,
+            h('div', { className: 'cdv-section-title' }, `已撤回的需求（${retired.length}）· 只留墓碑，不再生效`),
+            h('div', { className: 'cdv-lane-list' }, retired.map((r) => reqRow(r, true))),
+          ),
+        ),
+        h(FoldBlock, { namespace: 'design', id: 'versions', folds },
+          h('section', null,
+            h('div', { className: 'cdv-section-title' }, `版本历史（${versions.length}）· 每一版都不可变，旧版永久可检索`),
+            h('div', { className: 'cdv-lane-list', 'data-testid': 'design-versions' }, versions.slice().reverse().map((v) => h('div', { key: v.id, className: 'cdv-history-item' },
+              h('div', { className: 'cdv-utterance-top' },
+                h('span', { className: 'cdv-id' }, v.id),
+                v.id === design.currentId && h('span', { className: 'cdv-chip cdv-chip-low' }, '当前'),
+                h('span', { className: 'cdv-chip cdv-chip-neutral' }, v.change?.kind || '版本'),
+                h('span', { className: 'cdv-meta', style: { marginLeft: 'auto' } }, fmtTime(v.at)),
+              ),
+              h('div', { className: 'cdv-utterance-text' }, `${v.title} — ${v.change?.summary || ''}`),
+              isMain && v.id !== design.currentId && h('div', { style: { marginTop: '6px' } },
+                h('button', { type: 'button', className: 'cdv-btn cdv-btn-ghost', disabled: !!busy, 'data-testid': `restore-design-${v.id}`, onClick: () => restore(v.id) }, busy === `restore_spec:${v.id}` ? '正在恢复…' : '恢复为新的活版本…'),
+              ),
+            ))),
+            h('div', { className: 'cdv-hint' }, '恢复不会删除更新的版本，也不会改写任何人的原话；它会生成一个新版本。已被新版改动的需求若影响旧验收，系统会把旧验收标为失效并要求重新验证。'),
+          ),
+        ),
+      );
+    }
+
+    // Each content block has its own persistent switch. Folding never deletes
+    // data or draft text; it only hides that block until expanded again.
+    function useSectionFolds(namespace, sessionId) {
+      const key = `codrive.sections.v2:${sessionId}:${namespace}`;
+      const [folds, setFolds] = useState(() => { try { return JSON.parse(window.localStorage.getItem(key) || '{}') || {}; } catch { return {}; } });
+      const toggle = (id) => setFolds((prev) => {
+        const next = { ...prev, [id]: !prev[id] };
+        try { window.localStorage.setItem(key, JSON.stringify(next)); } catch { /* private mode */ }
+        return next;
+      });
+      return [folds, toggle];
+    }
+    function FoldControls({ namespace, items, folds, toggle }) {
+      return h('div', { className: 'cdv-fold-bar', 'data-testid': `${namespace}-folds`, 'aria-label': '按内容折叠' },
+        items.map(([id, label]) => h('button', {
+          key: id,
+          type: 'button',
+          className: 'cdv-actionbtn cdv-fold-chip',
+          'data-testid': `${namespace}-fold-${id}`,
+          'aria-expanded': folds[id] ? 'false' : 'true',
+          'data-folded': folds[id] ? 'true' : 'false',
+          onClick: () => toggle(id),
+        }, `${folds[id] ? '展开' : '收起'}${label}`)));
+    }
+    function FoldBlock({ namespace, id, folds, children }) {
+      return h('div', {
+        className: 'cdv-fold-block',
+        'data-testid': `${namespace}-section-${id}`,
+        'data-folded': folds[id] ? 'true' : 'false',
+      }, folds[id] ? null : children);
+    }
+
+    function CodrivePage(props) {
+      const sessionId = props.sessionId;
+      const info = typeof props.useTabInfo === 'function' ? props.useTabInfo() : null;
+      const visible = !info || !info.tab || info.tab.visible !== false;
+      const { view, error, refresh, busy, mutate, flash, setFlash } = useCodriveData(sessionId, visible, 4000);
+      const [tab, setTab] = useState(() => readTab(sessionId));
+      const [compact, setCompactState] = useState(() => readStoredFlag(COMPACT_KEY));
+      const setCompact = (next) => {
+        setCompactState(next);
+        try { window.localStorage.setItem(COMPACT_KEY, next ? '1' : '0'); } catch { /* storage disabled */ }
+      };
+      const [draft, setDraftState] = useState(() => getDraft(sessionId).sayText || '');
+      const tabRefs = { flow: useRef(null), design: useRef(null), brief: useRef(null), inbox: useRef(null) };
+      useEffect(() => { setDraftState(getDraft(sessionId).sayText || ''); }, [sessionId]);
+      useEffect(() => {
+        const row = syncFor(sessionId);
+        const listener = (text) => setDraftState(text);
+        row.listeners.add(listener);
+        return () => { row.listeners.delete(listener); };
+      }, [sessionId]);
+      useEffect(() => {
+        if (sessionId) LAST_SESSION.id = sessionId;
+      });
+      useEffect(() => {
+        const onKey = (event) => {
+          if (event.altKey && event.shiftKey && !event.ctrlKey && !event.metaKey && String(event.key).toLowerCase() === 'c') {
+            if (event.target && event.target.closest && event.target.closest('input, textarea, [contenteditable="true"]')) return;
+            event.preventDefault();
+            setCompact(!readStoredFlag(COMPACT_KEY));
+          }
+        };
+        window.addEventListener('keydown', onKey);
+        return () => window.removeEventListener('keydown', onKey);
+      }, [sessionId]);
+      const setDraft = (value) => {
+        const next = typeof value === 'function' ? value(getDraft(sessionId).sayText || '') : value;
+        saveDraft(sessionId, { sayText: next });
+        setDraftState(next);
+        const row = syncFor(sessionId);
+        if (row.enabled) toNative(sessionId, next);
+      };
+      const reactId = typeof React.useId === 'function' ? React.useId() : 'fixed';
+      const idBase = `cdv-${String(reactId).replace(/[^a-zA-Z0-9_-]/g, '')}`;
+
+      const switchTab = (next) => {
+        setTab(next);
+        rememberTab(sessionId, next);
+        setFlash(null);
+      };
+      const onTabKeyDown = (e) => {
+        if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key)) return;
+        e.preventDefault();
+        const order = ['flow', 'design', 'brief', 'inbox'];
+        let index = Math.max(0, order.indexOf(tab));
+        if (e.key === 'ArrowRight') index = (index + 1) % order.length;
+        if (e.key === 'ArrowLeft') index = (index - 1 + order.length) % order.length;
+        if (e.key === 'Home') index = 0;
+        if (e.key === 'End') index = order.length - 1;
+        const next = order[index];
+        switchTab(next);
+        if (tabRefs[next].current) tabRefs[next].current.focus();
+      };
+      const openCount = view ? view.questions.filter((q) => q.status === 'open').length : 0;
+      const label = view ? workspaceTrail(view.workspace) : '';
+      const identity = view?.identity || { role: 'main', isPrimary: true };
+      const isMain = identity.role === 'main';
+      const readOnlyText = identity.role === 'worker'
+        ? '这是执行子会话：它只处理自己的任务切片，不能查看总需求、改设计文档或替用户拍板。请回到本工作区的唯一主会话继续。'
+        : '这个工作区已有唯一主会话。本页只读展示当前版本，避免多个顶层对话同时替用户拍板；需要由你接管时，可在下方显式切换。';
+      const claimPrimary = async () => {
+        const data = await mutate('claim_primary', {}, 'claim_primary');
+        if (data) setFlash({ tone: 'ok', text: '已由你在本页显式指定新的主会话；之前的原话、设计版本与任务记录全部保留。' });
+      };
+      const [quickBusy, setQuickBusy] = useState(false);
+      const toggleSession = async (paused) => {
+        if (quickBusy) return;
+        setQuickBusy(true);
+        try { await mutate('set_session_paused', { paused }, 'session_paused'); } finally { setQuickBusy(false); }
+      };
+      const toggleGlobal = async (next) => {
+        if (!sessionId || quickBusy) return;
+        setQuickBusy(true);
+        try {
+          const data = await call(sessionId, 'set_settings', { enabled: next });
+          if (next) await call(sessionId, 'set_session_paused', { paused: false });
+          if (typeof window !== 'undefined' && typeof CustomEvent === 'function') window.dispatchEvent(new CustomEvent('codrive:settings', { detail: data.settings }));
+          await refresh();
+        } catch (e) {
+          setFlash({ tone: 'bad', text: (e && e.message) || String(e) });
+        } finally { setQuickBusy(false); }
+      };
+      if (view && view.enabled === false) {
+        return h(React.Fragment, null,
+          h('style', null, CSS),
+          h('section', { className: 'cdv-page', 'data-visible': visible ? 'true' : 'false', 'data-enabled': 'false', 'aria-label': '共驾台' },
+            h('header', { className: 'cdv-head' }, h('div', { className: 'cdv-logo' }, h(Wheel, { size: 20 })), h('div', { className: 'cdv-titles' }, h('div', { className: 'cdv-title' }, '共驾台'), h('div', { className: 'cdv-sub' }, '当前工作区 · 插件已停用')),
+              h('button', { type: 'button', className: 'cdv-head-toggle', 'data-state': 'off', 'data-testid': 'sidebar-quick-toggle', disabled: quickBusy, onClick: () => toggleGlobal(true), title: '在全局重新启用共驾台' }, h(Icon, { name: 'retry', size: 12 }), quickBusy ? '正在启用…' : '开启共驾台')),
+            h('div', { className: 'cdv-disabled', 'data-testid': 'plugin-disabled' },
+              h('div', { className: 'cdv-disabled-icon' }, h(Icon, { name: 'pause', size: 22 })),
+              h('div', { className: 'cdv-disabled-title' }, '共驾台当前未启用'),
+              h('div', { className: 'cdv-disabled-desc' }, '当前会话的输入框、侧边页面与工具均不参与协作，也不会注入上下文。已有记录保留在本工作区。可通过右上角「开启共驾台」或「DSH 设置 → 共驾台」重新启用；建议先新建一个会话再启用，让共驾台从完整的第一句需求开始理解。'),
+            ),
+            h('footer', { className: 'cdv-foot' }, h(Icon, { name: 'lock', size: 12 }), h('span', null, '停用期间不读取、不同步、不调用共驾台')),
+          ),
+        );
+      }
+      if (view && view.paused) {
+        return h(React.Fragment, null,
+          h('style', null, CSS),
+          h('section', { className: 'cdv-page', 'data-visible': visible ? 'true' : 'false', 'data-paused': 'true', 'aria-label': '共驾台' },
+            h('header', { className: 'cdv-head' }, h('div', { className: 'cdv-logo' }, h(Wheel, { size: 20 })), h('div', { className: 'cdv-titles' }, h('div', { className: 'cdv-title' }, '共驾台'), h('div', { className: 'cdv-sub' }, '当前会话 · 已暂时关闭')),
+              h('button', { type: 'button', className: 'cdv-head-toggle', 'data-state': 'paused', 'data-testid': 'sidebar-quick-toggle', disabled: quickBusy, onClick: () => toggleSession(false), title: '恢复当前会话的共驾台，保留已有配置与历史' }, h(Icon, { name: 'retry', size: 12 }), quickBusy ? '正在恢复…' : '恢复共驾台')),
+            h('div', { className: 'cdv-disabled', 'data-testid': 'session-paused' },
+              h('div', { className: 'cdv-disabled-icon' }, h(Icon, { name: 'pause', size: 22 })),
+              h('div', { className: 'cdv-disabled-title' }, '当前会话已暂时关闭共驾台'),
+              h('div', { className: 'cdv-disabled-desc' }, '原生输入框与已有任务继续由 DSH 管理。暂停期间，本会话不再同步输入、不再注入共驾台简报，也不再派发新的任务；全局设置、已有简报、队列和历史都会保留。随时点击「恢复共驾台」即可继续。'),
+              h('button', { type: 'button', className: 'cdv-resume-btn', 'data-testid': 'session-paused-resume', disabled: quickBusy, onClick: () => toggleSession(false) }, h(Icon, { name: 'retry', size: 13 }), '恢复共驾台'),
+              h('div', { className: 'cdv-disabled-note' }, '此按钮只影响当前会话，不会更改设置页的全局启用开关。'),
+            ),
+            h('footer', { className: 'cdv-foot' }, h(Icon, { name: 'lock', size: 12 }), h('span', null, '暂时关闭 ≠ 取消 DSH 正在执行的模型或工具')),
+          ),
+        );
+      }
+      return h(
+        React.Fragment,
+        null,
+        h('style', null, CSS),
+        h('section',
+          { className: 'cdv-page', 'data-visible': visible ? 'true' : 'false', 'data-compact': compact ? 'true' : 'false', 'aria-label': '共驾台' },
+        h(
+          'header',
+          { className: 'cdv-head' },
+          h('div', { className: 'cdv-logo' }, h(Wheel, { size: 20 })),
+          h(
+            'div',
+            { className: 'cdv-titles' },
+            h('div', { className: 'cdv-title' }, '共驾台'),
+            h('div', { className: 'cdv-sub', title: view ? view.workspace : '' }, view ? `工作区 · ${label}` : '人机共驾 · 共享共识与决策'),
+          ),
+          view && h('button', { type: 'button', className: 'cdv-head-toggle', 'data-state': 'on', 'data-testid': 'sidebar-quick-toggle', disabled: quickBusy || busy === 'session_paused', onClick: () => toggleSession(true), title: '暂时关闭当前会话的共驾台；不改全局设置，点击即可恢复' }, h(Icon, { name: 'pause', size: 12 }), quickBusy ? '正在暂停…' : '暂时关闭'),
+        ),
+        h(
+          'div',
+          { className: 'cdv-tabs', role: 'tablist', 'aria-label': '共驾台视图' },
+          h('button', { ref: tabRefs.flow, id: `${idBase}-tab-flow`, type: 'button', role: 'tab', 'aria-selected': tab === 'flow', 'aria-controls': `${idBase}-tabpanel`, tabIndex: tab === 'flow' ? 0 : -1, className: 'cdv-tab', 'data-active': tab === 'flow' ? 'true' : undefined, 'data-testid': 'tab-flow', onClick: () => switchTab('flow'), onKeyDown: onTabKeyDown }, '协作台'),
+          h('button', { ref: tabRefs.design, id: `${idBase}-tab-design`, type: 'button', role: 'tab', 'aria-selected': tab === 'design', 'aria-controls': `${idBase}-tabpanel`, tabIndex: tab === 'design' ? 0 : -1, className: 'cdv-tab', 'data-active': tab === 'design' ? 'true' : undefined, 'data-testid': 'tab-design', onClick: () => switchTab('design'), onKeyDown: onTabKeyDown }, '活设计', view && view.design && view.design.currentId ? h('span', { className: 'cdv-hint', style: { marginLeft: '4px' } }, view.design.currentId.replace('spec-', '')) : null),
+          h('button', { ref: tabRefs.brief, id: `${idBase}-tab-brief`, type: 'button', role: 'tab', 'aria-selected': tab === 'brief', 'aria-controls': `${idBase}-tabpanel`, tabIndex: tab === 'brief' ? 0 : -1, className: 'cdv-tab', 'data-active': tab === 'brief' ? 'true' : undefined, onClick: () => switchTab('brief'), onKeyDown: onTabKeyDown }, '共享简报'),
+          h(
+            'button',
+            { ref: tabRefs.inbox, id: `${idBase}-tab-inbox`, type: 'button', role: 'tab', 'aria-selected': tab === 'inbox', 'aria-controls': `${idBase}-tabpanel`, tabIndex: tab === 'inbox' ? 0 : -1, className: 'cdv-tab', 'data-active': tab === 'inbox' ? 'true' : undefined, onClick: () => switchTab('inbox'), onKeyDown: onTabKeyDown },
+            '决策收件箱',
+            openCount > 0 && h('span', { className: 'cdv-tab-count' }, openCount),
+          ),
+        ),
+        view && !isMain && h(
+          'div',
+          { className: 'cdv-banner cdv-banner-warn', role: 'status', 'data-testid': 'primary-readonly', style: { margin: '10px 18px 0' } },
+          h(Icon, { name: 'alert', size: 13 }),
+          h('span', { className: 'cdv-grow' }, readOnlyText),
+          identity.role === 'readonly' && h('button', { type: 'button', className: 'cdv-btn cdv-btn-ghost', disabled: busy === 'claim_primary', onClick: claimPrimary, 'data-testid': 'claim-primary' }, busy === 'claim_primary' ? '正在切换…' : '接管为主会话'),
+        ),
+        (error || (view && view.warning)) &&
+          h(
+            'div',
+            { className: 'cdv-alerts' },
+            error &&
+              h(
+                'div',
+                { className: 'cdv-banner cdv-banner-bad', role: 'alert' },
+                h(Icon, { name: 'alert', size: 13 }),
+                h('span', { className: 'cdv-grow' }, view ? `刷新失败：${error}` : error),
+                h('button', { type: 'button', onClick: refresh }, '重试'),
+              ),
+            view &&
+              view.warning &&
+              h('div', { className: 'cdv-banner cdv-banner-warn', role: 'alert' }, h(Icon, { name: 'alert', size: 13 }), h('span', { className: 'cdv-grow' }, view.warning)),
+          ),
+        view && !(view.design && view.design.currentId) && h('div', { className: 'cdv-banner cdv-banner-info', 'data-testid': 'new-session-advice', style: { margin: '10px 16px 0' } },
+          h(Icon, { name: 'info', size: 13 }),
+          h('span', { className: 'cdv-grow' }, '使用建议：最好为共驾台新开一个会话。已有会话中途启用时，旧对话中尚未纳入的历史需求不会被补读；从新会话开始可以更完整地理解目标。'),
+        ),
+        h(
+          'div',
+          { className: 'cdv-body', role: 'tabpanel', id: `${idBase}-tabpanel`, 'aria-labelledby': `${idBase}-tab-${tab}`, tabIndex: 0 },
+          !view && !error && h('div', { className: 'cdv-empty' }, h('div', { className: 'cdv-empty-desc' }, '正在读取当前工作区的简报…')),
+          !view && error && h('div', { className: 'cdv-empty' }, h('div', { className: 'cdv-empty-icon' }, h(Icon, { name: 'alert', size: 20 })), h('div', { className: 'cdv-empty-title' }, '暂时读不到简报'), h('div', { className: 'cdv-empty-desc' }, '共驾台服务可能正在重启。点击上方「重试」即可，不会影响已保存的内容。')),
+          view && (() => {
+            const tabViews = [
+              tab === 'flow' && h(FlowTab, { key: sessionId, view, sessionId, busy, mutate, flash, setFlash, draft, setDraft, refresh, compact, onCompact: setCompact }),
+              tab === 'design' && h(DesignTab, { key: sessionId, view, sessionId, busy, mutate, setFlash }),
+              tab === 'brief' && h(BriefTab, { key: sessionId, view, sessionId, busy, mutate, setFlash }),
+              tab === 'inbox' && h(InboxTab, { key: sessionId, view, sessionId, busy, mutate, setFlash }),
+            ];
+            // Defense in depth: the host rejects non-primary writes, and a
+            // read-only tab also never renders clickable edit/answer controls.
+            return isMain ? tabViews : h('div', { className: 'cdv-readonly-content', 'data-testid': 'readonly-content' }, tabViews);
+          })(),
+        ),
+        h(Flash, { flash, onDismiss: () => setFlash(null) }),
+        h('footer', { className: 'cdv-foot' }, h(Icon, { name: 'lock', size: 12 }), h('span', null, '仅当前工作区可见 · 与其他工作区完全隔离'))),
+      );
+    }
+
+    // Composer shortcut: a compact launcher + pending badge for the SAME native
+    // right-sidebar page. It no longer mounts a floating panel of its own.
+    function EntryButton({ sessionId, open, useInput, inputActions }) {
+      const { view, busy, mutate, refresh } = useCodriveData(sessionId, Boolean(sessionId), 5000);
+      const nativeDraft = typeof useInput === 'function' ? useInput((state) => (state && typeof state.draft === 'string' ? state.draft : '')) : '';
+      const buttonRef = useRef(null);
+      const [toggleBusy, setToggleBusy] = useState(false);
+      const globalEnabled = Boolean(view && view.enabled === true);
+      const paused = Boolean(view && view.paused);
+      // Effective participation: global switch ON and this session not paused.
+      // Pausing here is /not/ the same as writing settings.enabled=false.
+      const enabled = globalEnabled && !paused;
+      const isMain = Boolean(view && view.identity && view.identity.role === 'main');
+      const latest = useRef({ enabled, isMain, nativeDraft, busy });
+      latest.current = { enabled, isMain, nativeDraft, busy };
+      useEffect(() => {
+        if (!sessionId) return undefined;
+        LAST_SESSION.id = sessionId;
+        const row = syncFor(sessionId);
+        row.enabled = enabled;
+        if (!enabled) {
+          row.lastSource = '';
+          return undefined;
+        }
+        row.actions = inputActions || row.actions;
+        fromNative(sessionId, nativeDraft, inputActions);
+        return undefined;
+      }, [sessionId, nativeDraft, enabled, inputActions]);
+      useEffect(() => {
+        if (!sessionId || !enabled || !isMain) return undefined;
+        const onKeyDown = (event) => {
+          const now = latest.current;
+          if (!now.enabled || !now.isMain || now.busy === 'utterance') return;
+          if (event.key !== 'Enter' || event.shiftKey || event.altKey || event.isComposing) return;
+          const target = event.target;
+          if (!target || typeof target.closest !== 'function' || target.closest('.cdv-page,.cdv-settings')) return;
+          const button = buttonRef.current;
+          if (!button || typeof button.closest !== 'function') return;
+          // Only keys inside the same native composer that hosts this launcher.
+          let root = button.parentElement;
+          let composer = null;
+          for (let depth = 0; root && depth < 12; depth += 1, root = root.parentElement) {
+            if (root.querySelector && root.querySelector('[contenteditable="true"]')) { composer = root; break; }
+          }
+          if (!composer || !composer.contains(target)) return;
+          const text = typeof now.nativeDraft === 'string' ? now.nativeDraft.trim() : '';
+          if (!text) return;
+          // DSH remains the owner of submitting the human message. The user
+          // sees their own words in the conversation, never the plugin's
+          // routing envelope. Separately, the backend records the raw words
+          // and refreshes the local goal/constraint/task draft for the side
+          // panel. Do not preventDefault, clear the composer, or send a
+          // second wrapped steer message here.
+          call(sessionId, 'intake_record', { raw: text }).catch((error) => {
+            console.error('[codrive] 本地原话记录失败；原生消息不受影响', error);
+          });
+        };
+        window.addEventListener('keydown', onKeyDown, true);
+        return () => window.removeEventListener('keydown', onKeyDown, true);
+      }, [sessionId, enabled, isMain, mutate]);
+      useEffect(() => {
+        if (!sessionId || !globalEnabled || !isMain) return undefined;
+        const onPauseKey = (event) => {
+          if (!event.altKey || !event.shiftKey || event.ctrlKey || event.metaKey || String(event.key).toLowerCase() !== 'p') return;
+          event.preventDefault();
+          event.stopImmediatePropagation();
+          if (toggleBusy) return;
+          mutate('set_session_paused', { paused: !paused }, 'session_paused');
+        };
+        window.addEventListener('keydown', onPauseKey, true);
+        return () => window.removeEventListener('keydown', onPauseKey, true);
+      }, [sessionId, globalEnabled, isMain, paused, toggleBusy, mutate]);
+      if (!sessionId || !view) return null;
+      const openCount = view.questions.filter((q) => q.status === 'open').length;
+      const toggle = async () => {
+        if (toggleBusy) return;
+        setToggleBusy(true);
+        try {
+          if (!globalEnabled) {
+            await call(sessionId, 'set_settings', { enabled: true });
+            if (typeof window !== 'undefined' && typeof CustomEvent === 'function') window.dispatchEvent(new CustomEvent('codrive:settings', { detail: { enabled: true, paused: false } }));
+          }
+          // Both resume and enable leave this one session unpaused. Active ->
+          // pause touches only the host's in-memory per-session pause set.
+          await mutate('set_session_paused', { paused: enabled }, 'session_paused');
+        } catch (e) {
+          await refresh();
+        } finally {
+          setToggleBusy(false);
+        }
+      };
+      const quickLabel = !globalEnabled ? '开启共驾台' : (paused ? '恢复共驾台' : '暂时关闭');
+      const quickTitle = !globalEnabled ? '共驾台已全局停用：点击重新启用' : (paused ? '恢复当前会话的共驾台；已有设置、任务与历史保留' : '暂时关闭当前会话的共驾台；全局设置不变，可随时恢复');
+      const quick = h('button', {
+        type: 'button', className: 'cdv-entry-btn cdv-quick-btn', 'data-state': !globalEnabled ? 'off' : (paused ? 'paused' : 'on'), 'data-testid': 'codrive-quick-toggle', disabled: toggleBusy || busy === 'session_paused', title: quickTitle, 'aria-label': quickTitle, 'aria-pressed': enabled, onClick: toggle,
+      }, h(Icon, { name: enabled ? 'pause' : 'retry', size: 12 }), h('span', null, toggleBusy ? '请稍候…' : quickLabel));
+      if (!enabled) {
+        return h(React.Fragment, null, h('style', null, CSS), h('div', { className: 'cdv-entry-group', 'data-state': paused ? 'paused' : 'off' }, quick));
+      }
+      const title = openCount > 0 ? `在右侧栏打开共驾台：${openCount} 个问题等你拍板` : '在右侧栏打开共驾台：当前工作区的共享简报与决策收件箱';
+      return h(
+        React.Fragment,
+        null,
+        h('style', null, CSS),
+        h('div', { className: 'cdv-entry-group', 'data-state': 'on' },
+          h(
+            'button',
+            { ref: buttonRef, type: 'button', className: 'cdv-entry-btn', title, 'aria-label': title, 'data-testid': 'codrive-entry', onClick: () => { if (typeof open === 'function') open(sessionId); } },
+            h(Wheel, { size: 13 }),
+            h('span', null, '共驾台'),
+            openCount > 0 && h('span', { className: 'cdv-badge', 'aria-label': `${openCount} 个待决问题` }, openCount > 99 ? '99+' : openCount),
+          ),
+          quick,
+        ),
+      );
+    }
+
+    // Dedicated native settings section. It deliberately only talks to the
+    // co-drive RPC: enable/disable is global, while decision policy and the
+    // optional folder override always target the most recently opened session.
+    function SettingsSection() {
+      const [sessionId, setSessionId] = useState(LAST_SESSION.id || '');
+      const [settings, setSettings] = useState(null);
+      const [error, setError] = useState('');
+      const [flash, setFlash] = useState(null);
+      const [busy, setBusy] = useState('');
+      const [overrideText, setOverrideText] = useState('');
+      const [confirmAuto, setConfirmAuto] = useState(false);
+      const [update, setUpdate] = useState(null);
+      const [updateBusy, setUpdateBusy] = useState(false);
+      const dirty = useRef(false);
+      const refresh = useCallback(async () => {
+        const id = LAST_SESSION.id || '';
+        setSessionId(id);
+        try {
+          const data = await call(id, 'settings');
+          setSettings((prev) => (prev && JSON.stringify(prev) === JSON.stringify(data.settings) ? prev : data.settings));
+          setError('');
+          const workspace = data.settings && data.settings.workspace;
+          if (!dirty.current) setOverrideText((workspace && workspace.override) || '');
+        } catch (e) {
+          setError((e && e.message) || String(e));
+        }
+      }, []);
+      useEffect(() => {
+        refresh();
+        const timer = setInterval(refresh, 4000);
+        return () => clearInterval(timer);
+      }, [refresh]);
+      const checkUpdate = useCallback(async (force) => {
+        if (force) setUpdateBusy(true);
+        try {
+          const data = await call(LAST_SESSION.id || '', 'update_check', { force: force === true });
+          if (data && data.update) setUpdate(data.update);
+        } catch (e) {
+          setUpdate((prev) => ({ ...(prev || {}), status: 'unavailable', error: (e && e.message) || String(e) }));
+        } finally {
+          if (force) setUpdateBusy(false);
+        }
+      }, []);
+      useEffect(() => { checkUpdate(false); }, [checkUpdate]);
+      const toggleEnabled = async (next) => {
+        setBusy('enabled');
+        setFlash(null);
+        try {
+          const data = await call(LAST_SESSION.id || '', 'set_settings', { enabled: next });
+          setSettings(data.settings);
+          setFlash({ tone: next ? 'ok' : 'gray', text: next ? '已启用：输入框与侧边共驾台将实时同步；子 Agent 按任务切片参与协作。' : '已停用：输入框、侧边页面与工具均不再调用共驾台；历史记录仍然保留。' });
+          if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
+            window.dispatchEvent(new CustomEvent('codrive:settings', { detail: data.settings }));
+          }
+        } catch (e) {
+          setError((e && e.message) || String(e));
+        } finally {
+          setBusy('');
+        }
+      };
+      const choosePolicy = async (mode, confirmed) => {
+        if (!sessionId) {
+          setError('尚未定位到活动会话。请先在任意会话中打开共驾台，再回到此页调整决策偏好。');
+          return;
+        }
+        setBusy('policy');
+        setFlash(null);
+        try {
+          await call(sessionId, 'set_policy', { mode, confirm: confirmed === true });
+          setConfirmAuto(false);
+          setFlash({ tone: 'ok', text: mode === 'auto' ? '已启用自动处理：需要用户确认且附带推荐方案的请求将按推荐继续；无推荐或其他请求仍留在收件箱等待。' : '已恢复为先询问：只有需要用户决定的事项才进入收件箱等待确认。' });
+          await refresh();
+        } catch (e) {
+          setError((e && e.message) || String(e));
+        } finally {
+          setBusy('');
+        }
+      };
+      const chooseEventLimit = async (value) => {
+        const n = Number(value);
+        if (![10, 20, 30, 50].includes(n) || (settings && settings.eventLimit === n)) return;
+        setBusy('eventLimit');
+        setFlash(null);
+        try {
+          const data = await call(sessionId, 'set_settings', { eventLimit: n });
+          setSettings(data.settings);
+          setFlash({ tone: 'ok', text: `最近动态将显示最新 ${n} 条：已立即生效，下次打开共驾台仍沿用；历史记录不会被删除，可在 ${settings && settings.eventLimits ? settings.eventLimits.join(' / ') : '10 / 20 / 30 / 50'} 档位间随时调整。` });
+          if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
+            window.dispatchEvent(new CustomEvent('codrive:settings', { detail: data.settings }));
+          }
+        } catch (e) {
+          setError((e && e.message) || String(e));
+        } finally {
+          setBusy('');
+        }
+      };
+      const applyOverride = async (folder) => {
+        if (!sessionId) return;
+        setBusy('workspace');
+        setFlash(null);
+        try {
+          const data = await call(sessionId, 'set_workspace_override', { folder });
+          setSettings(data.settings);
+          dirty.current = false;
+          setOverrideText((data.settings.workspace && data.settings.workspace.override) || '');
+          setFlash({ tone: folder === null ? 'ok' : 'amber', text: folder === null ? '已恢复为自动跟随当前会话的文件夹。' : '已为此会话指定文件夹。通常不建议手动修改；若选错文件夹，不同项目可能共用同一份简报。' });
+        } catch (e) {
+          setError((e && e.message) || String(e));
+        } finally {
+          setBusy('');
+        }
+      };
+      if (!settings && !error) return h('div', { className: 'cdv-settings', 'data-testid': 'settings-loading' }, '正在读取共驾台设置…');
+      const enabled = Boolean(settings && settings.enabled);
+      const paused = Boolean(settings && settings.paused);
+      const workspace = settings && settings.workspace;
+      const mode = settings && settings.policy ? settings.policy.mode : null;
+      const updateStatus = (update && update.status) || 'checking';
+      const currentVersion = (update && update.currentVersion) || '';
+      const latestVersion = (update && update.latestVersion) || '';
+      const updateTone = updateStatus === 'available' ? 'amber' : (updateStatus === 'unavailable' ? 'red' : 'green');
+      const updateBadge = { checking: '检查中', available: '发现新版本', current: '已是最新', ahead: '本地版本更新', unavailable: '暂时不可用' }[updateStatus] || '检查中';
+      const updateText = updateStatus === 'available'
+        ? `发现新版本 v${latestVersion}（当前 v${currentVersion}）。可前往 GitHub 查看新版并手动更新。`
+        : updateStatus === 'current'
+          ? `已是最新版本 v${currentVersion}。`
+          : updateStatus === 'ahead'
+            ? `当前运行 v${currentVersion}，高于仓库版本 v${latestVersion}（本地开发版或预发布版）。`
+            : updateStatus === 'unavailable'
+              ? `暂时无法检查更新${update && update.error ? `：${update.error}` : ''}${currentVersion ? `（当前 v${currentVersion}）` : ''}。`
+              : '正在向 GitHub 仓库检查新版本…';
+      const updateRepo = (update && update.repoUrl) || 'https://github.com/Read-More-Books/dsh-codrive';
+      const updateRelease = (update && update.releaseUrl) || updateRepo;
+      return h('div', { className: 'cdv-settings', 'data-testid': 'codrive-settings', 'data-enabled': enabled ? 'true' : 'false' },
+        error ? h('div', { className: 'cdv-settings-warning', role: 'alert' }, error) : null,
+        flash ? h('div', { className: 'cdv-settings-ok', role: 'status', 'data-tone': flash.tone }, flash.text) : null,
+        h('div', { className: 'cdv-settings-advice', 'data-testid': 'settings-new-session-advice' },
+          h(Icon, { name: 'info', size: 15 }),
+          h('div', null, h('b', null, '使用建议：先新建会话，再启用共驾台。'), h('span', null, '共驾台从当前会话的第一句原话开始建立活设计。已有很长历史的会话，其早期意图可能尚未纳入共驾台；中途启用只会从之后的新输入开始协作，不会补读旧对话。')),
+        ),
+        h('div', { className: 'cdv-settings-card', 'data-tone': enabled ? 'green' : 'gray' },
+          h('div', { className: 'cdv-settings-title' }, h(Icon, { name: enabled ? 'check' : 'pause', size: 15 }), '全局启用共驾台', h('span', { className: 'cdv-settings-badge', 'data-tone': enabled ? 'green' : 'gray' }, enabled ? '已启用' : '已停用'), paused ? h('span', { className: 'cdv-settings-badge', 'data-tone': 'amber' }, '当前会话暂时关闭') : null),
+          h('div', { className: 'cdv-settings-desc' }, '全局启用时：输入框与侧边共驾台共用同一份草稿并实时同步；提交后由唯一主会话理解完整需求、维护活设计并协调执行子会话。全局停用时：原生输入保持不变，不显示主入口、不拦截提交、不注入上下文、不调用或派发共驾台任务；已有记录保留。各会话还可在输入框旁或侧栏页眉单独「暂时关闭」，不会改动此全局开关。'),
+          h('div', { className: 'cdv-settings-row' },
+            h('button', { type: 'button', className: 'cdv-switch', role: 'switch', 'aria-checked': enabled ? 'true' : 'false', 'aria-label': '启用共驾台', 'data-testid': 'settings-enabled', disabled: busy === 'enabled', onClick: () => toggleEnabled(!enabled) }),
+            h('span', { className: 'cdv-settings-muted' }, busy === 'enabled' ? '正在保存…' : (enabled ? '已全局开启。可在此停用，或在任意会话的输入框旁／侧栏页眉单独暂时关闭该会话。' : '尚未参与任何会话。开启后建议先新建一个会话；不会更改 DSH 自身的完全权限、审批或沙箱设置。')),
+          ),
+        ),
+        h('div', { className: 'cdv-settings-card', 'data-tone': mode === 'auto' ? 'green' : 'blue' },
+          h('div', { className: 'cdv-settings-title' }, '决策方式', mode ? h('span', { className: 'cdv-settings-badge', 'data-tone': mode === 'auto' ? 'green' : 'blue' }, mode === 'auto' ? '按推荐自动放行' : '先询问') : null),
+          h('div', { className: 'cdv-settings-desc' }, '仅决定何时需要停下来询问用户。按推荐自动放行适用于已获用户明确授权、带清晰推荐且可继续推进的请求；无推荐、存在冲突或超出授权的请求仍需确认。DSH 自身的完全权限、审批与沙箱设置始终优先；共驾台不会额外阻止用户已经允许的操作。'),
+          sessionId ? h(React.Fragment, null,
+            h('div', { className: 'cdv-settings-row' },
+              h('button', { type: 'button', className: 'cdv-settings-btn cdv-policy-choice', 'data-choice': 'ask', 'data-testid': 'settings-policy-ask', 'aria-pressed': mode !== 'auto' ? 'true' : 'false', disabled: busy === 'policy' || !enabled, onClick: () => choosePolicy('ask', false) }, mode !== 'auto' ? '✓ ' : '', '先询问（需要时再确认）'),
+              h('button', { type: 'button', className: 'cdv-settings-btn cdv-policy-choice', 'data-choice': 'auto', 'data-testid': 'settings-policy-auto', 'aria-pressed': mode === 'auto' ? 'true' : 'false', disabled: busy === 'policy' || !enabled, onClick: () => { if (mode === 'auto') return; if (settings.policy && settings.policy.confirmedAt) choosePolicy('auto', false); else setConfirmAuto(true); } }, mode === 'auto' ? '✓ ' : '', '按推荐自动放行'),
+            ),
+            confirmAuto ? h('div', { className: 'cdv-settings-warning', 'data-testid': 'settings-confirm-auto' },
+              h('div', null, '请确认：在本工作区启用后，需要用户决定且带有推荐项的问题将直接采用推荐并继续，不再逐条等待；没有推荐、存在冲突或超出授权的请求仍会保留。只在本工作区生效，随时可改回「先询问」。'),
+              h('div', { className: 'cdv-settings-row' },
+                h('button', { type: 'button', className: 'cdv-settings-btn', 'data-tone': 'green', 'data-testid': 'settings-confirm-auto-yes', disabled: busy === 'policy', onClick: () => choosePolicy('auto', true) }, '确认，按推荐自动处理'),
+                h('button', { type: 'button', className: 'cdv-settings-btn', onClick: () => setConfirmAuto(false) }, '暂不启用'),
+              ),
+            ) : null,
+          ) : h('div', { className: 'cdv-settings-muted' }, '尚未定位到活动会话。先在任意会话中打开共驾台，再回到这里设置。'),
+        ),
+        h('div', { className: 'cdv-settings-card', 'data-tone': 'violet' },
+          h('div', { className: 'cdv-settings-title' }, '最近动态显示条数', h('span', { className: 'cdv-settings-badge', 'data-tone': 'blue' }, `当前 ${(settings && settings.eventLimit) || 10} 条`)),
+          h('div', { className: 'cdv-settings-desc' }, '只影响共享简报底部「最近动态」显示多少条，不删除历史。为保证界面流畅，只能从固定档位中选择，不允许任意输入大数字。修改后立即在当前打开的侧栏生效，并在下次打开时沿用。'),
+          h('div', { className: 'cdv-settings-row' },
+            h('label', { className: 'cdv-settings-muted', htmlFor: 'cdv-event-limit' }, '每次显示最新'),
+            h('select', { id: 'cdv-event-limit', className: 'cdv-settings-input cdv-settings-select', 'data-testid': 'settings-event-limit-select', 'aria-label': '最近动态显示条数', value: (settings && settings.eventLimit) || 10, disabled: busy === 'eventLimit', onChange: (event) => chooseEventLimit(event.target.value) },
+              [10, 20, 30, 50].map((n) => h('option', { key: n, value: n }, `${n} 条`)),
+            ),
+            busy === 'eventLimit' ? h('span', { className: 'cdv-settings-muted' }, '正在保存…') : null,
+          ),
+        ),
+        h('div', { className: 'cdv-settings-card', 'data-tone': updateStatus === 'available' ? 'amber' : 'blue', 'data-testid': 'settings-update', 'data-status': updateStatus },
+          h('div', { className: 'cdv-settings-title' }, '插件更新', h('span', { className: 'cdv-settings-badge', 'data-tone': updateTone }, updateBadge)),
+          h('div', { className: 'cdv-settings-desc' }, '插件启动后会在后台自动向 GitHub 仓库检查更新，打开此设置页也会检查；成功结果最多缓存 6 小时。只提示新版本，不会自动下载或安装，也不会上传本地记录。'),
+          h('div', { className: 'cdv-settings-row' },
+            h('span', { className: 'cdv-settings-muted', 'data-testid': 'settings-update-status', role: 'status', 'aria-live': 'polite' }, updateText),
+            update && update.checkedAt ? h('span', { className: 'cdv-settings-muted', title: fullTime(update.checkedAt) }, `上次检查：${fmtTime(update.checkedAt)}`) : null,
+          ),
+          h('div', { className: 'cdv-settings-row' },
+            h('button', { type: 'button', className: 'cdv-settings-btn', 'data-tone': 'blue', 'data-testid': 'settings-update-check', disabled: updateBusy, onClick: () => checkUpdate(true) }, updateBusy ? '正在检查…' : '立即检查更新'),
+            updateStatus === 'available' ? h('a', { className: 'cdv-settings-btn', 'data-tone': 'green', 'data-testid': 'settings-update-release', href: updateRelease, target: '_blank', rel: 'noopener noreferrer' }, '查看新版') : null,
+            h('a', { className: 'cdv-settings-btn', 'data-testid': 'settings-update-repo', href: updateRepo, target: '_blank', rel: 'noopener noreferrer' }, '打开 GitHub 仓库'),
+          ),
+        ),
+        h('div', { className: 'cdv-settings-card', 'data-tone': 'violet' },
+          h('div', { className: 'cdv-settings-title' }, '当前会话的工作区', workspace && workspace.overridden ? h('span', { className: 'cdv-settings-badge', 'data-tone': 'amber' }, '已手动修改') : null),
+          workspace ? h(React.Fragment, null,
+            h('div', { className: 'cdv-settings-desc' }, '工作区对应“用户创建当前会话时所在的文件夹”，不是 DSH 的数据目录，也不是名为 workspaces 的父目录。同一文件夹内的会话、子 Agent 与 worktree 共用一份简报。'),
+            h('div', { className: 'cdv-settings-row' }, h('span', { className: 'cdv-settings-muted' }, '会话文件夹'), h('code', { className: 'cdv-workspace-path', 'data-testid': 'settings-detected-workspace' }, workspace.detected)),
+            h('div', { className: 'cdv-settings-row' }, h('span', { className: 'cdv-settings-muted' }, '当前生效'), h('code', { className: 'cdv-workspace-path', 'data-testid': 'settings-effective-workspace' }, workspace.effective)),
+            h('div', { className: 'cdv-settings-warning' }, '不建议手动修改：把会话指向另一个文件夹会让不同项目共用同一份简报，或让同一个项目出现两份记录。仅当自动识别的目录确实不代表项目时再覆盖。'),
+            h('div', { className: 'cdv-settings-row' }, h('span', { className: 'cdv-settings-muted' }, '更改此会话的工作区文件夹（可选）')),
+            h('input', { type: 'text', className: 'cdv-settings-input', 'aria-label': '会话工作区文件夹', placeholder: '填写项目文件夹的绝对路径，例如 D:\\Projects\\MyApp', value: overrideText, disabled: !enabled || busy === 'workspace', onChange: (event) => { dirty.current = true; setOverrideText(event.target.value); } }),
+            h('div', { className: 'cdv-settings-row' },
+              h('button', { type: 'button', className: 'cdv-settings-btn', 'data-tone': 'violet', 'data-testid': 'settings-apply-workspace', disabled: !enabled || busy === 'workspace' || !overrideText.trim(), onClick: () => applyOverride(overrideText.trim()) }, '应用到当前会话'),
+              h('button', { type: 'button', className: 'cdv-settings-btn', 'data-testid': 'settings-reset-workspace', disabled: !enabled || busy === 'workspace' || !workspace.overridden, onClick: () => applyOverride(null) }, '恢复跟随会话'),
+            ),
+          ) : h('div', { className: 'cdv-settings-desc' }, '尚未定位到活动会话。工作区会自动取用户创建当前会话时所在的文件夹；先在任意会话中打开共驾台，这里就会出现对应目录。'),
+        ),
+        h('div', { className: 'cdv-settings-muted' }, '共驾台只在本机保存协作记录，不修改 DSH 的模型、工具权限或沙箱策略。'),
+      );
+    }
+    const TAB_ID = 'dsh-codrive:codrive';
+    const TAB_KIND = 'codrive';
+    function openNativePage(ctx, sessionId) {
+      const sidebar = typeof ctx.get === 'function' ? ctx.get('sidebarRight') : ctx.sidebarRight;
+      if (!sidebar || typeof sidebar.openTabIn !== 'function') return false;
+      try {
+        sidebar.openTabIn(sessionId, TAB_KIND, { revealIfOpened: true });
+        return true;
+      } catch (error) {
+        console.error('[codrive] 无法打开右侧栏页面', error);
+        return false;
+      }
+    }
+    return {
+      inject: ['slots'],
+      apply(ctx) {
+        // Stage one + two of a native right-sidebar tab type, through DSH's
+        // public services. Waiting on both services makes hot enable/reload
+        // register again as soon as the sidebar exists; the effect disposer
+        // releases the type and body slot together when the plugin unloads.
+        ctx.inject(['sidebarRightTabs', 'sidebarRight'], (injected) => {
+          const tabs = typeof injected.get === 'function' ? injected.get('sidebarRightTabs') : injected.sidebarRightTabs;
+          if (!tabs || typeof tabs.register !== 'function') return;
+          const registerNative = () => {
+            const disposers = [];
+            const keep = (dispose) => { if (typeof dispose === 'function') disposers.push(dispose); };
+            try {
+              keep(tabs.register({
+                id: TAB_ID,
+                kind: TAB_KIND,
+                keepMounted: true,
+                priority: 'extension',
+                title: () => '共驾台',
+                guide: [{
+                  id: TAB_ID,
+                  order: 60,
+                  title: () => '共驾台',
+                  description: () => '共享简报 · 决策收件箱',
+                  icon: Wheel,
+                }],
+              }));
+              keep(ctx.slots.inject('sidebar.right.pane.tab', () => ctx.slots.register({
+                name: 'sidebar.right.pane.tab',
+                key: TAB_ID,
+                inject: (sessionId) => ({ sessionId }),
+              }, CodrivePage)));
+            } catch (error) {
+              for (const dispose of disposers.reverse()) { try { dispose(); } catch {} }
+              throw error;
+            }
+            return () => { for (const dispose of disposers.reverse()) { try { dispose(); } catch {} } };
+          };
+          if (typeof injected.effect === 'function') injected.effect(registerNative, 'codrive: native right-sidebar page');
+          else registerNative();
+        });
+        ctx.slots.inject('conversation.input.left', () =>
+          ctx.slots.register({ name: 'conversation.input.left', id: 'codrive:entry', order: 60 }, (props) => h(EntryButton, {
+            sessionId: props && props.sessionId,
+            open: (sessionId) => openNativePage(ctx, sessionId),
+            useInput: props && props.useInput,
+            inputActions: props && props.inputActions,
+          })),
+        );
+        ctx.slots.inject('settings.section', () =>
+          ctx.slots.register({
+            name: 'settings.section',
+            id: 'dsh-codrive',
+            order: 80,
+            label: () => '共驾台',
+          }, SettingsSection),
+        );
+      },
+    };
+  },
+});

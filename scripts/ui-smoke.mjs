@@ -1,0 +1,656 @@
+// End-to-end UI regression: actual client.js + actual React 19 from the
+// installed DSH, driven through headless Edge. Backend is the real plugin
+// route/store on a throwaway stateDir; real user state is never opened.
+//
+// Run: npm run ui-smoke
+// Optional: DSH_REACT_LIB=<path to dsh-client-ui-react/lib>
+//           UI_SMOKE_SCREENSHOT=<png output path>
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
+import { connect as tcpConnect } from 'node:net';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { Readable } from 'node:stream';
+import { fileURLToPath } from 'node:url';
+import { apply } from '../index.js';
+
+const here = dirname(fileURLToPath(import.meta.url));
+const project = dirname(here);
+const edge = process.env.EDGE_PATH || 'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe';
+const reactDir = process.env.DSH_REACT_LIB || 'D:/DeepSeek Harness/resources/app/dsh/node_modules/@deepseek-ai/dsh-client-ui-react/lib';
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const freePort = () => new Promise((resolve, reject) => {
+  const probe = createServer();
+  probe.once('error', reject);
+  probe.listen(0, '127.0.0.1', () => {
+    const port = probe.address().port;
+    probe.close(() => resolve(port));
+  });
+});
+async function waitFor(description, probe, timeout = 10_000) {
+  const started = Date.now();
+  let lastError;
+  while (Date.now() - started < timeout) {
+    try {
+      const value = await probe();
+      if (value) return value;
+    } catch (error) { lastError = error; }
+    await sleep(80);
+  }
+  throw new Error(`Timed out: ${description}${lastError ? ` (${lastError.message})` : ''}`);
+}
+
+if (!existsSync(edge)) throw new Error(`Edge not found: ${edge}`);
+for (const name of ['client.rolldown-runtime.js', 'client.react.js', 'client.react-dom.js', 'client.react-dom-client.js']) {
+  if (!existsSync(join(reactDir, name))) throw new Error(`Missing DSH React asset ${name} in ${reactDir}; set DSH_REACT_LIB`);
+}
+
+const base = mkdtempSync(join(tmpdir(), 'codrive-ui-smoke-'));
+const dirA = join(base, 'alpha');
+const dirB = join(base, 'beta');
+mkdirSync(dirA, { recursive: true });
+mkdirSync(dirB, { recursive: true });
+const sessions = new Map([
+  ['sess-ui', { id: 'sess-ui', session: { header: { cwd: dirA, title: 'UI 验收会话', agentPreset: 'orch-executor' } } }],
+  ['sess-worker', { id: 'sess-worker', session: { header: { cwd: dirA, agentPreset: 'orch-executor' } } }],
+  ['sess-b', { id: 'sess-b', session: { header: { cwd: dirB, agentPreset: 'orch-executor' } } }],
+]);
+const tools = new Map();
+const routes = [];
+const prompts = [];
+const signals = [];
+let reachable = false;
+let updateChecks = 0;
+// Runtime double with the same contract the host uses for real continuable
+// DSH children. It records start/steer/interrupt/end so the browser test can
+// prove that UI actions actually reach the execution layer.
+const subagentEvents = [];
+const listeners = new Map();
+let childSeq = 0;
+const subagentRuntime = {
+  getProvider(name) { return name === 'spawn' ? { name } : undefined; },
+  async startActivation(options) {
+    const childId = `child-${++childSeq}`;
+    const entry = {
+      childId, name: options.name, label: options.label, parentId: options.parent.id,
+      prompt: options.prompt?.[0]?.text || '', status: 'running', messages: [],
+    };
+    subagentEvents.push({ type: 'start', id: childId, label: entry.label });
+    subagentRuntime.activations.set(childId, entry);
+    sessions.set(childId, { id: childId, session: { header: { cwd: options.parent.session.header.cwd, agentPreset: 'orch-executor', title: entry.label } } });
+    return { childId, name: entry.name };
+  },
+  activations: new Map(),
+  async sendMessage(root, targetId, content, options) {
+    const entry = this.activations.get(targetId);
+    if (!entry) throw new Error(`unknown child ${targetId}`);
+    options?.signal?.throwIfAborted();
+    entry.status = 'running';
+    entry.messages.push(content?.[0]?.text || '');
+    subagentEvents.push({ type: 'message', id: targetId, parentId: root?.id, text: content?.[0]?.text || '' });
+    return { accepted: true };
+  },
+  interrupt(targetId, options) {
+    const entry = this.activations.get(targetId);
+    subagentEvents.push({ type: 'interrupt', id: targetId, kind: options?.kind });
+    if (entry) {
+      if (entry.status === 'running') entry.status = 'stopped';
+      entry.interrupts = [...(entry.interrupts || []), options?.kind];
+    }
+    return true;
+  },
+  finish(targetId, stopReason = 'completed', text = '') {
+    const entry = this.activations.get(targetId);
+    if (!entry) throw new Error(`unknown child ${targetId}`);
+    entry.status = 'done';
+    entry.stopReason = stopReason;
+    const info = { id: targetId, parentSessionId: entry.parentId, stopReason, lastAssistantMessage: [{ type: 'text', text }] };
+    for (const listener of listeners.get('subagent/end') || []) listener(info);
+  },
+};
+const services = {
+  agents: { get: (id) => sessions.get(id) },
+  subagents: subagentRuntime,
+  workspaceRegistry: { list: () => [{ id: 'a', title: 'Alpha', path: dirA }, { id: 'b', title: 'Beta', path: dirB }] },
+  sessionController: {
+    async prompt(request, signal) {
+      signals.push(signal);
+      signal.throwIfAborted();
+      if (!reachable) throw new Error('会话暂时离线');
+      prompts.push(request);
+      return { accepted: true };
+    },
+  },
+};
+const ctx = {
+  logger: { warn() {} },
+  tools: { register(def) { tools.set(def.name, def); return () => {}; } },
+  systemPrompt: { context() { return () => {}; } },
+  webServer: { register(route) { routes.push(route); return () => {}; } },
+  on(event, listener) { listeners.set(event, [...(listeners.get(event) || []), listener]); return () => {}; },
+  effect(fn) { return fn(); },
+  get(key) { return services[key]; },
+};
+const stateDir = join(base, 'state');
+const updateFetch = async () => {
+  updateChecks++;
+  return { ok: true, status: 200, json: async () => ({ tag_name: 'v0.16.0', html_url: 'https://github.com/Read-More-Books/dsh-codrive/releases/tag/v0.16.0' }) };
+};
+apply(ctx, { stateDir, updateAutoCheck: false, updateFetch });
+const route = routes[0];
+const rpc = async (method, body) => {
+  const req = Readable.from([Buffer.from(JSON.stringify(body || {}))]);
+  req.method = 'POST';
+  req.url = `/codrive/api/${method}`;
+  let status = 0;
+  let text = '';
+  const res = { writeHead(code) { status = code; }, end(chunk = '') { text += chunk; } };
+  await route.handler(req, res);
+  return { status, json: text ? JSON.parse(text) : null };
+};
+const apiState = async () => (await rpc('state', { sessionId: 'sess-ui' })).json.state;
+const apiStateFor = async (sessionId) => (await rpc('state', { sessionId })).json.state;
+const tool = (name, args, session = 'sess-worker') => tools.get(name).execute(args, { agent: sessions.get(session) });
+
+const html = `<!doctype html><html><head><meta charset="utf-8"><title>共驾台 UI 回归</title>
+<style>html,body{margin:0;height:100%;background:\#0b1220;color:\#dbe7ff;font-family:"Microsoft YaHei",system-ui,sans-serif}#root{min-height:100%}#native-root{position:fixed;top:0;right:0;bottom:0;width:720px;max-width:100vw;display:flex;z-index:10;background:\#0b1220}#settings-root{display:none;position:fixed;inset:0;z-index:30;overflow:auto;background:\#0b1220;padding:24px}</style></head>
+<body><div id="composer"><div id="native-input" contenteditable="true" aria-label="DSH 原生输入框"></div><div id="root"></div></div><div id="native-root"></div><div id="settings-root"></div>
+<script>
+window.__defs=[];window.addEventListener('error',function(e){window.__bootError=String((e.error&&e.error.stack)||e.message)});
+window.__ModuleLoader__={load:function(d){window.__defs.push(d)}};
+</script>
+${['client.rolldown-runtime.js', 'client.react.js', 'client.react-dom.js', 'client.react-dom-client.js'].map((name) => `<script src="/vendor/${name}"></script>`).join('')}
+<script src="/client.js"></script><script src="/boot.js"></script></body></html>`;
+const server = createServer((req, res) => {
+  const pathname = new URL(req.url, 'http://127.0.0.1').pathname;
+  if (req.method === 'POST' && pathname.startsWith('/codrive/api/')) return route.handler(req, res);
+  if (req.method !== 'GET') { res.writeHead(405); return res.end(); }
+  const send = (type, body) => { res.writeHead(200, { 'content-type': type, 'cache-control': 'no-store' }); res.end(body); };
+  if (pathname === '/') return send('text/html; charset=utf-8', html);
+  if (pathname === '/client.js') return send('text/javascript; charset=utf-8', readFileSync(join(project, 'client.js')));
+  if (pathname === '/boot.js') return send('text/javascript; charset=utf-8', readFileSync(join(here, 'ui-boot.js')));
+  if (pathname === '/favicon.ico') { res.writeHead(204); return res.end(); }
+  if (pathname.startsWith('/vendor/')) {
+    const name = pathname.slice('/vendor/'.length);
+    if (!/^client\.[a-z.-]+\.js$/.test(name)) { res.writeHead(404); return res.end(); }
+    return send('text/javascript; charset=utf-8', readFileSync(join(reactDir, name)));
+  }
+  res.writeHead(404); res.end();
+});
+await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+const appUrl = `http://127.0.0.1:${server.address().port}/`;
+const debugPort = await freePort();
+const profile = mkdtempSync(join(tmpdir(), 'codrive-edge-'));
+const browser = spawn(edge, ['--headless=new', '--disable-gpu', '--no-first-run', '--no-default-browser-check', '--disable-extensions', '--disable-background-networking', '--hide-scrollbars', `--user-data-dir=${profile}`, `--remote-debugging-port=${debugPort}`, '--window-size=1440,1000', 'about:blank'], { stdio: ['ignore', 'ignore', 'pipe'], windowsHide: true });
+let browserErr = '';
+browser.stderr.on('data', (chunk) => { browserErr += chunk.toString().slice(-4000); });
+let socket;
+let cleanupDone = false;
+const debug = {};
+async function cleanup() {
+  if (cleanupDone) return;
+  cleanupDone = true;
+  try { if (socket && socket.readyState === 1) socket.close(); } catch {}
+  try { browser.kill(); } catch {}
+  await new Promise((resolve) => server.close(resolve));
+  await sleep(350);
+  for (const dir of [profile, base]) { try { rmSync(dir, { recursive: true, force: true }); } catch {} }
+}
+
+try {
+  const targets = await waitFor('Edge DevTools endpoint', async () => {
+    const list = await (await fetch(`http://127.0.0.1:${debugPort}/json/list`)).json();
+    return list.find((t) => t.type === 'page');
+  }, 15_000);
+  socket = new WebSocket(targets.webSocketDebuggerUrl);
+  await new Promise((resolve, reject) => { socket.addEventListener('open', resolve, { once: true }); socket.addEventListener('error', reject, { once: true }); });
+  let seq = 0;
+  const pending = new Map();
+  const pageErrors = [];
+  socket.addEventListener('message', (event) => {
+    const msg = JSON.parse(event.data);
+    if (msg.id) {
+      const job = pending.get(msg.id);
+      if (!job) return;
+      pending.delete(msg.id);
+      if (msg.error) job.reject(new Error(`${job.method}: ${msg.error.message}`)); else job.resolve(msg.result);
+    } else if (msg.method === 'Runtime.exceptionThrown') {
+      pageErrors.push(msg.params.exceptionDetails.exception?.description || msg.params.exceptionDetails.text);
+    } else if (msg.method === 'Runtime.consoleAPICalled' && msg.params.type === 'error') {
+      pageErrors.push(msg.params.args.map((a) => a.value ?? a.description ?? '').join(' '));
+    }
+  });
+  const cdp = (method, params = {}) => new Promise((resolve, reject) => {
+    const id = ++seq;
+    pending.set(id, { resolve, reject, method });
+    socket.send(JSON.stringify({ id, method, params }));
+  });
+  const evaluate = async (expression) => {
+    const result = await cdp('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true, userGesture: true });
+    if (result.exceptionDetails) throw new Error(`Page exception: ${result.exceptionDetails.exception?.description || result.exceptionDetails.text}`);
+    return result.result.value;
+  };
+  debug.evaluate = evaluate;
+  debug.pageErrors = pageErrors;
+  const key = async (name, code, vk, modifiers = 0) => {
+    await cdp('Input.dispatchKeyEvent', { type: 'keyDown', key: name, code, windowsVirtualKeyCode: vk, nativeVirtualKeyCode: vk, modifiers });
+    await cdp('Input.dispatchKeyEvent', { type: 'keyUp', key: name, code, windowsVirtualKeyCode: vk, nativeVirtualKeyCode: vk, modifiers });
+  };
+  await cdp('Runtime.enable');
+  await cdp('Page.enable');
+  await cdp('Emulation.setDeviceMetricsOverride', { width: 1440, height: 1000, deviceScaleFactor: 1, mobile: false });
+  await cdp('Page.navigate', { url: appUrl });
+  await waitFor('client bundle to mount', () => evaluate('window.__uiReady === true || window.__bootError'));
+  assert.equal(await evaluate('window.__bootError || ""'), '', 'boot errors');
+  // Browser-side helpers only find real rendered elements and trigger real DOM input events.
+  await evaluate(`(() => {
+    window.T = {
+      btn(text, root) { return [...(root || document).querySelectorAll('button')].find((b) => b.textContent.includes(text)); },
+      click(text, root) { const b = this.btn(text, root); if (!b) throw new Error('button not found: ' + text); if (b.disabled) throw new Error('button disabled: ' + text); b.click(); },
+      set(el, value) {
+        if (!el) throw new Error('missing input element');
+        const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+        Object.getOwnPropertyDescriptor(proto, 'value').set.call(el, value);
+        el.dispatchEvent(new Event('input', { bubbles: true }));
+      },
+      panel() { return document.querySelector('.cdv-page'); },
+      text() { return this.panel() ? this.panel().textContent : ''; },
+    };
+  })()`);
+
+  // Registration contract: one native tab type with a guide card, one native
+  // body slot, plus the composer shortcut. No floating dialog implementation.
+  const registration = await evaluate(`(() => {
+    const t = [...window.__ui.tabTypes.values()][0];
+    return {
+      kinds: [...window.__ui.tabTypes.keys()],
+      tab: t && { id: t.id, kind: t.kind, keepMounted: t.keepMounted, priority: t.priority, title: t.title(''), guide: (t.guide || []).map((g) => ({ id: g.id, order: g.order, title: g.title(), description: g.description(), icon: typeof g.icon })) },
+      slots: [...window.__ui.registrations.keys()],
+    };
+  })()`);
+  assert.deepEqual(registration.kinds, ['codrive']);
+  assert.deepEqual(registration.tab, {
+    id: 'dsh-codrive:codrive', kind: 'codrive', keepMounted: true, priority: 'extension', title: '共驾台',
+    guide: [{ id: 'dsh-codrive:codrive', order: 60, title: '共驾台', description: '共享简报 · 决策收件箱', icon: 'function' }],
+  });
+  assert.ok(registration.slots.includes('sidebar.right.pane.tab:dsh-codrive:codrive'));
+  assert.ok(registration.slots.includes('conversation.input.left:codrive:entry'));
+  assert.ok(registration.slots.includes('settings.section:dsh-codrive'), 'native dedicated settings section is registered');
+
+  await waitFor('composer shortcut', () => evaluate(`document.querySelector('.cdv-entry-btn') && document.querySelector('.cdv-entry-btn').textContent.includes('共驾台')`));
+  assert.equal(await evaluate(`document.querySelector('[data-testid="codrive-quick-toggle"]').getAttribute('data-state')`), 'on', 'composer exposes a separate quick pause control beside 共驾台');
+  assert.equal(await evaluate(`document.querySelectorAll('.cdv-layer,.cdv-panel,[role="dialog"]').length`), 0, 'floating dialog must not exist before or after the refactor');
+  await evaluate(`document.querySelector('.cdv-entry-btn').click()`);
+
+  const opened = await evaluate(`JSON.stringify(window.__ui.openedCalls)`);
+  assert.equal(opened, '[{"sessionId":"sess-ui","kind":"codrive","options":{"revealIfOpened":true}}]', 'shortcut opens the native sidebar tab');
+  await evaluate(`window.__ui.showTab('sess-ui')`);
+  await waitFor('native page shows the unique-main collaboration surface', () => evaluate(`!!document.querySelector('.cdv-page [data-testid="codrive-flow"]') && T.text().includes('决策方式：先询问用户') && T.text().includes('用一句话告诉共驾台') && !!document.querySelector('[data-testid="sidebar-quick-toggle"][data-state="on"]') && !!document.querySelector('[data-testid="new-session-advice"]')`));
+  assert.equal(await evaluate(`!!document.querySelector('.cdv-layer,.cdv-panel,[role="dialog"]')`), false, 'no floating modal');
+  assert.match(await evaluate(`T.text()`), /唯一主会话/);
+  assert.equal((await apiState()).identity.role, 'main');
+
+  // Native composer ⇄ collaboration page draft sync: edits in the real DSH
+  // input appear here, edits here flow back through InputActions.setDraft.
+  // Only plain text is shared; no automatic submission happens on sync.
+  await waitFor('plugin shortcut is live and subscribed to the native session draft', () => evaluate(`!!document.querySelector('[data-testid="codrive-entry"]') && !!window.__ui.nativeInputs.get('sess-ui') && window.__ui.nativeInputs.get('sess-ui').listeners.size > 0`));
+  await evaluate(`window.__ui.setNativeDraft('sess-ui', '原生输入框里先写的一句想法')`);
+  await waitFor('native draft appears in the plugin composer verbatim', () => evaluate(`document.querySelector('[data-testid="utterance-input"]').value === '原生输入框里先写的一句想法'`));
+  await evaluate(`T.set(document.querySelector('[data-testid="utterance-input"]'), '在共驾台里改过的一句想法')`);
+  await waitFor('plugin edit flows back to the native DSH input', () => evaluate(`window.__ui.nativeInputs.get('sess-ui').state.draft === '在共驾台里改过的一句想法' && document.getElementById('native-input').textContent === '在共驾台里改过的一句想法'`));
+  await evaluate(`T.set(document.querySelector('[data-testid="utterance-input"]'), '')`);
+  await waitFor('clearing either side clears the shared draft without submitting', () => evaluate(`window.__ui.nativeInputs.get('sess-ui').state.draft === '' && document.getElementById('native-input').textContent === ''`));
+  assert.equal(prompts.length, 0, 'draft sync alone never submits anything');
+
+  // Semantic colour system: crimson marks settled/confirmed items, while
+  // different record types are visibly distinct.
+  const palette = await evaluate(`(() => {
+    const css = [...document.querySelectorAll('style')].map((s) => s.textContent).join('\\n');
+    return {
+      certain: css.includes('--cdv-certain:#e5484d'),
+      decisionRed: css.includes('.cdv-group[data-kind="decision"]') && css.includes('--kind-color:#f87171'),
+      settingRed: css.includes('.cdv-settings-card[data-tone="red"]') && css.includes('var(--cdv-certain)'),
+      verifiedRed: css.includes('.cdv-chip-certain') && css.includes('rgba(220,38,38,.26)'),
+    };
+  })()`);
+  assert.deepEqual(palette, { certain: true, decisionRed: true, settingRed: true, verifiedRed: true });
+
+  // Persistent, revocable policy: first widening needs explicit UI confirmation.
+  await evaluate(`document.querySelector('[data-testid="policy-request-auto"]').click()`);
+  await waitFor('widening confirmation appears', () => evaluate(`!!document.querySelector('[data-testid="policy-confirm"]') && T.text().includes('下一次沿用、不用重复确认')`));
+  assert.equal((await apiState()).policy.mode, 'ask', 'opening confirmation does not mutate policy');
+  await evaluate(`document.querySelector('[data-testid="policy-confirm-auto"]').click()`);
+  await waitFor('confirmed policy persists in workspace', async () => (await apiState()).policy.mode === 'auto' && await evaluate(`document.querySelector('[data-testid="policy-mode"]').dataset.mode === 'auto' && !!document.querySelector('[data-testid="policy-ask"]')`));
+  const confirmedAt = (await apiState()).policy.confirmedAt;
+  assert.ok(confirmedAt);
+  await evaluate(`document.querySelector('[data-testid="policy-ask"]').click()`);
+  await waitFor('policy can always be changed back', async () => (await apiState()).policy.mode === 'ask' && await evaluate(`!!document.querySelector('[data-testid="policy-auto"]')`));
+  assert.equal((await apiState()).policy.confirmedAt, confirmedAt, 'consent history survives switching back');
+  await evaluate(`document.querySelector('[data-testid="policy-auto"]').click()`);
+  await waitFor('one click re-widens without a repeat prompt', async () => (await apiState()).policy.mode === 'auto' && !(await evaluate(`!!document.querySelector('[data-testid="policy-confirm"]')`)));
+  assert.equal((await apiState()).policy.confirmedAt, confirmedAt);
+
+  const say = async (text) => {
+    await evaluate(`T.set(document.querySelector('[data-testid="utterance-input"]'), ${JSON.stringify(text)})`);
+    await waitFor('composer shows typed raw words', () => evaluate(`document.querySelector('[data-testid="utterance-input"]').value.length > 0`));
+    await evaluate(`document.querySelector('[data-testid="utterance-send"]').click()`);
+  };
+
+  reachable = true;
+  const promptsBefore = prompts.length;
+  const idea1 = '把设置页主按钮改蓝，并补上验收截图。预算最多 998 元，这是用户原话。';
+  await say(idea1);
+  await waitFor('raw request is staged as editable analysis with the normalized constraint, not yet sent or persisted', async () => { const s = await apiState(); return prompts.length === promptsBefore && s.utterances.length === 0 && await evaluate(`!!document.querySelector('[data-testid="intake-preview"]') && document.querySelector('[data-testid="intake-goal"]').value.length > 0 && document.querySelector('[data-testid="intake-constraints"]').value === '限额：预算 ≤ 998 元' && document.querySelector('[data-testid="utterance-input"]').value.length > 0`); });
+  // The user can edit the proposal before it becomes the confirmed request.
+  await evaluate(`(() => { const el = document.querySelector('[data-testid="intake-goal"]'); const set = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set; set.call(el, el.value + '（用户已修改）'); el.dispatchEvent(new Event('input', { bubbles: true })); })()`);
+  await waitFor('edited proposal stays local until confirmation', async () => { const s = await apiState(); return prompts.length === promptsBefore && s.utterances.length === 0 && await evaluate(`document.querySelector('[data-testid="intake-goal"]').value.endsWith('（用户已修改）')`); });
+  await evaluate(`document.querySelector('[data-testid="intake-confirm"]').click()`);
+  await waitFor('confirmed sidebar draft is recorded and submitted natively as raw words only', async () => { const s = await apiState(); return s.utterances.length === 1 && s.utterances[0].text === idea1 && prompts.length === promptsBefore && await evaluate(`document.querySelector('[data-testid="utterance-input"]').value === '' && window.__ui.openedCalls.filter((x) => x.submitted === 'sess-ui').length === 1 && window.__ui.openedCalls.filter((x) => x.submitted === 'sess-ui').at(-1).text === ${JSON.stringify(idea1)}`); });
+  assert.equal(prompts.length, promptsBefore, 'no wrapped internal steer/queue message accompanies the human submission');
+  assert.ok(subagentEvents.filter((e) => e.type === 'start').length === 0, 'sending raw words itself starts no router model');
+  let st = await apiState();
+  assert.equal(st.utterances[0].status, 'received', 'raw words were submitted through DSH, not via a separate plugin routing envelope');
+  assert.equal(st.identity.role, 'main');
+
+  // Main interprets the raw request into a versioned living design. The raw
+  // journal is separate and untruncated; the UI shows the structured version.
+  const design1 = { title: '设置页改蓝并留验收证据', goals: ['设置页主按钮改蓝', '交付可验收截图'], requirements: [
+    { id: 'r-1', text: '设置页主按钮改蓝', kind: 'requirement', acceptance: '真实截图确认主按钮为蓝色', sources: ['u-1'] },
+    { text: '预算不超过 998 元', kind: 'constraint', sources: ['u-1'] },
+  ], unknowns: ['尚未确认浏览器版本'] };
+  let out = await tool('codrive_spec', { action: 'save', ...design1, parentVersion: null, changeKind: 'initial', changeSummary: '从用户原话整理首版', sourceUtteranceIds: ['u-1'] }, 'sess-ui');
+  assert.match(out, /spec-v1/);
+  await waitFor('design tab reflects first version', async () => (await apiState()).design.current.id === 'spec-v1' && await (async () => { await evaluate(`T.click('活设计', T.panel())`); return evaluate(`!!document.querySelector('[data-testid="design-current"]')`); })());
+  await waitFor('living design text rendered', () => evaluate(`document.querySelector('[data-testid="design-current"]').textContent.includes('设置页改蓝并留验收证据') && !!document.querySelector('[data-testid="design-req-r-1"]') && T.text().includes('真实截图确认主按钮为蓝色')`));
+
+  // Main now dispatches a real (contract-faked) child with only its slice.
+  out = await tool('codrive_dispatch', { utteranceId: 'u-1', action: 'create', title: '设置页按钮改蓝', brief: '只修改设置页主按钮颜色为 #2563eb，并补充验收截图。', acceptance: '真实截图确认主按钮为蓝色', requirementIds: ['r-1'], priority: 2 }, 'sess-ui');
+  assert.match(out, /已创建 l-1/);
+  await waitFor('child starts through real runtime contract', async () => { const s = await apiState(); return s.lanes.length === 1 && s.lanes[0].status === 'running' && !!s.lanes[0].ownerSessionId; });
+  st = await apiState();
+  const firstChild = subagentRuntime.activations.get(st.lanes[0].ownerSessionId);
+  assert.ok(firstChild, 'runtime activation exists');
+  assert.ok(firstChild.prompt.includes('改蓝') && firstChild.prompt.includes('#2563eb'), 'worker gets its scoped brief');
+  assert.equal(firstChild.prompt.includes('998'), false, 'worker does not receive unrelated raw budget or full history');
+  await evaluate(`T.click('协作台', T.panel())`);
+  await waitFor('collab card shows scoped worker, P2, binding and explanation', () => evaluate(`(() => { const l = document.querySelector('[data-testid="lane-l-1"]'); const w = document.querySelector('[data-testid="lane-why-l-1"]'); return !!l && l.dataset.status === 'running' && l.textContent.includes('设置页按钮改蓝') && l.textContent.includes('P2') && l.textContent.includes('spec-v1') && l.textContent.includes('r-1') && !!w && w.dataset.code === 'running'; })()`));
+
+  // Worker can write its own bounded handoff; it cannot self-accept.
+  const childId = st.lanes[0].ownerSessionId;
+  out = await tool('codrive_lane', { action: 'checkpoint', summary: '按钮颜色已实现并补充截图脚本', verified: '组件测试 3/3 通过', open: '需主会话看真实截图', next: '等待主会话验收' }, childId);
+  assert.match(out, /交接点 v1/);
+  assert.match(await tool('codrive_verify', { laneId: 'l-1', verdict: 'accepted', summary: '子会话自称完成', evidence: '无' }, childId), /只由唯一主会话|主会话/);
+  assert.equal((await apiState()).lanes[0].verificationStatus, 'pending', 'worker cannot accept itself');
+  await waitFor('UI shows checkpoint while task still pending verification', async () => (await apiState()).lanes[0].checkpoint?.revision === 1 && await evaluate(`!!document.querySelector('[data-testid="lane-checkpoint-l-1"]') && T.text().includes('组件测试 3/3 通过') && T.text().includes('待主会话验收')`));
+
+  // Completion is only a self report until the main verifies with evidence.
+  subagentRuntime.finish(childId, 'completed', '实现完成：主按钮 #2563eb，附截图 screenshot.png。');
+  await waitFor('finished worker becomes done but not accepted', async () => { const s = await apiState(); return s.lanes[0].status === 'done' && s.lanes[0].verificationStatus === 'pending' && s.lanes[0].lastOutput.includes('screenshot.png'); });
+  await waitFor('UI labels completion as self-reported, not accepted', () => evaluate(`(() => { const l = document.querySelector('[data-testid="lane-l-1"]'); return !!l && l.dataset.status === 'done' && !document.querySelector('[data-testid="lane-verified-l-1"]') && l.textContent.includes('自报结果（待主会话验收）'); })()`));
+  assert.equal(await evaluate(`localStorage.getItem('codrive.activeTab.v1:sess-ui')`), 'flow', 'active tab is persisted across plugin hot reloads');
+  await evaluate(`window.dispatchEvent(new KeyboardEvent('keydown',{key:'C',altKey:true,shiftKey:true,bubbles:true}))`);
+  await waitFor('Alt+Shift+C folds detailed task evidence without touching data', async () => (await apiState()).lanes[0].verificationStatus === 'pending' && evaluate(`document.querySelector('.cdv-page').dataset.compact === 'true' && !!document.querySelector('[data-testid="lane-checkpoint-l-1"]') && getComputedStyle(document.querySelector('[data-testid="lane-checkpoint-l-1"]')).display === 'none'`));
+  await evaluate(`document.querySelector('[data-testid="codrive-compact-toggle"]').click()`);
+  await waitFor('compact toggle expands all details again', () => evaluate(`document.querySelector('.cdv-page').dataset.compact === 'false' && getComputedStyle(document.querySelector('[data-testid="lane-checkpoint-l-1"]')).display !== 'none'`));
+  assert.ok(await evaluate(`!!document.querySelector('[data-testid="translate-l-1"]')`), 'on-demand translate control keeps original output and is not automatic');
+  const realFetchForTranslate = globalThis.fetch;
+  globalThis.fetch = async (url, options) => String(url).includes('translate.googleapis.com') ? new Response(JSON.stringify([[['机器翻译：实现完成，主按钮已改蓝。', '实现完成']], null, 'en']), { status: 200, headers: { 'content-type': 'application/json' } }) : realFetchForTranslate(url, options);
+  try {
+    await evaluate(`document.querySelector('[data-testid="translate-l-1"]').click()`);
+    await waitFor('translation appears only after click, labelled machine translation and original stays intact', () => evaluate(`(() => { const l = document.querySelector('[data-testid="lane-l-1"]'); const tr = document.querySelector('[data-testid="translation-l-1"]'); return !!tr && tr.textContent.includes('机器翻译') && tr.textContent.includes('可能不准确') && tr.textContent.includes('机器翻译：实现完成') && l.querySelector('.cdv-lane-output').textContent.includes('实现完成：主按钮 #2563eb'); })()`));
+  } finally { globalThis.fetch = realFetchForTranslate; }
+  out = await tool('codrive_verify', { laneId: 'l-1', verdict: 'accepted', summary: '按钮色值与截图符合 r-1', evidence: '检查 screenshot.png；组件测试 3/3 通过' }, 'sess-ui');
+  assert.match(out, /验收通过/);
+  await waitFor('main acceptance is recorded and surfaced', async () => { const s = await apiState(); return s.lanes[0].verificationStatus === 'accepted' && await evaluate(`!!document.querySelector('[data-testid="lane-verified-l-1"]') && T.text().includes('已验收结果') && T.text().includes('检查 screenshot.png')`); });
+  const verifiedStyle = await evaluate(`(() => { const chip = document.querySelector('[data-testid="lane-verified-l-1"]'); return { chipClass: chip.className, chipColor: getComputedStyle(chip).color }; })()`);
+  assert.match(verifiedStyle.chipClass, /cdv-chip-certain/, 'main-verified outcome uses the crimson certain style');
+  assert.equal(verifiedStyle.chipColor, 'rgb(254, 202, 202)');
+  assert.equal((await rpc('add_entry', { sessionId: 'sess-ui', kind: 'decision', text: '确认采用红色标记已定事项' })).status, 200);
+  assert.equal((await rpc('add_entry', { sessionId: 'sess-ui', kind: 'constraint', text: '不要改动其他项目目录' })).status, 200);
+  await evaluate(`T.click('共享简报', T.panel())`);
+  await waitFor('brief tab exposes distinct colour accents for confirmed versus constraint records', () => evaluate(`!!document.querySelector('.cdv-group[data-kind="decision"]') && !!document.querySelector('.cdv-group[data-kind="constraint"]') && !!document.querySelector('.cdv-entry[data-kind="decision"]')`));
+  const colors = await evaluate(`(() => {
+    const confirmed = document.querySelector('.cdv-group[data-kind="decision"]');
+    const pending = document.querySelector('.cdv-group[data-kind="constraint"]');
+    return {
+      decisionBorder: confirmed ? getComputedStyle(confirmed).borderLeftColor : '',
+      constraintBorder: pending ? getComputedStyle(pending).borderLeftColor : '',
+    };
+  })()`);
+  assert.equal(colors.decisionBorder, 'rgb(248, 113, 113)', 'settled decisions have a red accent');
+  assert.equal(colors.constraintBorder, 'rgb(167, 139, 250)', 'constraints remain visually distinct from red decisions');
+  await evaluate(`T.click('协作台', T.panel())`);
+  await waitFor('collaboration composer returns for subsequent raw corrections', () => evaluate(`!!document.querySelector('[data-testid="utterance-input"]')`));
+
+  // A correction is kept as new raw words; main revises design as a new
+  // immutable version. The old acceptance against changed r-1 becomes stale.
+  const idea2 = '刚才颜色太冷了，改为暖蓝；不要动其他页面。';
+  const promptsBeforeCorrection = prompts.length;
+  await say(idea2);
+  await waitFor('correction preview is editable before delivery', async () => { const s = await apiState(); return s.utterances.length === 1 && prompts.length === promptsBeforeCorrection && await evaluate(`!!document.querySelector('[data-testid="intake-preview"]')`); });
+  await evaluate(`document.querySelector('[data-testid="intake-confirm"]').click()`);
+  await waitFor('correction is appended verbatim and submitted natively as raw words only', async () => { const s = await apiState(); return s.utterances.length === 2 && s.utterances[1].text === idea2 && prompts.length === promptsBeforeCorrection && await evaluate(`window.__ui.openedCalls.filter((x) => x.submitted === 'sess-ui').length === 2 && window.__ui.openedCalls.filter((x) => x.submitted === 'sess-ui').at(-1).text === ${JSON.stringify(idea2)}`); });
+  assert.equal((await apiState()).utterances[0].text, idea1, 'older raw words are never rewritten');
+  const design2 = { ...design1, title: '设置页改暖蓝并留验收证据', requirements: [
+    { id: 'r-1', text: '设置页主按钮改为暖蓝', kind: 'requirement', acceptance: '真实截图确认主按钮为暖蓝', sources: ['u-2'] },
+    { id: 'r-2', text: '预算不超过 998 元', kind: 'constraint', sources: ['u-1'] },
+  ] };
+  out = await tool('codrive_spec', { action: 'save', ...design2, parentVersion: 'spec-v1', changeKind: 'correct', changeSummary: '按用户纠错改暖蓝，旧验收失效', sourceUtteranceIds: ['u-2'] }, 'sess-ui');
+  assert.match(out, /spec-v2/);
+  assert.match(out, /旧验收已失效/);
+  await waitFor('UI marks previous acceptance stale after design revision', async () => { const s = await apiState(); return s.design.current.id === 'spec-v2' && s.lanes[0].verificationStatus === 'stale' && await evaluate(`!!document.querySelector('[data-testid="lane-stale-l-1"]') && T.text().includes('设计已变更 · 待复核') && !document.querySelector('[data-testid="lane-verified-l-1"]')`); });
+
+  // Design history is visible to the human and restore creates a NEW version;
+  // it never erases the correction or silently flips the accepted result back.
+  await evaluate(`T.click('活设计', T.panel())`);
+  await waitFor('design tab lists both immutable versions and tombstones', () => evaluate(`!!document.querySelector('[data-testid="design-current"]') && document.querySelector('[data-testid="design-current"]').textContent.includes('spec-v2') && T.text().includes('spec-v1') && !!document.querySelector('[data-testid="restore-design-spec-v1"]')`));
+  await evaluate(`document.querySelector('[data-testid="restore-design-spec-v1"]').click()`);
+  await waitFor('restore becomes spec-v3 and keeps the revision history', async () => { const s = await apiState(); return s.design.current.id === 'spec-v3' && s.design.versions.length === 3 && s.utterances.length === 2 && s.utterances[1].text === idea2 && await evaluate(`document.querySelector('[data-testid="design-current"]').textContent.includes('spec-v3') && T.text().includes('恢复')`); });
+  st = await apiState();
+  assert.equal(st.lanes[0].verificationStatus, 'stale', 'restoring changed requirements requires re-verification');
+
+  // Exclusive ownership is visible and actionable: another top-level session
+  // in the same workspace gets a read-only page, and only explicit human-style
+  // takeover changes the binding. Switching to another workspace never leaks.
+  await evaluate(`window.__ui.showTab('sess-worker')`);
+  const siblingState = await apiStateFor('sess-worker');
+  if (siblingState.identity.role === 'main') throw new Error(`sibling unexpectedly got main identity; primary=${JSON.stringify(siblingState.primary || siblingState.identity.primary)}`);
+  await waitFor('other top-level session is visibly read-only', () => evaluate(`!!document.querySelector('[data-testid="primary-readonly"]') && !!document.querySelector('[data-testid="claim-primary"]')`));
+  await evaluate(`T.click('协作台', T.panel())`);
+  await waitFor('read-only session cannot submit a request', () => evaluate(`!!document.querySelector('[data-testid="utterance-input"]') && document.querySelector('[data-testid="utterance-input"]').disabled`));
+  assert.match(await evaluate(`document.querySelector('[data-testid="primary-readonly"]').textContent`), /已有唯一主会话/);
+  assert.equal((await apiState()).identity.role, 'main', 'apiState still asks as original main sess-ui');
+  await evaluate(`document.querySelector('[data-testid="claim-primary"]').click()`);
+  await waitFor('explicit takeover changes primary while preserving history', async () => { const r = await rpc('state', { sessionId: 'sess-worker' }); return r.status === 200 && r.json.state.identity.role === 'main' && r.json.state.primary.sessionId === 'sess-worker' && r.json.state.utterances.length === 2 && r.json.state.design.versions.length === 3 && await evaluate(`!document.querySelector('[data-testid="primary-readonly"]')`); });
+  await evaluate(`window.__ui.showTab('sess-ui')`);
+  await waitFor('original session is now the read-only one', () => evaluate(`!!document.querySelector('[data-testid="primary-readonly"]')`));
+  await evaluate(`document.querySelector('[data-testid="claim-primary"]').click()`);
+  await waitFor('original main explicitly takes back coordination', async () => { const r = await rpc('state', { sessionId: 'sess-ui' }); return r.json.state.identity.role === 'main' && r.json.state.primary.sessionId === 'sess-ui' && await evaluate(`!document.querySelector('[data-testid="primary-readonly"]') && !!document.querySelector('[data-testid="utterance-input"]')`); });
+  await evaluate(`window.__ui.showTab('sess-b')`);
+  await waitFor('beta workspace starts as its own clean main', () => evaluate(`!!document.querySelector('[data-testid="utterance-input"]') && T.text().includes('/ beta') && !T.text().includes('设置页改蓝') && !T.text().includes('998')`));
+  const beta = await apiStateFor('sess-b');
+  assert.equal(beta.identity.role, 'main');
+  assert.equal(beta.utterances.length, 0);
+  assert.equal(beta.design.versions.length, 0);
+  assert.equal(beta.lanes.length, 0);
+  await evaluate(`window.__ui.showTab('sess-ui')`);
+  await waitFor('alpha returns with its own durable history', () => evaluate(`!!document.querySelector('[data-testid="lane-l-1"]') && T.text().includes('设置页按钮改蓝') && T.text().includes('998 元') && !T.text().includes('beta')`));
+
+  // Every tab exposes independent, persistent content folds. Unlike the old
+  // whole-page switch, hiding one section must leave the other sections of
+  // that same tab mounted and readable. Folding is local preference only and
+  // must never mutate collaboration data.
+  await tool('codrive_ask', { action: 'ask', question: '折叠验证：待决问题', options: ['甲方案', '乙方案'] }, 'sess-ui');
+  await tool('codrive_ask', { action: 'ask', question: '折叠验证：已自动放行', options: ['采用', '不采用'], recommended: '采用' }, 'sess-ui');
+  await waitFor('fold fixture has both an open and an auto-answered closed question', async () => { const qs = (await apiState()).questions; return qs.some((q) => q.status === 'open' && q.question.includes('折叠验证：待决问题')) && qs.some((q) => q.status === 'answered' && q.question.includes('折叠验证：已自动放行')); });
+  const beforeFoldMutations = JSON.stringify(await apiState());
+  await evaluate(`T.click('活设计', T.panel())`);
+  await waitFor('design exposes separate folds for each content block', () => evaluate(`!!document.querySelector('[data-testid="design-folds"]') && ['summary','goals','requirements','versions'].every((id)=>!!document.querySelector('[data-testid="design-fold-'+id+'"]')) && !document.querySelector('[data-testid^="page-fold-"]')`));
+  await evaluate(`document.querySelector('[data-testid="design-fold-goals"]').click()`);
+  await waitFor('folding design goals does not fold summary, requirements or versions', () => evaluate(`(() => { const b=document.querySelector('[data-testid="design-fold-goals"]'); const s=document.querySelector('[data-testid="design-section-goals"]'); return b.dataset.folded==='true' && b.getAttribute('aria-expanded')==='false' && s.dataset.folded==='true' && s.childElementCount===0 && document.querySelector('[data-testid="design-section-summary"]').textContent.includes('spec-v3') && document.querySelector('[data-testid="design-section-requirements"]').childElementCount>0 && document.querySelector('[data-testid="design-section-versions"]').childElementCount>0; })()`));
+  await evaluate(`document.querySelector('[data-testid="design-fold-goals"]').click()`);
+  await waitFor('design goals expand again with original content', () => evaluate(`document.querySelector('[data-testid="design-section-goals"]').textContent.includes('设置页主按钮') || document.querySelector('[data-testid="design-section-goals"]').textContent.includes('目标')`));
+  await evaluate(`document.querySelector('[data-testid="design-fold-versions"]').click()`);
+  await waitFor('design version history can be folded independently', () => evaluate(`document.querySelector('[data-testid="design-section-versions"]').childElementCount===0 && document.querySelector('[data-testid="design-section-requirements"]').childElementCount>0`));
+  await evaluate(`T.click('共享简报', T.panel())`);
+  await waitFor('brief exposes separate folds for goal, each consensus kind, add and activity', () => evaluate(`['goal','kind-decision','kind-constraint','add','activity'].every((id)=>!!document.querySelector('[data-testid="brief-fold-'+id+'"]'))`));
+  await evaluate(`document.querySelector('[data-testid="brief-fold-kind-decision"]').click()`);
+  await waitFor('folding decided items leaves constraints, add box and activity visible', () => evaluate(`(() => { const off=document.querySelector('[data-testid="brief-section-kind-decision"]'); const con=document.querySelector('[data-testid="brief-section-kind-constraint"]'); const add=document.querySelector('[data-testid="brief-section-add"]'); const act=document.querySelector('[data-testid="brief-section-activity"]'); return document.querySelector('[data-testid="brief-fold-kind-decision"]').dataset.folded==='true' && off.childElementCount===0 && con.textContent.includes('不要改动其他项目目录') && add.childElementCount>0 && act.textContent.includes('最近动态'); })()`));
+  await evaluate(`document.querySelector('[data-testid="brief-fold-add"]').click()`);
+  await waitFor('add-consensus area folds alone without hiding other brief blocks', () => evaluate(`document.querySelector('[data-testid="brief-section-add"]').childElementCount===0 && document.querySelector('[data-testid="brief-section-kind-constraint"]').textContent.includes('不要改动其他项目目录') && document.querySelector('[data-testid="brief-section-goal"]').childElementCount>0`));
+  await evaluate(`document.querySelector('[data-testid="brief-fold-activity"]').click()`);
+  await waitFor('recent activity folds alone without hiding consensus groups', () => evaluate(`document.querySelector('[data-testid="brief-section-activity"]').childElementCount===0 && document.querySelector('[data-testid="brief-section-kind-constraint"]').childElementCount>0 && document.querySelector('[data-testid="brief-section-add"]').childElementCount===0`));
+  await evaluate(`T.click('活设计', T.panel())`);
+  await waitFor('section fold preferences persist across tab remounts', () => evaluate(`document.querySelector('[data-testid="design-fold-versions"]').dataset.folded==='true' && document.querySelector('[data-testid="design-section-versions"]').childElementCount===0`));
+  await evaluate(`document.querySelector('[data-testid="design-fold-versions"]').click()`);
+  await waitFor('version history reopens after tab remount', () => evaluate(`document.querySelector('[data-testid="design-section-versions"]').childElementCount>0 && document.querySelector('[data-testid="design-section-versions"]').textContent.includes('spec-v1')`));
+  await evaluate(`T.click('决策收件箱', T.panel())`);
+  await waitFor('inbox exposes separate folds for pending and finished questions', () => evaluate(`!!document.querySelector('[data-testid="inbox-fold-open"]') && !!document.querySelector('[data-testid="inbox-fold-closed"]') && !!document.querySelector('.cdv-qcard')`));
+  await evaluate(`document.querySelector('[data-testid="inbox-fold-open"]').click()`);
+  await waitFor('folding pending questions leaves finished history readable', () => evaluate(`document.querySelector('[data-testid="inbox-section-open"]').childElementCount===0 && !document.querySelector('.cdv-qcard') && document.querySelector('[data-testid="inbox-section-closed"]').textContent.includes('折叠验证：已自动放行')`));
+  await evaluate(`document.querySelector('[data-testid="inbox-fold-open"]').click()`);
+  await waitFor('pending questions reopen with their answer controls intact', () => evaluate(`!!document.querySelector('.cdv-qcard') && document.querySelector('.cdv-qcard').textContent.includes('折叠验证：待决问题') && document.querySelector('[data-testid="inbox-section-closed"]').childElementCount>0`));
+  await evaluate(`document.querySelector('[data-testid="inbox-fold-closed"]').click()`);
+  await waitFor('finished questions fold without hiding the pending card', () => evaluate(`document.querySelector('[data-testid="inbox-section-closed"]').childElementCount===0 && document.querySelector('.cdv-qcard').textContent.includes('折叠验证：待决问题')`));
+  await evaluate(`T.click('协作台', T.panel())`);
+  await waitFor('collaboration columns remain independently foldable as before', () => evaluate(`!!document.querySelector('[data-testid="column-folds"]') && ['policy','compose','tasks','utterances'].every((id)=>!!document.querySelector('[data-testid="fold-'+id+'"]'))`));
+  await evaluate(`document.querySelector('[data-testid="fold-policy"]').click()`);
+  await waitFor('folding collaboration policy leaves task cards visible', () => evaluate(`document.querySelector('[data-testid="policy-mode"]').style.display==='none' && !!document.querySelector('[data-testid="lane-l-1"]')`));
+  await evaluate(`document.querySelector('[data-testid="fold-policy"]').click()`);
+  await waitFor('collaboration policy reopens', () => evaluate(`document.querySelector('[data-testid="policy-mode"]').style.display!=='none'`));
+  assert.equal(JSON.stringify(await apiState()), beforeFoldMutations, 'local section folding never mutates framework data');
+
+  const screenshot = process.env.UI_SMOKE_SCREENSHOT;
+  if (screenshot) {
+    const shot = await cdp('Page.captureScreenshot', { format: 'png', captureBeyondViewport: false });
+    mkdirSync(dirname(screenshot), { recursive: true });
+    writeFileSync(screenshot, Buffer.from(shot.data, 'base64'));
+  }
+
+  // Dedicated native settings section: one global enable switch, current
+  // session's preference controls, real folder detection and explicit reset.
+  await evaluate(`window.__ui.mountSettings()`);
+  await waitFor('native settings section renders the enable switch, policy and real session folder', () => evaluate(`(() => { const root = document.querySelector('[data-testid="codrive-settings"]'); if (!root || !document.querySelector('[data-testid="settings-enabled"]')) return false; const text = root.textContent; return root.dataset.enabled === 'true' && text.includes('启用共驾台') && text.includes('决策方式') && text.includes('不建议手动修改') && document.querySelector('[data-testid="settings-detected-workspace"]').textContent.toLowerCase().endsWith('alpha'); })()`));
+  await waitFor('settings shows the automatic update result and links to the release', () => evaluate(`(() => { const card = document.querySelector('[data-testid="settings-update"]'); if (!card || card.dataset.status !== 'available') return false; return card.textContent.includes('发现新版本 v0.16.0') && card.textContent.includes('v0.15.0') && document.querySelector('[data-testid="settings-update-release"]').getAttribute('href') === 'https://github.com/Read-More-Books/dsh-codrive/releases/tag/v0.16.0' && document.querySelector('[data-testid="settings-update-repo"]').getAttribute('href') === 'https://github.com/Read-More-Books/dsh-codrive'; })()`));
+  if (updateChecks !== 1) throw new Error(`expected one automatic update check, got ${updateChecks}`);
+  await evaluate(`document.querySelector('[data-testid="settings-update-check"]').click()`);
+  await waitFor('manual update check bypasses the cached result', async () => { return updateChecks === 2 && await evaluate(`document.querySelector('[data-testid="settings-update"]').dataset.status === 'available' && !document.querySelector('[data-testid="settings-update-check"]').disabled`); });
+  const settingsText = await evaluate(`document.querySelector('[data-testid="codrive-settings"]').textContent`);
+  assert.doesNotMatch(settingsText, /我/, 'dedicated settings copy avoids first-person wording');
+  assert.match(settingsText, /工作区对应“用户创建当前会话时所在的文件夹”/);
+  assert.match(settingsText, /先新建会话，再启用共驾台/, 'settings recommend a fresh session before enabling');
+  const autoLook = await evaluate(`(() => { const card = [...document.querySelectorAll('[data-testid="codrive-settings"] .cdv-settings-card')].find((el) => el.textContent.includes('决策方式')); const chosen = document.querySelector('[data-testid="settings-policy-auto"]'); const other = document.querySelector('[data-testid="settings-policy-ask"]'); return { tone: card.dataset.tone, border: getComputedStyle(card).borderLeftColor, chosen: chosen.getAttribute('aria-pressed'), chosenBg: getComputedStyle(chosen).backgroundImage, chosenTone: chosen.getAttribute('data-tone'), other: other.getAttribute('aria-pressed'), otherBg: getComputedStyle(other).backgroundImage, otherOpacity: getComputedStyle(other).opacity }; })()`);
+  assert.equal(autoLook.tone, 'green', 'auto approval uses the same green semantic tone as the sidebar');
+  assert.equal(autoLook.border, 'rgb(16, 185, 129)');
+  assert.equal(autoLook.chosen, 'true');
+  assert.equal(autoLook.chosenTone, null, 'selected auto approval is no longer marked as an error/red action');
+  assert.match(autoLook.chosenBg, /gradient/, 'selected auto approval is filled and clearly highlighted');
+  assert.equal(autoLook.other, 'false');
+  assert.notEqual(autoLook.otherBg, autoLook.chosenBg, 'unselected option stays distinct and is not the highlighted state');
+  assert.equal(autoLook.otherOpacity, '1', 'unselected option is not dimmed to look disabled');
+  assert.equal((await rpc('set_settings', { sessionId: 'sess-ui', eventLimit: 1000 })).status, 400, 'arbitrary activity count is rejected by host');
+  await evaluate(`(() => { const s = document.querySelector('[data-testid="settings-event-limit-select"]'); s.value = '20'; s.dispatchEvent(new Event('change', { bubbles: true })); })()`);
+  await waitFor('recent-activity count is chosen from bounded values, saved and acknowledged', async () => { const r = await rpc('settings', { sessionId: 'sess-ui' }); return r.json.settings.eventLimit === 20 && await evaluate(`document.querySelector('[data-testid="settings-event-limit-select"]').value === '20' && document.body.innerText.includes('立即生效') && document.body.innerText.includes('下次打开共驾台仍沿用')`); });
+  const shotSettings = process.env.UI_SMOKE_SETTINGS_SCREENSHOT;
+  if (shotSettings) {
+    const shot = await cdp('Page.captureScreenshot', { format: 'png', captureBeyondViewport: false });
+    mkdirSync(dirname(shotSettings), { recursive: true });
+    writeFileSync(shotSettings, Buffer.from(shot.data, 'base64'));
+  }
+
+  // Global disable is real: server state flips, shortcut disappears, tools stop,
+  // and records remain intact. Re-enable brings everything back.
+  const rawBeforeDisable = (await apiState()).journal.rawCount;
+  await evaluate(`document.querySelector('[data-testid="settings-enabled"]').click()`);
+  await waitFor('settings switch persists disabled and hides composer shortcut', async () => { const r = await rpc('settings', { sessionId: 'sess-ui' }); return r.json.settings && r.json.settings.enabled === false && await evaluate(`document.querySelector('[data-testid="codrive-settings"]').dataset.enabled === 'false' && !document.querySelector('[data-testid="codrive-entry"]') && !!document.querySelector('[data-testid="plugin-disabled"]') && !document.querySelector('[data-testid="utterance-input"]') && document.querySelector('[data-testid="codrive-quick-toggle"]').dataset.state === 'off' && document.querySelector('[data-testid="sidebar-quick-toggle"]').dataset.state === 'off'`); });
+  assert.match(await tool('codrive_brief', { action: 'read' }, 'sess-ui'), /已.*停用|未启用/, 'tools return disabled message');
+  assert.equal((await apiState()).journal.rawCount, rawBeforeDisable, 'disabling never deletes records');
+  assert.match(await evaluate(`document.querySelector('[data-testid="codrive-settings"]').textContent`), /已停用/);
+  await evaluate(`document.querySelector('[data-testid="settings-enabled"]').click()`);
+  await waitFor('settings switch re-enables shortcut and collaboration immediately', async () => { const r = await rpc('settings', { sessionId: 'sess-ui' }); return r.json.settings && r.json.settings.enabled === true && await evaluate(`document.querySelector('[data-testid="codrive-settings"]').dataset.enabled === 'true' && !!document.querySelector('[data-testid="codrive-entry"]') && !!document.querySelector('[data-testid="utterance-input"]') && !document.querySelector('[data-testid="utterance-input"]').disabled`); });
+
+  // The same persistent policy can be changed from settings. Consent already
+  // granted is reused without nagging again; reverting to asking always works.
+  assert.equal((await apiState()).policy.mode, 'auto');
+  await evaluate(`document.querySelector('[data-testid="settings-policy-ask"]').click()`);
+  await waitFor('settings can restore ask mode', async () => (await apiState()).policy.mode === 'ask' && await evaluate(`document.querySelector('[data-testid="settings-policy-ask"]').getAttribute('aria-pressed') === 'true' && document.querySelector('[data-testid="settings-policy-auto"]').getAttribute('aria-pressed') === 'false' && !document.querySelector('[data-testid="settings-policy-auto"]').hasAttribute('data-tone')`));
+  await evaluate(`document.querySelector('[data-testid="settings-policy-auto"]').click()`);
+  await waitFor('settings reuses remembered consent without a second prompt', async () => (await apiState()).policy.mode === 'auto' && await evaluate(`!document.querySelector('[data-testid="settings-confirm-auto"]') && document.querySelector('[data-testid="settings-policy-auto"]').getAttribute('aria-pressed') === 'true' && document.querySelector('[data-testid="settings-policy-auto"]').dataset.tone === undefined`));
+
+  // Ephemeral per-session quick pause: visible beside both entrances, does
+  // not touch global settings or the saved workspace, and stops interception.
+  const pausedBefore = await apiState();
+  const nativeDraftBeforePause = await evaluate(`window.__ui.nativeInputs.get('sess-ui').state.draft`);
+  await evaluate(`window.__ui.setNativeDraft('sess-ui', '暂停前保留的原生草稿')`);
+  await waitFor('draft is shared before pausing', () => evaluate(`document.querySelector('[data-testid="utterance-input"]').value === '暂停前保留的原生草稿'`));
+  await evaluate(`document.querySelector('[data-testid="codrive-quick-toggle"]').click()`);
+  await waitFor('composer quick pause switches both entrances immediately', async () => { const r = await rpc('settings', { sessionId: 'sess-ui' }); return r.json.settings.paused === true && r.json.settings.enabled === true && await evaluate(`document.querySelector('[data-testid="codrive-quick-toggle"]').dataset.state === 'paused' && document.querySelector('[data-testid="sidebar-quick-toggle"]').dataset.state === 'paused' && !!document.querySelector('[data-testid="session-paused"]') && !!document.querySelector('[data-testid="session-paused-resume"]') && !document.querySelector('[data-testid="codrive-entry"]') && document.querySelector('[data-testid="codrive-quick-toggle"]').textContent.includes('恢复共驾台')`); });
+  assert.match(await tool('codrive_brief', { action: 'read' }, 'sess-ui'), /暂时关闭/);
+  const pausedAfter = await apiState();
+  assert.equal(pausedAfter.policy.mode, pausedBefore.policy.mode);
+  assert.equal(pausedAfter.design.currentId, pausedBefore.design.currentId);
+  assert.equal(pausedAfter.lanes.length, pausedBefore.lanes.length);
+  assert.equal(pausedAfter.utteringCount ?? pausedAfter.utterances.length, pausedBefore.utteringCount ?? pausedBefore.utterances.length);
+  assert.equal(await evaluate(`window.__ui.nativeInputs.get('sess-ui').state.draft`), '暂停前保留的原生草稿', 'pausing leaves the native draft alone');
+  assert.equal((await rpc('set_goal', { sessionId: 'sess-ui', text: '暂停期间不写入' })).status, 409);
+  await evaluate(`document.querySelector('[data-testid="sidebar-quick-toggle"]').click()`);
+  await waitFor('sidebar quick resume restores both entrances and keeps the draft/history', async () => { const r = await rpc('settings', { sessionId: 'sess-ui' }); return r.json.settings.paused === false && r.json.settings.enabled === true && await evaluate(`document.querySelector('[data-testid="codrive-quick-toggle"]').dataset.state === 'on' && document.querySelector('[data-testid="sidebar-quick-toggle"]').dataset.state === 'on' && !!document.querySelector('[data-testid="codrive-entry"]') && !!document.querySelector('[data-testid="utterance-input"]') && document.querySelector('[data-testid="utterance-input"]').value === '暂停前保留的原生草稿' && !document.querySelector('[data-testid="session-paused"]')`); });
+  assert.equal((await apiState()).design.currentId, pausedBefore.design.currentId);
+  assert.equal((await apiState()).policy.mode, 'auto');
+  assert.doesNotMatch(await tool('codrive_brief', { action: 'read' }, 'sess-ui'), /暂时关闭/);
+  assert.match(await tool('codrive_brief', { action: 'read' }, 'sess-ui'), /决策方式/, 'resumed session receives normal collaboration tools again');
+  if (nativeDraftBeforePause !== '暂停前保留的原生草稿') await evaluate(`T.set(document.querySelector('[data-testid="utterance-input"]'), ${JSON.stringify(nativeDraftBeforePause)})`);
+
+  // Workspace is the actual folder of the current session. An explicit manual
+  // override is reversible, and child sessions cannot change routing.
+  const detectedFolder = await evaluate(`document.querySelector('[data-testid="settings-detected-workspace"]').textContent`);
+  await evaluate(`T.set(document.querySelector('input.cdv-settings-input'), ${JSON.stringify(detectedFolder)})`);
+  await waitFor('override input accepts a filename change', () => evaluate(`!document.querySelector('[data-testid="settings-apply-workspace"]').disabled`));
+  await evaluate(`document.querySelector('[data-testid="settings-apply-workspace"]').click()`);
+  await waitFor('manual workspace override is marked and can be reset', async () => { const r = await rpc('settings', { sessionId: 'sess-ui' }); return r.json.settings.workspace.overridden === true && await evaluate(`document.querySelector('[data-testid="codrive-settings"]').textContent.includes('已手动修改') && !document.querySelector('[data-testid="settings-reset-workspace"]').disabled`); });
+  await evaluate(`document.querySelector('[data-testid="settings-reset-workspace"]').click()`);
+  await waitFor('reset follows the real session folder again', async () => { const r = await rpc('settings', { sessionId: 'sess-ui' }); return r.json.settings.workspace.overridden === false && await evaluate(`!document.querySelector('[data-testid="codrive-settings"]') || !document.querySelector('[data-testid="codrive-settings"]').textContent.includes('已手动修改')`); });
+  await evaluate(`window.__ui.unmountSettings()`);
+
+  // Native Enter stays a real human submission: DSH receives the keys, the
+  // visible bubble is the raw words, and the plugin only records its local
+  // draft in the background. No wrapper is steered/queued into the model.
+  const rawNative = '请把首页标题改成暖色，这是原生输入框里的原话。';
+  const beforeNative = await apiState();
+  const promptsBeforeNative = prompts.length;
+  await evaluate(`window.__ui.setNativeDraft('sess-ui', ${JSON.stringify(rawNative)})`);
+  await waitFor('native raw words are mirrored without submission', () => evaluate(`document.querySelector('[data-testid="utterance-input"]').value === ${JSON.stringify(rawNative)}`));
+  await evaluate(`(() => {
+    window.__nativeSubmits = [];
+    const el = document.getElementById('native-input');
+    if (!el) throw new Error('native input missing');
+    el.addEventListener('keydown', (event) => {
+      if (event.key === 'Enter' && !event.shiftKey && !event.defaultPrevented) {
+        window.__nativeSubmits.push(window.__ui.nativeInputs.get('sess-ui').state.draft);
+        window.__ui.nativeInputs.get('sess-ui').actions.submit();
+      }
+    });
+    const allowed = el.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+    window.__nativeEnterAllowed = allowed;
+  })()`);
+  await waitFor('plugin records analysed raw words separately while native submit remains untouched', async () => { const s = await apiState(); return s.journal.rawCount === beforeNative.journal.rawCount + 1 && prompts.length === promptsBeforeNative && await evaluate(`window.__nativeSubmits.length === 1 && window.__nativeSubmits[0] === ${JSON.stringify(rawNative)} && window.__nativeEnterAllowed === true`); });
+  assert.deepEqual(prompts.slice(promptsBeforeNative), [], 'no routing envelope or duplicate user message is sent by native Enter');
+  assert.match(await tool('codrive_brief', { action: 'read' }, 'sess-ui'), /首页标题改成暖色/, 'the editable plugin analysis still receives the raw words');
+
+  console.log(`UI smoke OK v0.10: stable adaptive polling and persisted active tab; composer + sidebar quick pause/resume; fresh-session guidance; consistent policy colours; native settings with bounded persisted recent-activity count; on-demand clearly labelled machine translation preserving original; keyboard/toggle folding without data loss; real folder detection plus reversible override warning; semantic colour hierarchy; native-composer draft sync; native right-sidebar page; unique-main identity and explicit takeover; read-only sibling UI; untruncated raw words only to main; living design versions/tombstones/restore; scoped worker; checkpoint; quiet self-report vs main-verified acceptance; stale acceptance; persistent revocable policy; cross-workspace isolation.`);
+  console.log(`Final fixture v${st.version}: raw words=${(await apiState()).journal.rawCount}, design versions=${st.design.versions.length}, lanes=${st.lanes.length}, policy=${st.policy.mode}; ${prompts.length} prompts queued to main only.`);
+} catch (error) {
+  console.error('UI smoke FAILED:', error.stack || error);
+  if (debug.evaluate) {
+    try {
+      console.error('Page state:', await debug.evaluate(`JSON.stringify({ ready: window.__uiReady, bootError: window.__bootError || null, body: document.body.innerText.slice(0, 1800), panel: !!document.querySelector('.cdv-page'), html: document.querySelector('.cdv-page') ? document.querySelector('.cdv-page').innerText.slice(0, 1400) : null })`));
+    } catch (e) { console.error('Cannot inspect page:', e.message); }
+  }
+  if (debug.pageErrors?.length) console.error('Browser errors:', debug.pageErrors.join('\n'));
+  if (browserErr.trim()) console.error('Edge stderr tail:', browserErr.trim().slice(-1200));
+  process.exitCode = 1;
+} finally {
+  await cleanup();
+}

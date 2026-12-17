@@ -1,0 +1,645 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { existsSync, mkdtempSync, mkdirSync, readFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { Readable } from 'node:stream';
+import { apply, inject, name } from '../index.js';
+
+function harness(config = {}) {
+  const base = mkdtempSync(join(tmpdir(), 'codrive-host-'));
+  const dirA = join(base, 'alpha');
+  const dirB = join(base, 'beta');
+  const nestedA = join(dirA, 'packages', 'child');
+  mkdirSync(nestedA, { recursive: true });
+  mkdirSync(dirB, { recursive: true });
+  const roots = [{ id: 'a', title: 'Alpha', path: dirA }, { id: 'b', title: 'Beta', path: dirB }];
+  const sessions = new Map([
+    ['sess-a', { id: 'sess-a', session: { header: { cwd: dirA, title: '甲的协调者', agentPreset: 'orch-coordinator' } } }],
+    ['sess-a-worker', { id: 'sess-a-worker', session: { header: { cwd: dirA, agentPreset: 'orch-executor' } } }],
+    ['sess-b', { id: 'sess-b', session: { header: { cwd: dirB, title: '乙的员工', agentPreset: 'orch-executor' } } }],
+  ]);
+  const tools = new Map();
+  const prompts = [];
+  const routes = [];
+  const deliveries = [];
+  const signals = [];
+  const warnings = [];
+  const effects = [];
+  const controller = {
+    // Mirror the real sessionController.prompt(request, signal) contract:
+    // it requires an AbortSignal and acknowledges admission with accepted.
+    async prompt(request, signal) {
+      signals.push(signal);
+      signal.throwIfAborted();
+      deliveries.push(request);
+      if (request.sessionId === 'sess-b') throw new Error('会话已结束');
+      return { accepted: true };
+    },
+  };
+  const services = {
+    agents: { get: (id) => sessions.get(id) },
+    workspaceRegistry: { list: () => roots },
+    sessionController: controller,
+  };
+  const ctx = {
+    logger: { warn: (...args) => warnings.push(args.join(' ')) },
+    tools: { register(def) { tools.set(def.name, def); return () => tools.delete(def.name); } },
+    systemPrompt: { context(def) { prompts.push(def); return () => {}; } },
+    webServer: { register(route) { routes.push(route); return () => {}; } },
+    effect(fn) { const dispose = fn(); effects.push(dispose); return dispose; },
+    get(key) { return services[key]; },
+  };
+  const stateDir = join(base, 'state');
+  apply(ctx, { stateDir, updateAutoCheck: false, ...config });
+  const execFor = (id) => ({ agent: sessions.get(id) });
+  return { base, dirA, dirB, nestedA, sessions, services, tools, prompts, routes, deliveries, signals, warnings, effects, execFor, stateDir };
+}
+
+async function post(route, method, body, rawMethod = 'POST') {
+  const req = Readable.from([Buffer.from(JSON.stringify(body ?? {}))]);
+  req.method = rawMethod;
+  req.url = `/codrive/api/${method}`;
+  let status = 0;
+  let headers = {};
+  let text = '';
+  const res = {
+    writeHead(code, h) { status = code; headers = h; },
+    end(chunk = '') { text += chunk; },
+  };
+  await route.handler(req, res);
+  return { status, headers, json: text ? JSON.parse(text) : null };
+}
+
+test('host registers the co-drive tools, one prompt digest and one API route', () => {
+  const h = harness();
+  assert.equal(name, 'dsh-codrive');
+  assert.deepEqual(inject, ['tools', 'systemPrompt', 'webServer']);
+  assert.deepEqual([...h.tools.keys()].sort(), ['codrive_ask', 'codrive_brief', 'codrive_dispatch', 'codrive_history', 'codrive_lane', 'codrive_spec', 'codrive_verify']);
+  assert.equal(h.prompts.length, 1);
+  assert.equal(h.prompts[0].name, 'codrive:brief-digest');
+  assert.equal(h.prompts[0].interpolate, false);
+  assert.equal(h.routes.length, 1);
+  assert.equal(h.routes[0].kind, 'prefix');
+  assert.equal(h.routes[0].path, '/codrive/api');
+  assert.equal(h.routes[0].auth, undefined, 'keep the webserver default auth (required)');
+  assert.equal(h.warnings.length, 0);
+});
+
+test('only the bound main sees the brief; workers and other top-level sessions are closed out; workspaces stay isolated', async () => {
+  const h = harness();
+  const brief = h.tools.get('codrive_brief');
+  const ask = h.tools.get('codrive_ask');
+  let out = await brief.execute({ action: 'set_goal', text: '甲的机密交付目标' }, h.execFor('sess-a'));
+  assert.match(out, /已设定共驾台目标/);
+  out = await brief.execute({ action: 'add', kind: 'constraint', text: '只改甲目录', rationale: '写域隔离' }, h.execFor('sess-a'));
+  assert.match(out, /已记录硬约束 \[e-1\]/);
+  out = await ask.execute(
+    {
+      action: 'ask',
+      question: '甲要选哪个方案？',
+      context: '两个都能用',
+      options: [{ label: '先稳', description: '低风险' }, { label: '先快', description: '早点看到效果' }],
+      recommended: '先稳',
+      rationale: '先保证不串台',
+      risk: 'low',
+      reversible: true,
+    },
+    h.execFor('sess-a'),
+  );
+  assert.match(out, /已提交决策请求 \[q-1\]/);
+  assert.match(out, /你的推荐：a\. 先稳/);
+  assert.match(out, /不要轮询等待/);
+  // A second top-level session is not allowed to read the shared brief or
+  // receive it in its prompt. Executing children get only their own slice via
+  // the scoped worker channel (covered in orchestration.test.mjs).
+  const digestWorker = h.prompts[0].text({ agent: h.sessions.get('sess-a-worker') });
+  assert.match(digestWorker, /不是主会话，只读查看任务/);
+  assert.equal(digestWorker.includes('甲的机密交付目标'), false);
+  assert.equal(digestWorker.includes('只改甲目录'), false);
+  const readWorker = await brief.execute({ action: 'read' }, h.execFor('sess-a-worker'));
+  assert.match(readWorker, /已有唯一主会话，本会话只读/);
+  assert.equal(readWorker.includes('甲要选哪个方案'), false);
+  assert.equal(readWorker.includes('先保证不串台'), false);
+  const refusedWrite = await brief.execute({ action: 'add', kind: 'constraint', text: '越权写入' }, h.execFor('sess-a-worker'));
+  assert.match(refusedWrite, /唯一主会话/);
+  // Workspace B sees nothing, in prompt or via the API.
+  const digestB = h.prompts[0].text({ agent: h.sessions.get('sess-b') });
+  assert.match(digestB, /唯一主会话｜工作区 .*beta/);
+  assert.equal(digestB.includes('甲的机密交付目标'), false);
+  assert.equal(digestB.includes('只改甲目录'), false);
+  assert.equal(digestB.includes('甲要选哪个方案'), false);
+  const readB = await brief.execute({ action: 'read' }, h.execFor('sess-b'));
+  assert.match(readB, /当前为空/);
+  assert.equal(readB.includes('甲'), false);
+  const route = h.routes[0];
+  const stateB = await post(route, 'state', { sessionId: 'sess-b' });
+  assert.equal(stateB.status, 200);
+  assert.equal(stateB.json.state.goal, null);
+  assert.equal(stateB.json.state.entries.length, 0);
+  assert.equal(stateB.json.state.questions.length, 0);
+  const stateA = await post(route, 'state', { sessionId: 'sess-a' });
+  assert.equal(stateA.status, 200);
+  assert.equal(stateA.json.state.goal.text, '甲的机密交付目标');
+  assert.equal(stateA.json.state.questions.length, 1);
+  assert.equal(stateA.json.state.identity.role, 'main');
+  const workerView = await post(route, 'state', { sessionId: 'sess-a-worker' });
+  assert.equal(workerView.json.state.identity.role, 'readonly');
+  assert.equal(workerView.json.state.identity.isPrimary, false);
+  const workerWrite = await post(route, 'set_goal', { sessionId: 'sess-a-worker', text: '旁路主会话' });
+  assert.notEqual(workerWrite.status, 200);
+  // B cannot answer or touch A's question and entry ids (they do not exist in B).
+  const crossAnswer = await post(route, 'answer', { sessionId: 'sess-b', questionId: 'q-1', optionId: 'a' });
+  assert.equal(crossAnswer.status, 409);
+  assert.equal(crossAnswer.json.code, 'NOT_FOUND');
+  const crossRetire = await post(route, 'retire_entry', { sessionId: 'sess-b', id: 'e-1' });
+  assert.equal(crossRetire.status, 409);
+  // A path in the body is ignored: workspace comes only from the live session.
+  const spoof = await post(route, 'set_goal', { sessionId: 'sess-b', text: '只属于乙的目标', workspace: h.dirA, workspacePath: h.dirA, cwd: h.dirA });
+  assert.equal(spoof.status, 200);
+  assert.equal(spoof.json.state.goal.text, '只属于乙的目标');
+  const stateAAfter = await post(route, 'state', { sessionId: 'sess-a' });
+  assert.equal(stateAAfter.json.state.goal.text, '甲的机密交付目标');
+  assert.equal(h.prompts[0].text({ agent: h.sessions.get('sess-a') }).includes('只属于乙的目标'), false);
+  assert.equal(stateA.json.state.entries[0].by.name, '甲的协调者');
+  assert.equal(stateAAfter.json.state.questions[0].by.sessionId, 'sess-a');
+});
+
+test('human answer via API becomes a decision, wakes the asking session, and is visible to the team', async () => {
+  const h = harness();
+  const brief = h.tools.get('codrive_brief');
+  const ask = h.tools.get('codrive_ask');
+  await brief.execute({ action: 'set_goal', text: '目标' }, h.execFor('sess-a'));
+  await ask.execute(
+    {
+      action: 'ask',
+      question: '采用哪个存储位置？',
+      options: [{ label: '仓库内' }, { label: 'DSH_HOME' }],
+      recommended: '仓库内',
+    },
+    h.execFor('sess-a'),
+  );
+  const route = h.routes[0];
+  // Tools cannot answer: there is no answer action.
+  const toolAnswer = await ask.execute({ action: 'answer', id: 'q-1', optionId: 'a' }, h.execFor('sess-a'));
+  assert.match(toolAnswer, /action 必须是 ask \/ list \/ cancel/);
+  const badOption = await post(route, 'answer', { sessionId: 'sess-a', questionId: 'q-1', optionId: 'z' });
+  assert.equal(badOption.status, 400);
+  assert.equal(badOption.json.code, 'INVALID_OPTION');
+  const ok = await post(route, 'answer', { sessionId: 'sess-a', questionId: 'q-1', optionId: 'b', comment: '别进 git' });
+  assert.equal(ok.status, 200);
+  assert.equal(ok.json.delivered, true);
+  assert.equal(ok.json.answered, 'q-1');
+  const q = ok.json.state.questions[0];
+  assert.equal(q.status, 'answered');
+  assert.equal(q.answer.optionId, 'b');
+  assert.equal(q.answer.delivered, true);
+  const decision = ok.json.state.entries.find((e) => e.kind === 'decision' && e.sourceQuestionId === 'q-1');
+  assert.ok(decision);
+  assert.equal(decision.by.role, 'human');
+  assert.match(decision.text, /采用哪个存储位置？ → DSH_HOME/);
+  assert.equal(h.deliveries.length, 1);
+  assert.ok(h.signals[0] instanceof AbortSignal, 'prompt must receive an AbortSignal as its second argument');
+  assert.equal(h.signals[0].aborted, false);
+  assert.equal(h.deliveries[0].sessionId, 'sess-a');
+  assert.equal(h.deliveries[0].mode, 'queue');
+  assert.equal(h.deliveries[0].content[0].type, 'text');
+  assert.match(h.deliveries[0].content[0].text, /用户选择：b\. DSH_HOME/);
+  assert.match(h.deliveries[0].content[0].text, /补充说明：别进 git/);
+  assert.match(h.deliveries[0].requestId, /^codrive-answer-/);
+  const digest = h.prompts[0].text({ agent: h.sessions.get('sess-a-worker') });
+  assert.match(digest, /不是主会话，只读查看任务/);
+  assert.equal(digest.includes('采用哪个存储位置？'), false);
+  const list = await ask.execute({ action: 'list' }, h.execFor('sess-a'));
+  assert.match(list, /用户已选/);
+  const again = await post(route, 'answer', { sessionId: 'sess-a', questionId: 'q-1', optionId: 'a' });
+  assert.equal(again.status, 409);
+  assert.equal(again.json.code, 'NOT_OPEN');
+  assert.equal(h.deliveries.length, 1, 'no duplicate wake-up');
+});
+
+test('answer is saved even when waking the asker fails; API errors are contained', async () => {
+  const h = harness();
+  const ask = h.tools.get('codrive_ask');
+  const brief = h.tools.get('codrive_brief');
+  await ask.execute({ action: 'ask', question: '乙的问题', options: [{ label: '可以' }, { label: '不行' }] }, h.execFor('sess-b'));
+  const route = h.routes[0];
+  const res = await post(route, 'answer', { sessionId: 'sess-b', questionId: 'q-1', optionId: 'a' });
+  assert.equal(res.status, 200);
+  assert.equal(res.json.delivered, false);
+  assert.match(res.json.deliveryError, /会话已结束/);
+  assert.equal(res.json.state.questions[0].answer.delivered, false);
+  assert.match(res.json.state.questions[0].answer.deliveryError, /会话已结束/);
+  assert.match(await brief.execute({ action: 'read' }, h.execFor('sess-b')), /乙的问题 → 可以/);
+  // Validation errors from tools come back as readable strings, not throws.
+  assert.match(await brief.execute({ action: 'add', kind: 'nonsense', text: 'x' }, h.execFor('sess-b')), /codrive_brief 失败：kind 必须是/);
+  assert.match(await ask.execute({ action: 'ask', question: '只有一个选项', options: [{ label: 'yes' }] }, h.execFor('sess-b')), /codrive_ask 失败：至少提供 2 个选项/);
+  // API edge cases.
+  assert.equal((await post(route, 'state', { sessionId: 'sess-b' }, 'GET')).status, 405);
+  assert.equal((await post(route, 'nope', { sessionId: 'sess-b' })).status, 400);
+  const dead = await post(route, 'state', { sessionId: 'ghost' });
+  assert.equal(dead.status, 409);
+  assert.equal(dead.json.code, 'SESSION_NOT_LIVE');
+  const missing = await post(route, 'state', {});
+  assert.equal(missing.status, 400);
+  assert.equal(missing.json.code, 'INVALID_SESSION');
+  const missingAgent = await post(route, 'state', { sessionId: 'sess-a', agent: 'sess-b' });
+  assert.equal(missingAgent.status, 200);
+  assert.equal(missingAgent.json.state.goal, null, 'extra identity fields in the body are ignored');
+  assert.ok(h.warnings.some((w) => w.includes('答复未能送回原会话')));
+});
+
+test('an unacknowledged delivery is reported as not delivered and never throws', async () => {
+  const h = harness();
+  await h.tools.get('codrive_ask').execute(
+    { action: 'ask', question: '甲的问题', options: [{ label: '可以' }, { label: '不行' }] },
+    h.execFor('sess-a'),
+  );
+  // Real host acknowledges with { accepted: true }; anything else must not be
+  // reported to the user as delivered.
+  h.services.sessionController.prompt = async () => ({ accepted: false });
+  const res = await post(h.routes[0], 'answer', { sessionId: 'sess-a', questionId: 'q-1', optionId: 'a' });
+  assert.equal(res.status, 200);
+  assert.equal(res.json.delivered, false);
+  assert.equal(res.json.deliveryError, '原会话未接受答复投递');
+  assert.equal(res.json.state.questions[0].status, 'answered');
+  assert.equal(res.json.state.questions[0].answer.delivered, false);
+  assert.equal(res.json.state.questions[0].answer.deliveryError, '原会话未接受答复投递');
+  // The answer itself is durable and visible to the team even if the receipt is not.
+  assert.match(h.prompts[0].text({ agent: h.sessions.get('sess-a') }), /甲的问题 → 可以/);
+});
+
+test('retire through tools and bad JSON body', async () => {
+  const h = harness();
+  const brief = h.tools.get('codrive_brief');
+  await brief.execute({ action: 'add', kind: 'note', text: '一条备注' }, h.execFor('sess-a'));
+  assert.match(await brief.execute({ action: 'update', id: 'e-1', text: '一条已修订备注' }, h.execFor('sess-a')), /已修订 \[e-1\]/);
+  assert.match(await brief.execute({ action: 'retire', id: 'e-1' }, h.execFor('sess-a')), /已移除 \[e-1\]/);
+  assert.match(await brief.execute({ action: 'read', include_retired: true }, h.execFor('sess-a')), /一条已修订备注/);
+  const route = h.routes[0];
+  const req = Readable.from([Buffer.from('{bad')]);
+  req.method = 'POST';
+  req.url = '/codrive/api/state';
+  let status = 0;
+  let text = '';
+  await route.handler(req, { writeHead(code) { status = code; }, end(chunk = '') { text += chunk; } });
+  assert.equal(status, 400);
+  assert.equal(JSON.parse(text).code, 'INVALID_JSON');
+});
+
+test('API protects human content, records revisions, and supports human undo', async () => {
+  const h = harness();
+  const route = h.routes[0];
+  const brief = h.tools.get('codrive_brief');
+  let res = await post(route, 'set_goal', { sessionId: 'sess-a', text: '用户定的目标' });
+  assert.equal(res.status, 200);
+  assert.equal(res.json.state.goal.by.role, 'human');
+  assert.match(await brief.execute({ action: 'set_goal', text: 'agent 试图覆盖' }, h.execFor('sess-a')), /不能直接覆盖/);
+  assert.equal((await post(route, 'state', { sessionId: 'sess-a' })).json.state.goal.text, '用户定的目标');
+
+  res = await post(route, 'add_entry', { sessionId: 'sess-a', kind: 'constraint', text: '用户硬约束' });
+  assert.equal(res.json.state.entries[0].by.role, 'human');
+  assert.match(await brief.execute({ action: 'update', id: 'e-1', text: 'agent 改写硬约束' }, h.execFor('sess-a')), /不能直接改写/);
+  assert.match(await brief.execute({ action: 'retire', id: 'e-1' }, h.execFor('sess-a')), /不能直接移除/);
+  res = await post(route, 'state', { sessionId: 'sess-a' });
+  assert.equal(res.json.state.entries[0].text, '用户硬约束');
+  assert.equal(res.json.state.entries[0].status, 'active');
+
+  await brief.execute({ action: 'add', kind: 'decision', text: 'agent 的草案', rationale: '初稿' }, h.execFor('sess-a'));
+  res = await post(route, 'update_entry', { sessionId: 'sess-a', id: 'e-2', text: '用户修订确认', rationale: '用户理由' });
+  assert.equal(res.status, 200);
+  let confirmed = res.json.state.entries.find((e) => e.id === 'e-2');
+  assert.equal(confirmed.protectedByHuman, true);
+  assert.equal(confirmed.by.role, 'agent');
+  assert.equal(confirmed.revisions.length, 1);
+  assert.deepEqual(confirmed.revisions[0].previous, { text: 'agent 的草案', rationale: '初稿' });
+  assert.match(await brief.execute({ action: 'update', id: 'e-2', text: 'agent 第二次覆盖' }, h.execFor('sess-a')), /不能直接改写/);
+  assert.match(await brief.execute({ action: 'retire', id: 'e-2' }, h.execFor('sess-a')), /不能直接移除/);
+
+  res = await post(route, 'retire_entry', { sessionId: 'sess-a', id: 'e-2' });
+  assert.equal(res.status, 200);
+  assert.equal(res.json.state.entries.find((e) => e.id === 'e-2').status, 'retired');
+  res = await post(route, 'restore_entry', { sessionId: 'sess-a', id: 'e-2' });
+  assert.equal(res.status, 200);
+  confirmed = res.json.state.entries.find((e) => e.id === 'e-2');
+  assert.equal(confirmed.status, 'active');
+  assert.ok(confirmed.restoredAt);
+  assert.equal(confirmed.revisions.length, 1, 'undo keeps revision history');
+  res = await post(route, 'restore_entry', { sessionId: 'sess-a', id: 'e-2' });
+  assert.equal(res.status, 409);
+  assert.equal(res.json.code, 'ALREADY_ACTIVE');
+
+  // Another workspace cannot restore or revise by id.
+  res = await post(route, 'restore_entry', { sessionId: 'sess-b', id: 'e-2' });
+  assert.equal(res.status, 409);
+  assert.equal(res.json.code, 'NOT_FOUND');
+  res = await post(route, 'update_entry', { sessionId: 'sess-b', id: 'e-2', text: '串台改写' });
+  assert.equal(res.status, 409);
+  assert.equal(res.json.code, 'NOT_FOUND');
+
+  res = await post(route, 'clear_goal', { sessionId: 'sess-a' });
+  assert.equal(res.status, 200);
+  assert.equal(res.json.state.goal, null);
+  res = await post(route, 'clear_goal', { sessionId: 'sess-a' });
+  assert.equal(res.status, 400);
+  assert.equal(res.json.code, 'NOTHING_TO_UPDATE');
+});
+
+test('failed answer delivery can be retried idempotently after the asker becomes reachable', async () => {
+  const h = harness();
+  await h.tools.get('codrive_ask').execute(
+    { action: 'ask', question: '回执失败后能重试吗？', options: [{ label: '能' }, { label: '不能' }] },
+    h.execFor('sess-b'),
+  );
+  const route = h.routes[0];
+  let res = await post(route, 'answer', { sessionId: 'sess-b', questionId: 'q-1', optionId: 'a' });
+  assert.equal(res.status, 200);
+  assert.equal(res.json.delivered, false);
+  assert.equal(res.json.accepted, false);
+  assert.match(res.json.deliveryError, /会话已结束/);
+  let answer = res.json.state.questions[0].answer;
+  assert.equal(answer.deliveryState, 'failed');
+  assert.ok(answer.deliveryUpdatedAt);
+  assert.equal(h.deliveries.length, 1, 'the host attempted delivery once and rejected it');
+  assert.equal((await post(route, 'retry_delivery', { sessionId: 'sess-b', questionId: 'q-1' })).status, 200);
+  assert.equal(h.deliveries.length, 2, 'first retry is attempted again, but still fails; answer remains saved');
+
+  h.services.sessionController.prompt = async (request, signal) => {
+    h.signals.push(signal);
+    signal.throwIfAborted();
+    h.deliveries.push(request);
+    return { accepted: true };
+  };
+  h.deliveries.length = 0;
+  h.signals.length = 0;
+  // Another workspace cannot retry sess-b's receipt.
+  res = await post(route, 'retry_delivery', { sessionId: 'sess-a', questionId: 'q-1' });
+  assert.equal(res.status, 409);
+  assert.equal(res.json.code, 'NOT_FOUND');
+  assert.equal(h.deliveries.length, 0);
+
+  res = await post(route, 'retry_delivery', { sessionId: 'sess-b', questionId: 'q-1' });
+  assert.equal(res.status, 200);
+  assert.equal(res.json.delivered, true);
+  assert.equal(res.json.accepted, true);
+  assert.equal(res.json.retried, true);
+  assert.equal('deliveryError' in res.json, false);
+  assert.equal(h.deliveries.length, 1);
+  assert.equal(h.deliveries[0].sessionId, 'sess-b');
+  assert.equal(h.deliveries[0].mode, 'queue');
+  assert.match(h.deliveries[0].content[0].text, /用户选择：a\. 能/);
+  assert.ok(h.signals[0] instanceof AbortSignal);
+  answer = res.json.state.questions[0].answer;
+  assert.equal(answer.delivered, true);
+  assert.equal(answer.deliveryState, 'queued');
+  assert.equal('deliveryError' in answer, false);
+
+  res = await post(route, 'retry_delivery', { sessionId: 'sess-b', questionId: 'q-1' });
+  assert.equal(res.status, 200);
+  assert.equal(res.json.delivered, true);
+  assert.equal(res.json.alreadyQueued, true);
+  assert.equal(h.deliveries.length, 1, 'a recorded queued receipt is never sent twice');
+
+  await h.tools.get('codrive_ask').execute(
+    { action: 'ask', question: '还没回答的问题', options: [{ label: '是' }, { label: '否' }] },
+    h.execFor('sess-b'),
+  );
+  res = await post(route, 'retry_delivery', { sessionId: 'sess-b', questionId: 'q-2' });
+  assert.equal(res.status, 409);
+  assert.equal(res.json.code, 'NOT_ANSWERED');
+  res = await post(route, 'retry_delivery', { sessionId: 'sess-b', questionId: 'q-999' });
+  assert.equal(res.status, 409);
+  assert.equal(res.json.code, 'NOT_FOUND');
+});
+
+test('concurrent answer and retry requests share one delivery attempt', async () => {
+  const h = harness();
+  await h.tools.get('codrive_ask').execute(
+    { action: 'ask', question: '连点会重复送回吗？', options: [{ label: '不会' }, { label: '会' }] },
+    h.execFor('sess-b'),
+  );
+  const route = h.routes[0];
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  let attempts = 0;
+  h.services.sessionController.prompt = async (request, signal) => {
+    attempts += 1;
+    await gate;
+    signal.throwIfAborted();
+    h.deliveries.push(request);
+    return { accepted: true };
+  };
+  // First request commits the answer, then waits while the host acknowledges it.
+  const answering = post(route, 'answer', { sessionId: 'sess-b', questionId: 'q-1', optionId: 'a' });
+  await new Promise((resolve) => setImmediate(resolve));
+  // A second panel (or a reload) asks to retry before the first receipt returns.
+  const retrying = post(route, 'retry_delivery', { sessionId: 'sess-b', questionId: 'q-1' });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(attempts, 1, 'the retry joined the in-flight answer delivery');
+  release();
+  const [answered, retried] = await Promise.all([answering, retrying]);
+  assert.equal(answered.status, 200);
+  assert.equal(answered.json.delivered, true);
+  assert.equal(retried.status, 200);
+  assert.equal(retried.json.delivered, true);
+  assert.equal(retried.json.accepted, true);
+  assert.equal(h.deliveries.length, 1, 'only one message was queued');
+  assert.equal(h.deliveries[0].requestId.startsWith('codrive-answer-'), true);
+  assert.equal(answered.json.state.questions[0].answer.deliveryState, 'queued');
+  assert.ok(answered.json.state.questions[0].answer.deliveryUpdatedAt);
+  // Once acknowledged, even a later request is a no-op.
+  const again = await post(route, 'retry_delivery', { sessionId: 'sess-b', questionId: 'q-1' });
+  assert.equal(again.json.alreadyQueued, true);
+  assert.equal(h.deliveries.length, 1);
+});
+
+test('concurrent failed retries collapse, but a later retry gets a fresh attempt', async () => {
+  const h = harness();
+  await h.tools.get('codrive_ask').execute(
+    { action: 'ask', question: '失败后能再试吗？', options: [{ label: '能' }, { label: '不能' }] },
+    h.execFor('sess-b'),
+  );
+  const route = h.routes[0];
+  let res = await post(route, 'answer', { sessionId: 'sess-b', questionId: 'q-1', optionId: 'a' });
+  assert.equal(res.json.delivered, false);
+  assert.equal(h.deliveries.length, 1);
+  let attempts = 0;
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  h.services.sessionController.prompt = async () => {
+    attempts += 1;
+    await gate;
+    throw new Error('暂时不可达');
+  };
+  const first = post(route, 'retry_delivery', { sessionId: 'sess-b', questionId: 'q-1' });
+  await new Promise((resolve) => setImmediate(resolve));
+  const second = post(route, 'retry_delivery', { sessionId: 'sess-b', questionId: 'q-1' });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(attempts, 1, 'two simultaneous retries make one host call');
+  release();
+  const [a, b] = await Promise.all([first, second]);
+  assert.equal(a.json.delivered, false);
+  assert.equal(b.json.delivered, false);
+  assert.match(a.json.deliveryError, /暂时不可达/);
+  assert.match(b.json.deliveryError, /暂时不可达/);
+  assert.equal(h.deliveries.length, 1, 'the failed retry was not recorded as queued');
+  // The lock is released after settlement, so an explicit later retry can succeed.
+  h.services.sessionController.prompt = async (request, signal) => {
+    attempts += 1;
+    return { accepted: true };
+  };
+  res = await post(route, 'retry_delivery', { sessionId: 'sess-b', questionId: 'q-1' });
+  assert.equal(res.json.delivered, true);
+  assert.equal(attempts, 2);
+});
+
+test('plugin enable switch persists, gates tools and RPC, and keeps existing records', async () => {
+  const h = harness();
+  const route = h.routes[0];
+  const brief = h.tools.get('codrive_brief');
+  let res = await post(route, 'set_goal', { sessionId: 'sess-a', text: '停用前的目标' });
+  assert.equal(res.status, 200);
+  res = await post(route, 'set_settings', { sessionId: 'sess-a', enabled: false });
+  assert.equal(res.status, 200);
+  assert.equal(res.json.settings.enabled, false);
+  assert.equal(JSON.parse(readFileSync(join(h.stateDir, 'settings.json'), 'utf8')).enabled, false);
+
+  // No context block, tool work, task dispatch or API mutation while disabled.
+  assert.equal(h.prompts[0].text({ agent: h.sessions.get('sess-a') }), '');
+  for (const name of h.tools.keys()) {
+    const out = await h.tools.get(name).execute({ action: 'read' }, h.execFor('sess-a'));
+    assert.match(out, /已.*停用|未启用/, name);
+  }
+  const blocked = await post(route, 'set_goal', { sessionId: 'sess-a', text: '不应写入' });
+  assert.notEqual(blocked.status, 200);
+  assert.match(blocked.json.error, /停用/);
+  const state = await post(route, 'state', { sessionId: 'sess-a' });
+  assert.equal(state.json.state.enabled, false);
+  assert.equal(state.json.state.goal.text, '停用前的目标', 'records survive while disabled');
+  assert.equal(h.deliveries.length, 0);
+
+  res = await post(route, 'set_settings', { sessionId: 'sess-a', enabled: true });
+  assert.equal(res.json.settings.enabled, true);
+  assert.match(h.prompts[0].text({ agent: h.sessions.get('sess-a') }), /停用前的目标/);
+  res = await post(route, 'set_goal', { sessionId: 'sess-a', text: '重新启用后的目标' });
+  assert.equal(res.status, 200);
+  assert.equal(res.json.state.goal.text, '重新启用后的目标');
+});
+
+test('per-session quick pause is ephemeral, leaves global enable and saved state untouched, and gates tools/prompts/RPC', async () => {
+  const h = harness();
+  const route = h.routes[0];
+  let res = await post(route, 'set_goal', { sessionId: 'sess-a', text: '暂停前的目标' });
+  assert.equal(res.status, 200);
+  res = await post(route, 'set_session_paused', { sessionId: 'sess-a', paused: true });
+  assert.equal(res.status, 200);
+  assert.equal(res.json.state.paused, true);
+  assert.equal(res.json.state.enabled, true);
+  assert.equal(res.json.state.goal.text, '暂停前的目标');
+  const settings = await post(route, 'settings', { sessionId: 'sess-a' });
+  assert.equal(settings.json.settings.enabled, true, 'quick pause never toggles the global switch');
+  assert.equal(settings.json.settings.paused, true);
+  assert.equal(existsSync(join(h.stateDir, 'settings.json')), false, 'quick pause must not write the global settings file');
+  assert.equal(h.prompts[0].text({ agent: h.sessions.get('sess-a') }), '');
+  for (const name of ['codrive_brief', 'codrive_spec', 'codrive_ask', 'codrive_dispatch', 'codrive_lane', 'codrive_verify', 'codrive_history']) {
+    const out = await h.tools.get(name).execute({ action: 'read' }, h.execFor('sess-a'));
+    assert.match(out, /暂时关闭/, name);
+  }
+  const blocked = await post(route, 'set_goal', { sessionId: 'sess-a', text: '暂停中不应写入' });
+  assert.equal(blocked.status, 409);
+  assert.equal(blocked.json.code, 'SESSION_PAUSED');
+  assert.equal((await post(route, 'state', { sessionId: 'sess-a' })).json.state.goal.text, '暂停前的目标');
+  // Pausing this one session does not pause the global plugin for another one.
+  assert.match(h.prompts[0].text({ agent: h.sessions.get('sess-a-worker') }) || '', /./);
+  res = await post(route, 'set_session_paused', { sessionId: 'sess-a', paused: false });
+  assert.equal(res.status, 200);
+  assert.equal(res.json.state.paused, false);
+  assert.equal(res.json.state.enabled, true);
+  assert.match(h.prompts[0].text({ agent: h.sessions.get('sess-a') }), /暂停前的目标/);
+  res = await post(route, 'set_goal', { sessionId: 'sess-a', text: '恢复后继续' });
+  assert.equal(res.status, 200);
+  res = await post(route, 'set_session_paused', { sessionId: 'sess-a', paused: 'yes' });
+  assert.notEqual(res.status, 200);
+});
+
+test('workspace defaults to the session folder, not the registered parent; override is explicit, warned and reversible', async () => {
+  const h = harness();
+  const route = h.routes[0];
+  // sess-a is in dirA; sess-a-worker is in same folder by default. Create a sibling
+  // session in a nested folder under the registered root: it must stay independent.
+  const nestedId = 'sess-a-nested';
+  h.sessions.set(nestedId, { id: nestedId, session: { header: { cwd: h.nestedA, title: '嵌套文件夹会话' } } });
+  const a = (await post(route, 'settings', { sessionId: 'sess-a' })).json.settings;
+  const nested = (await post(route, 'settings', { sessionId: nestedId })).json.settings;
+  assert.equal(a.workspace.detected, a.workspace.effective);
+  assert.equal(nested.workspace.detected, nested.workspace.effective);
+  assert.notEqual(nested.workspace.effective.toLowerCase(), a.workspace.effective.toLowerCase());
+  await post(route, 'set_goal', { sessionId: 'sess-a', text: '仅属于 alpha 文件目录' });
+  const nestedState = (await post(route, 'state', { sessionId: nestedId })).json.state;
+  assert.equal(nestedState.goal, null, 'nested session folder gets its own workspace');
+
+  let res = await post(route, 'set_goal', { sessionId: nestedId, text: '写错前' });
+  assert.equal(res.status, 200);
+  res = await post(route, 'set_workspace_override', { sessionId: nestedId, folder: h.dirA });
+  assert.equal(res.status, 200);
+  assert.equal(res.json.settings.workspace.overridden, true);
+  assert.equal(res.json.settings.workspace.effective.toLowerCase(), a.workspace.effective.toLowerCase());
+  assert.equal(res.json.settings.workspace.detected.toLowerCase(), nested.workspace.detected.toLowerCase());
+  assert.equal((await post(route, 'state', { sessionId: nestedId })).json.state.goal.text, '仅属于 alpha 文件目录', 'explicit override shares that chosen folder');
+
+  res = await post(route, 'set_workspace_override', { sessionId: nestedId, folder: null });
+  assert.equal(res.json.settings.workspace.overridden, false);
+  assert.equal(res.json.settings.workspace.effective.toLowerCase(), nested.workspace.effective.toLowerCase());
+  assert.equal((await post(route, 'state', { sessionId: nestedId })).json.state.goal.text, '写错前', 'reset follows the real folder again');
+  const bad = await post(route, 'set_workspace_override', { sessionId: nestedId, folder: join(h.base, 'missing-folder') });
+  assert.notEqual(bad.status, 200);
+  assert.match(bad.json.error, /不存在|无效/);
+  assert.equal(existsSync(join(h.stateDir, 'settings.json')), true);
+});
+
+test('update_check returns a read-only update notice and force bypasses the in-process cache', async () => {
+  let calls = 0;
+  const h = harness({
+    updateFetch: async () => {
+      calls += 1;
+      return { ok: true, status: 200, async json() { return { tag_name: 'v9.9.9', html_url: 'https://github.com/Read-More-Books/dsh-codrive/releases/tag/v9.9.9' }; } };
+    },
+  });
+  const route = h.routes[0];
+  const first = await post(route, 'update_check', {});
+  assert.equal(first.status, 200);
+  assert.equal(first.json.ok, true);
+  assert.equal(first.json.update.status, 'available');
+  assert.equal(first.json.update.currentVersion, '0.15.0');
+  assert.equal(first.json.update.latestVersion, '9.9.9');
+  assert.equal(first.json.update.repoUrl, 'https://github.com/Read-More-Books/dsh-codrive');
+  assert.equal(calls, 1);
+  assert.equal(existsSync(join(h.stateDir, 'workspaces')), false, 'checking updates does not touch workspace state');
+  const cached = await post(route, 'update_check', {});
+  assert.equal(cached.json.update.cached, true);
+  assert.equal(calls, 1);
+  const forced = await post(route, 'update_check', { force: true });
+  assert.equal(forced.json.update.cached, undefined);
+  assert.equal(calls, 2);
+});
+
+test('background update check starts automatically and stops on dispose', async () => {
+  let calls = 0;
+  const h = harness({
+    updateAutoCheck: true,
+    updateAutoCheckDelayMs: 1,
+    updateAutoCheckIntervalMs: 10,
+    updateFetch: async () => {
+      calls += 1;
+      return { ok: true, status: 200, async json() { return { tag_name: 'v9.9.9' }; } };
+    },
+  });
+  await new Promise((resolve) => setTimeout(resolve, 35));
+  assert.ok(calls >= 1, 'background check ran without opening settings');
+  const response = await post(h.routes[0], 'update_check', {});
+  assert.equal(response.json.update.status, 'available');
+  for (const dispose of h.effects) dispose();
+  const afterDispose = calls;
+  await new Promise((resolve) => setTimeout(resolve, 25));
+  assert.equal(calls, afterDispose, 'dispose clears the periodic timer');
+});
