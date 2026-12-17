@@ -1,6 +1,6 @@
 // Co-drive host plugin for DeepSeek Harness.
-// Registers: shared brief + decision tools, a workspace-scoped prompt digest,
-// and a same-origin HTTP API for the browser's native right-sidebar page.
+// Registers: shared brief + decision tools, a workspace-scoped lightweight
+// context pointer, and a same-origin HTTP API for the browser's native page.
 import { randomUUID } from 'node:crypto';
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -10,11 +10,11 @@ import {
   KINDS,
   LANE_STATUSES,
   LIMITS,
+  REQUEST_PARSER,
   RISKS,
   createStore,
   renderAnswerMessage,
   renderBrief,
-  renderDigest,
   renderQuestionList,
   renderQueueReport,
   renderRetired,
@@ -196,11 +196,6 @@ function scopedWorkerText(lane) {
   ].filter(Boolean).join('\n');
 }
 
-function compactClip(value, max) {
-  const chars = Array.from(String(value ?? '').replace(/\s+/g, ' ').trim());
-  return chars.length <= max ? chars.join('') : `${chars.slice(0, max - 1).join('')}…`;
-}
-
 /** A changed/removed requirement invalidates earlier acceptance for every lane bound to it. */
 function invalidateSpecLanes(store, workspace, spec, diff, why = '') {
   const touched = new Set([...diff.added, ...diff.modified, ...diff.removed, ...diff.restored].map((r) => r.id));
@@ -220,33 +215,29 @@ function invalidateSpecLanes(store, workspace, spec, diff, why = '') {
   return stale;
 }
 
-/** Bounded working view for the single main session. Full history stays on disk for retrieval. */
-function renderMainJournalContext(workspace, c, core, legacy) {
-  const spec = currentSpec(c);
-  const lines = [
-    `【共驾台 · 唯一主会话｜工作区 ${workspace.path}】`,
-    '你是用户在这个工作区唯一的总协调者：只有你看到用户完整原话、活设计总览和跨任务状态；执行子会话只收到各自切片。自然语言路由只能由你判断。',
-  ];
-  if (spec) {
-    lines.push(`活设计 ${spec.id}（${spec.title}）｜基于 ${spec.parent || '起点'}｜${spec.change.kind}：${compactClip(spec.change.summary, 240)}`);
-    lines.push(`目标：${spec.goals.length ? spec.goals.map((g) => compactClip(g, 220)).join('；') : '（未指定）'}`);
-    const active = spec.requirements.filter((r) => r.status === 'active');
-    lines.push(`有效需求（${active.length}）：`);
-    for (const r of active.slice(0, 36)) lines.push(`- ${r.id}〔${r.kind}〕${compactClip(r.text, 260)}${r.acceptance ? `｜验收：${compactClip(r.acceptance, 140)}` : ''}`);
-    if (active.length > 36) lines.push(`（其余 ${active.length - 36} 条在磁盘版本中，按需用 codrive_spec read / codrive_history 检索）`);
-    if (spec.unknowns.length) lines.push(`待确认：${spec.unknowns.slice(0, 8).map((x) => compactClip(x, 160)).join('；')}`);
-  } else lines.push('尚无活设计。收到第一句用户原话后先形成完整首版；后续每句都是对文档的澄清、修改、纠错或撤回，比较版本后再分派。');
-  const pending = c.raw.filter((u) => ['awaiting_main', 'received', 'needs_user'].includes(u.status)).slice(-6);
-  if (pending.length) {
-    lines.push('待主会话处理的用户原话（原文不可改；完整全文以消息/工具为准）：');
-    for (const u of pending) lines.push(`- ${u.id}［${u.status}］${compactClip(u.text, 500)}`);
-  } else lines.push('目前没有待处理的用户原话。不要自行制造任务；等用户说新想法或查看任务结果。');
-  lines.push(`历史规模：原话 ${c.raw.length} 条永久保留、设计版本 ${c.specs.length} 个。上下文只注入当前摘要；旧话、旧版和变更理由用 codrive_history 检索，不要当它们丢失。`);
-  lines.push('流程：原话 → 你理解并 codrive_spec save 新版本 → 看 diff → codrive_dispatch 只通知受影响子 Agent → 回执。执行子 Agent 的完成只是自报待验收；实际对照绑定需求检查后用 codrive_verify 记录结论。');
-  return `${lines.join('\n')}\n\n${legacy}`;
+/**
+ * Cache-friendly pointer for the single main session. DSH appends a new
+ * runtime-context user message whenever this text changes, so the reminder
+ * must not carry the brief/design itself. The revision pair only updates the
+ * tiny pointer when authoritative state changes; exact content is fetched on
+ * demand via codrive_brief / codrive_spec read. The UI reads authoritative
+ * state through its own API, so real-time UI updates do not depend on this
+ * prompt text. Stable text keeps the cached model prefix intact.
+ */
+function renderMainContext(workspace, c, core) {
+  return [
+    `【共驾台 · 唯一主会话｜工作区 ${workspace.path}｜修订 ${core.version}.${c.version}】`,
+    '开工或接手前先读最新状态：codrive_brief action=read（目标/共识/问题/任务/原话）；需要设计时 codrive_spec action=read。',
+    '你是本工作区唯一总协调者，完整原话与全局状态由你处理；执行子会话只拿自己的切片。流程：原话→codrive_spec save→codrive_dispatch→回执→实际检查后 codrive_verify。',
+    '用户手写的目标与条目受保护；细节以工具返回与工具说明为准。',
+  ].join('\n');
 }
 
 const HUMAN = Object.freeze({ role: 'human', name: '用户' });
+// Automatic extraction is a parser output, not a human-authored consensus item.
+// It carries the parser's agent identity and stays editable/removable until the
+// human explicitly edits or confirms it. The wording makes the provenance clear.
+const autoParseRationale = (utteranceId) => `自动提取（未经用户确认）· 来自 ${utteranceId} 的本地解析`;
 
 // One delivery attempt per workspace+question at a time. Repeated clicks can
 // arrive from different panels/reloads; joining an in-flight attempt avoids
@@ -970,10 +961,26 @@ async function rpc(ctx, prefs, store, journal, method, body) {
       };
       const constraints = edits(body.constraints, parsed.constraints);
       const tasks = edits(body.tasks, parsed.tasks);
+      // Native Enter records an unconfirmed parser draft. Only the explicit
+      // review/draft-confirm action (confirmed: true) may attribute the goal
+      // and entries to the human and thereby make them protected. Never let a
+      // parser draft overwrite a goal the human already owns.
+      const confirmed = body.confirmed === true;
       const { utterance } = journal.addUtterance(workspace, original, { role: 'human', name: '用户', sessionId: body.sessionId });
-      if (goal) store.setGoal(workspace, goal, HUMAN);
-      for (const text of constraints) store.addEntry(workspace, 'constraint', text, `来自 ${utterance.id} 的本地解析`, HUMAN);
-      for (const text of tasks) store.addEntry(workspace, 'note', `请求任务：${text}`, `来自 ${utterance.id} 的本地解析`, HUMAN);
+      const autoMeta = { autoParsed: true, sourceUtteranceId: utterance.id };
+      if (goal) {
+        const currentGoal = store.load(workspace).goal;
+        const ownedByHuman = currentGoal && (currentGoal.by?.role === 'human' || currentGoal.protectedByHuman === true);
+        if (confirmed) store.setGoal(workspace, goal, HUMAN);
+        else if (!ownedByHuman) store.setGoal(workspace, goal, REQUEST_PARSER, autoMeta);
+      }
+      if (confirmed) {
+        for (const text of constraints) store.addEntry(workspace, 'constraint', text, `来自 ${utterance.id} 用户确认的解析`, HUMAN);
+        for (const text of tasks) store.addEntry(workspace, 'note', `请求任务：${text}`, `来自 ${utterance.id} 用户确认的解析`, HUMAN);
+      } else {
+        for (const text of constraints) store.addEntry(workspace, 'constraint', text, autoParseRationale(utterance.id), REQUEST_PARSER, autoMeta);
+        for (const text of tasks) store.addEntry(workspace, 'note', `请求任务：${text}`, autoParseRationale(utterance.id), REQUEST_PARSER, autoMeta);
+      }
       try { store.addUtterance(workspace, original, { role: 'human', name: '用户', sessionId: body.sessionId }); } catch (error) { logWarn(ctx, '[codrive] mirror utterance:', errText(error)); }
       return { ...persisted(), utteranceId: utterance.id, recorded: true, routed: false, intake: { ...parsed, goal, constraints, tasks } };
     }
@@ -1109,20 +1116,12 @@ function makeHandler(ctx, prefs, store, journal, updates) {
 const briefParameters = {
   type: 'object',
   properties: {
-    action: {
-      type: 'string',
-      enum: ['read', 'set_goal', 'add', 'update', 'retire'],
-      description: 'read 读完整简报；set_goal 设定或更新目标；add 新增一条；update 修订条目；retire 移除失效条目',
-    },
-    kind: {
-      type: 'string',
-      enum: Object.keys(KINDS),
-      description: 'add 时的条目类型：constraint 硬约束 / decision 已定决策 / contract 接口契约 / artifact 产物索引 / note 备注',
-    },
-    id: { type: 'string', description: 'update 或 retire 的条目 id，如 e-3' },
-    text: { type: 'string', description: '目标或条目的正文' },
-    rationale: { type: 'string', description: '理由或补充（可选，推荐 decision 与 constraint 写明原因）' },
-    include_retired: { type: 'boolean', description: 'read 时同时列出已移除的条目（可选）' },
+    action: { type: 'string', enum: ['read', 'set_goal', 'add', 'update', 'retire'] },
+    kind: { type: 'string', enum: Object.keys(KINDS) },
+    id: { type: 'string' },
+    text: { type: 'string' },
+    rationale: { type: 'string' },
+    include_retired: { type: 'boolean' },
   },
   required: ['action'],
   additionalProperties: false,
@@ -1131,30 +1130,29 @@ const briefParameters = {
 const askParameters = {
   type: 'object',
   properties: {
-    action: { type: 'string', enum: ['ask', 'list', 'cancel'], description: 'ask 提交一个待用户拍板的请求；list 查看请求与答复；cancel 撤回未答复的请求（传 id）' },
-    id: { type: 'string', description: 'cancel 时的请求 id，如 q-2' },
-    question: { type: 'string', description: '一句话说清要用户决定什么' },
-    context: { type: 'string', description: '背景与来龙去脉（可选）' },
+    action: { type: 'string', enum: ['ask', 'list', 'cancel'] },
+    id: { type: 'string' },
+    question: { type: 'string' },
+    context: { type: 'string' },
     options: {
       type: 'array',
       minItems: 2,
       maxItems: 8,
-      description: '2–8 个互斥选项；把各自的取舍写进 description',
       items: {
         type: 'object',
         properties: {
-          label: { type: 'string', description: '选项的简短名称' },
-          description: { type: 'string', description: '选它意味着什么、代价与收益' },
+          label: { type: 'string' },
+          description: { type: 'string' },
         },
         required: ['label'],
         additionalProperties: false,
       },
     },
-    recommended: { type: 'string', description: '你推荐的选项 label 或 id（可选，强烈建议给）' },
-    rationale: { type: 'string', description: '为什么推荐它（可选）' },
-    risk: { type: 'string', enum: RISKS, description: 'low / medium / high，默认 medium' },
-    reversible: { type: 'boolean', description: '选错了是否可以低成本回退' },
-    impact: { type: 'integer', minimum: 0, maximum: 50, description: '这个决定会阻塞多少个下游分支（0–50，默认 0）。只用于决策收件箱的透明排序；不改变推荐，也不会自动作答' },
+    recommended: { type: 'string' },
+    rationale: { type: 'string' },
+    risk: { type: 'string', enum: RISKS },
+    reversible: { type: 'boolean' },
+    impact: { type: 'integer', minimum: 0, maximum: 50 },
   },
   required: ['action'],
   additionalProperties: false,
@@ -1166,37 +1164,37 @@ const textOutput = {
 };
 
 const BRIEF_DESCRIPTION =
-  '共驾台工作共识记录：同一工作区的人与 Agent 共读的任务约定，自动按会话工作区隔离，没有跨工作区参数。开始工作或接手任务前，先 action=read 读取目标、硬约束、已定决策、接口契约、关键产物与待用户决定的问题。' +
-  'action=set_goal 设目标（text）；action=add 新增（kind：constraint 硬约束不可绕过、decision 已定决策避免重复讨论、contract 接口/字段约定、artifact 关键产物在哪、note 背景备注；text 正文，rationale 写理由）；action=update 修订条目（id + text/rationale）；action=retire 移除失效条目（id，不物理删除）。' +
-  '凡会影响其他成员或用户的约束、决策、契约、产物变化，都应及时记录；记录会立即出现在共享简报和用户界面中。记录应具体、简洁、可核对，不写入密码、令牌等敏感信息。不得绕过硬约束或代替用户推翻已定决策；确需变更时用 codrive_ask 请求用户决定。用户手写的目标及条目受保护：Agent 的 set_goal/update/retire 会被拒绝，应保留原文并通过 codrive_ask 提出变更建议。';
+  '共驾台共享简报：同工作区人与 Agent 共读，自动隔离。开工或接手前先 action=read 读取目标、约束、决策、契约、产物、问题与任务（include_retired=true 含已移除）。' +
+  'set_goal 设目标（text）；add 新增（kind：constraint 硬约束不可绕过 / decision 已定决策避免重复讨论 / contract 接口字段约定 / artifact 关键产物 / note 备注；text 正文、rationale 理由）；update 修订（id+text/rationale）；retire 移除 id（可恢复，不物理删除）。' +
+  '影响协作的变化及时记入并立即同步界面；写具体、可核对、简洁，勿写密码令牌。不得绕过硬约束或代替用户推翻已定决策，需变动用 codrive_ask；用户手写目标/条目受保护，agent 改写会被拒绝，应保留原文并提问。';
 
 const ASK_DESCRIPTION =
-  '共驾台决策收件箱：将确需用户决定的事项转化为结构化请求，异步等待答复，不阻塞其他工作；自动限定在当前工作区。' +
-  'action=ask 提交：question（一句话说清要决定什么）、options（2–8 个互斥选项 {label, description}，把取舍写进 description）、recommended（推荐选项的 label 或 id，强烈建议给）、rationale（推荐理由）、risk（low/medium/high）、reversible（能否低成本回退）、impact（可选 0–50：这个决定阻塞多少个下游分支，只用于透明展示排序）、context（可选背景）。' +
-  'action=list 查看本工作区请求与答复；action=cancel + id 撤回尚未答复的请求。' +
-  '只在用户偏好、价值取舍或授权确需明确时提问，例如需求冲突、范围或预算冲突、权限或外部设置阻塞；能够通过代码、文档或测试自行验证的事项无需提问。一次只询问一个决策，避免开放问卷；问题应说明影响与选项代价。' +
-  '本工作区的决策方式由用户显式设置并持续有效：若用户选择「按推荐自动放行」，带 recommended 的请求会立即采用推荐并继续（返回 autoResolved=true，决策标记为按用户授权自动放行）；没有推荐选项时仍需等待用户。若为「先询问用户」，则等待用户。已由用户授权的事项应遵守该策略，不得以主观风险判断代替用户已表达的授权；也绝不能替用户修改策略。' +
-  '用户答复后会自动写回共享简报并尝试送入本会话的处理队列；accepted 只代表入队，不代表模型已读。不要自己回答、不要替用户选择、不要轮询等待。';
+  '共驾台决策收件箱：把确需用户拍板的事转成结构化请求，异步等待、不阻塞；限当前工作区。' +
+  'action=ask：question（一句话说清决定）；options（2–8 个互斥 {label, description}，description 写取舍/代价）；recommended（推荐 label 或 id，建议给）；rationale（推荐理由）；risk（low/medium/high，默认 medium）；reversible（能否低成本回退）；impact（0–50，默认 0，阻塞下游数，仅透明排序）；context（可选背景）。list 查看请求与答复；cancel+id 撤回未决。' +
+  '仅在偏好、价值取舍、授权冲突或权限阻塞等确需用户决定时问；能通过代码、文档或测试查证的不问。一次一问，说明影响与代价。' +
+  '遵循本工作区决策策略：auto 时带 recommended 立即采用并继续（autoResolved=true，记为按用户授权自动放行），无推荐仍等待；ask 时等待。不得替用户改策略或以主观风险代替已授权事项。' +
+  '答复自动回写简报并尝试送入本会话队列；accepted 仅表示已入队非已读。不自己回答、不替用户选择、不轮询。';
 
 const DISPATCH_DESCRIPTION =
-  '共驾台主会话专属协调工具。唯一主会话读懂用户原话、先用 codrive_spec 保存活设计版本后，再在这里把受影响的切片分派给执行子 Agent；执行子会话禁止调用。' +
-  'create：给出任务专属 title、brief、绑定最新 specVersion、requirementIds 和可检查的 acceptance；不要把所有话题或完整用户总需求塞给同一个子 Agent，多个独立交付分开 create。update：把对现有任务的定向指示发给原执行者（text 缺省为用户原话；多目标原话应分别写清切片），原文仍完整保存在 u 编号下。veto：真正中断相关子 Agent 并取消任务；若只是改方案用 update。priority：调整待启动顺序。clarify：原话确实需要用户补充时记录待澄清回执，不改写原话。';
+  '共驾台主会话专属协调工具：读懂原话、先用 codrive_spec 保存活设计，再把受影响切片分派给执行子 Agent；执行子会话禁调。' +
+  'create：给专属 title、brief（具体、忠于原话、不加要求）、绑定最新 specVersion、requirementIds（覆盖的有效需求）和可检查的 acceptance；可选 dependsOn（依赖任务 id，挂起至上游完成）、priority（1–9，1 最高）；独立交付分开 create。' +
+  'update：给原执行者定向指示（targetLaneId 目标任务；text 缺省为原话；多目标写清切片），原话仍完整留 u 编号。veto：真正中断并取消目标任务；仅改方案用 update。priority：调整待启动顺序。clarify：记录需用户澄清什么（detail），不改原话。所有动作带本轮 utteranceId。';
 
 const dispatchParameters = {
   type: 'object',
   properties: {
-    utteranceId: { type: 'string', description: '本轮用户输入编号，如 u-3' },
+    utteranceId: { type: 'string' },
     action: { type: 'string', enum: ['create', 'update', 'veto', 'priority', 'clarify'] },
-    targetLaneId: { type: 'string', description: 'update/veto/priority 的目标任务，如 l-2' },
-    title: { type: 'string', description: 'create 的简短标题（≤80 字）' },
-    brief: { type: 'string', description: 'create 的执行说明：具体、忠于原话，不添加用户没说的要求' },
-    priority: { type: 'integer', minimum: 1, maximum: 9, description: '可选优先级 1–9，1 最高' },
-    dependsOn: { type: 'array', items: { type: 'string' }, maxItems: 20, description: 'create 可选依赖的已有任务 id（新任务会真实挂起直到上游完成）' },
-    specVersion: { type: 'string', description: 'create 必须绑定当前活设计版本，如 spec-v2；其他动作可选记录回执基线' },
-    requirementIds: { type: 'array', items: { type: 'string' }, maxItems: 30, description: 'create 必填：本任务切片覆盖的当前有效需求/约束编号，如 ["r-1","r-3"]' },
-    acceptance: { type: 'string', description: 'create 的验收条件：对照哪些需求、应看到什么可检查结果' },
-    text: { type: 'string', description: 'update 时由主会话写给该任务执行者的定向指示；不填则发送这条用户原话。无论怎样原始用户原话都独立完整保存' },
-    detail: { type: 'string', description: 'clarify 时记录需要用户澄清什么；原话仍保留' },
+    targetLaneId: { type: 'string' },
+    title: { type: 'string' },
+    brief: { type: 'string' },
+    priority: { type: 'integer', minimum: 1, maximum: 9 },
+    dependsOn: { type: 'array', items: { type: 'string' }, maxItems: 20 },
+    specVersion: { type: 'string' },
+    requirementIds: { type: 'array', items: { type: 'string' }, maxItems: 30 },
+    acceptance: { type: 'string' },
+    text: { type: 'string' },
+    detail: { type: 'string' },
   },
   required: ['utteranceId', 'action'],
   additionalProperties: false,
@@ -1205,12 +1203,12 @@ const dispatchParameters = {
 const laneParameters = {
   type: 'object',
   properties: {
-    action: { type: 'string', enum: ['list', 'park', 'checkpoint', 'relay'], description: 'list 查看状态；park 挂起自己的任务等用户恢复；checkpoint 保存结构化阶段交接点；relay 先保存交接点后，请求全新上下文的执行者接力同一任务' },
-    reason: { type: 'string', description: 'park 时说明为什么必须等用户或外部条件才能继续' },
-    summary: { type: 'string', description: 'checkpoint：已完成的工作与当前状态（必需，≤1600字）' },
-    verified: { type: 'string', description: 'checkpoint：实际执行过的验证/检查及结果；未验证的推断不要写成事实（≤1200字）' },
-    open: { type: 'string', description: 'checkpoint：未决问题、风险与已知失败（≤1200字）' },
-    next: { type: 'string', description: 'checkpoint：下一步最具体的行动（≤600字）' },
+    action: { type: 'string', enum: ['list', 'park', 'checkpoint', 'relay'] },
+    reason: { type: 'string' },
+    summary: { type: 'string' },
+    verified: { type: 'string' },
+    open: { type: 'string' },
+    next: { type: 'string' },
   },
   required: ['action'],
   additionalProperties: false,
@@ -1219,34 +1217,33 @@ const laneParameters = {
 const specParameters = {
   type: 'object',
   properties: {
-    action: { type: 'string', enum: ['read', 'save', 'restore', 'versions'], description: 'read 读当前活设计；save 追加保存一版完整设计；restore 把旧版恢复为新版本；versions 列出版本谱系' },
-    parentVersion: { type: 'string', description: 'save 时当前看到的设计版本 id；用于防止基于过期版本覆盖，如 spec-v2' },
-    title: { type: 'string', description: '设计文档标题' },
-    goals: { type: 'array', items: { type: 'string' }, maxItems: 20, description: '用户总体目标列表；未指定目标时不要猜' },
-    constraints: { type: 'array', items: { type: 'string' }, maxItems: 30, description: '用户明确的总约束列表' },
+    action: { type: 'string', enum: ['read', 'save', 'restore', 'versions'] },
+    parentVersion: { type: 'string' },
+    title: { type: 'string' },
+    goals: { type: 'array', items: { type: 'string' }, maxItems: 20 },
+    constraints: { type: 'array', items: { type: 'string' }, maxItems: 30 },
     requirements: {
       type: 'array', maxItems: 200,
-      description: '完整需求快照（不是只写增量）。已存在条目用相同 id 并给新 text；撤回写 status:"removed" 或直接从快照省略，服务端自动保留墓碑。新增可省略 id 由服务端分配 r-N。',
       items: {
         type: 'object',
         properties: {
-          id: { type: 'string', description: '稳定需求编号如 r-1' },
-          text: { type: 'string', description: '需求/约束/非目标的完整正文' },
-          kind: { type: 'string', enum: ['requirement', 'constraint', 'non_goal'], description: '条目类型，默认 requirement' },
-          status: { type: 'string', enum: ['active', 'removed'], description: '默认 active；removed 表示撤回失效但保留墓碑' },
-          acceptance: { type: 'string', description: '如何检查这一条被满足' },
-          sources: { type: 'array', items: { type: 'string' }, description: '支撑该条的用户原话编号，如 ["u-2"]' },
+          id: { type: 'string' },
+          text: { type: 'string' },
+          kind: { type: 'string', enum: ['requirement', 'constraint', 'non_goal'] },
+          status: { type: 'string', enum: ['active', 'removed'] },
+          acceptance: { type: 'string' },
+          sources: { type: 'array', items: { type: 'string' } },
         },
         additionalProperties: false,
       },
     },
-    assumptions: { type: 'array', items: { type: 'string' }, maxItems: 30, description: '暂定假设：不是用户确认事实' },
-    unknowns: { type: 'array', items: { type: 'string' }, maxItems: 30, description: '待确认问题' },
-    changeKind: { type: 'string', enum: ['initial', 'clarify', 'amend', 'correct', 'retract', 'rollback', 'restructure'], description: '本次修订性质' },
-    changeSummary: { type: 'string', description: '相比上一版改了什么、为什么' },
-    sourceUtteranceIds: { type: 'array', items: { type: 'string' }, description: '促成此版本的用户原话编号' },
-    version: { type: 'string', description: 'restore 时要恢复的旧版本 id' },
-    reason: { type: 'string', description: 'restore 的原因；会形成新的 rollback 版本，旧版不被改写' },
+    assumptions: { type: 'array', items: { type: 'string' }, maxItems: 30 },
+    unknowns: { type: 'array', items: { type: 'string' }, maxItems: 30 },
+    changeKind: { type: 'string', enum: ['initial', 'clarify', 'amend', 'correct', 'retract', 'rollback', 'restructure'] },
+    changeSummary: { type: 'string' },
+    sourceUtteranceIds: { type: 'array', items: { type: 'string' } },
+    version: { type: 'string' },
+    reason: { type: 'string' },
   },
   required: ['action'],
   additionalProperties: false,
@@ -1255,11 +1252,11 @@ const specParameters = {
 const historyParameters = {
   type: 'object',
   properties: {
-    query: { type: 'string', description: '在本工作区长期历史中按关键词检索；空则按时间返回' },
-    type: { type: 'string', enum: ['all', 'raw', 'spec', 'receipt', 'verification'], description: '筛选记录类型，默认 all' },
-    id: { type: 'string', description: '特定编号，如 u-3 / spec-v2 / v-1' },
-    laneId: { type: 'string', description: '只看关联某个任务如 l-2 的回执/验收' },
-    limit: { type: 'integer', minimum: 1, maximum: 100, description: '默认 20' },
+    query: { type: 'string' },
+    type: { type: 'string', enum: ['all', 'raw', 'spec', 'receipt', 'verification'] },
+    id: { type: 'string' },
+    laneId: { type: 'string' },
+    limit: { type: 'integer', minimum: 1, maximum: 100 },
   },
   required: [],
   additionalProperties: false,
@@ -1268,10 +1265,10 @@ const historyParameters = {
 const verifyParameters = {
   type: 'object',
   properties: {
-    laneId: { type: 'string', description: '要验收的任务 id，如 l-2' },
-    verdict: { type: 'string', enum: ['accepted', 'rejected'], description: 'accepted 仅当实际结果满足任务绑定的有效需求与验收条件；rejected 给出原因供返工' },
-    summary: { type: 'string', description: '验收结论：哪些需求满足、哪些未满足；不能复述子 Agent 自报当作已验证' },
-    evidence: { type: 'string', description: '实际检查的依据：测试命令/输出、文件位置、可复现观察；明确哪些没验证' },
+    laneId: { type: 'string' },
+    verdict: { type: 'string', enum: ['accepted', 'rejected'] },
+    summary: { type: 'string' },
+    evidence: { type: 'string' },
   },
   required: ['laneId', 'verdict', 'summary'],
   additionalProperties: false,
@@ -1313,9 +1310,8 @@ export function apply(ctx, config = {}) {
 
   ctx.tools.register({
     name: 'codrive_spec',
-    description: '共驾台活设计文档，仅供唯一主会话使用。原话只触发修订；这里保存的是你理解后的完整设计快照，每次 save/restore 都是不可变新版本（旧版永久可检索）。' +
-      'read 看当前版本及绑定任务摘要；save 提交完整 title/goals/constraints/requirements/assumptions/unknowns/changeKind/changeSummary/sourceUtteranceIds 并以 parentVersion 防止并发覆盖；已有需求必须沿用稳定 id，修改只改对应条目，撤回写 status:"removed" 或省略（自动墓碑）；新增可省略 id。restore 将指定旧 version 恢复成新的 rollback 版本并给 reason。' +
-      '不要把推测写为事实；暂定项放 assumptions，未知放 unknowns。保存后工具返回 diff，受影响旧任务的验收会失效，你须用 codrive_dispatch 只通知需要调整的子 Agent。',
+    description: '共驾台活设计（仅唯一主会话）。read 看当前版本及绑定任务；save 保存你理解后的完整设计快照，每次 save/restore 都是不可变新版（旧版永久可查），提交 title/goals/constraints/requirements/assumptions/unknowns/changeKind/changeSummary/sourceUtteranceIds，带 parentVersion 防并发覆盖；旧需求沿用稳定 id 只改对应条目，撤回写 status:"removed" 或省略（自动留墓碑），新条目可省 id；restore 将旧 version 恢复成带 reason 的新 rollback；versions 列谱系。' +
+      '不要把推测写成事实：暂定放 assumptions，未知放 unknowns。save 返回 diff，受影响旧任务验收会失效；只用 codrive_dispatch 通知需要调整的子 Agent。',
     parameters: specParameters,
     output: textOutput,
     async execute(rawArgs, exec) {
@@ -1387,7 +1383,7 @@ export function apply(ctx, config = {}) {
 
   ctx.tools.register({
     name: 'codrive_history',
-    description: '共驾台按工作区隔离的长期历史检索：用户原话流水账（永久保留）、活设计版本、分派回执、验收记录。主会话可检索本工作区全部历史；执行子会话只能检索与本任务 laneId 相关的回执。用于核对“用户此前如何表述、旧版本如何规定、为何修订”等，不跨工作区，不读取凭据。',
+    description: '共驾台按工作区隔离的长期检索：永久原话、活设计版本、分派回执、验收记录。主会话可查本区全部；执行子会话只查本任务 laneId 相关回执。用于核对用户原话、旧版规定与修订原因，不跨区、不读凭据。query 空则按时间；type 筛选记录类型；limit 默认 20。',
     parameters: historyParameters,
     output: textOutput,
     async execute(rawArgs, exec) {
@@ -1417,7 +1413,7 @@ export function apply(ctx, config = {}) {
 
   ctx.tools.register({
     name: 'codrive_verify',
-    description: '共驾台验收工具，仅供唯一主会话使用。子 Agent 完成只表示“自报待验收”，其 lastOutput 不是已证实事实。你要对照任务绑定基线/有效需求和验收条件，实际运行检查或阅读产物，再记录 accepted 或 rejected；accepted 写入验收证据，rejected 会退回任务并可在修正后重新推进。若相关需求被新版设计修改，旧验收标记失效，不能沿用。',
+    description: '共驾台验收（仅唯一主会话）。子 Agent 完成只是自报待验收，lastOutput 不是已证实事实；须对照任务绑定基线的有效需求与验收条件实际运行检查或读产物，再记 accepted（证据入库）或 rejected（退回可返工）。summary 写哪些满足/未满足，evidence 写实际依据并注明未验证项。绑定需求被新版修改后旧验收失效，不能沿用。',
     parameters: verifyParameters,
     output: textOutput,
     async execute(rawArgs, exec) {
@@ -1662,7 +1658,7 @@ export function apply(ctx, config = {}) {
 
   ctx.tools.register({
     name: 'codrive_lane',
-    description: '共驾台真实任务车道：list 查看任务、结果与交接点；park 仅限执行中的子 Agent，说明为何必须等外部条件，把自己真正挂起并等用户恢复；checkpoint 仅限执行中的子 Agent 保存有界交接点（summary 已完成/当前状态，verified 实际验证，open 风险/未决，next 下一步）；relay 仅限执行中的子 Agent，在已保存 checkpoint 后请求被真正中断并由全新上下文的新 Agent 接力同一任务，保留原话、更新与历史，不要用它冒充完成。',
+    description: '共驾台任务车道：list 查看任务/结果/交接点；park 仅执行中的子 Agent，说明必须等用户或外部条件的原因后真正挂起；checkpoint 仅执行中，保存有界交接点（summary≤1600 已做/现状、verified≤1200 实测证据、open≤1200 风险未决、next≤600 下一步；勿把推断写成事实）；relay 仅执行中，在已存 checkpoint 后请求真正中断并由全新上下文 Agent 接力同一任务，保留原话/更新/历史，不得冒充完成。',
     parameters: laneParameters,
     output: textOutput,
     async execute(rawArgs, exec) {
@@ -1731,7 +1727,7 @@ export function apply(ctx, config = {}) {
         const ident = identifyIn(ctx, store, journal, workspace, agent?.id, { bind: true });
         if (ident.role === 'worker') return ident.lane ? `【共驾台 · 执行子会话只读切片】\n${scopedWorkerText(ident.lane)}` : '';
         if (ident.role !== 'main') return '【共驾台】本工作区的协调由唯一主会话负责。这个会话不是主会话，只读查看任务；不要修改协作状态、代替用户拍板或分派其他 Agent。';
-        return renderMainJournalContext(workspace, ident.collab, ident.core, renderDigest(ident.core));
+        return renderMainContext(workspace, ident.collab, ident.core);
       } catch (error) {
         logWarn(ctx, '[codrive] 简报注入失败:', error instanceof Error ? error.message : String(error));
         return '';

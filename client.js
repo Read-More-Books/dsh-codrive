@@ -7,20 +7,6 @@ window.__ModuleLoader__.load({
     const { useState, useEffect, useCallback, useRef } = React;
 
     const KIND_ORDER = ['constraint', 'decision', 'contract', 'artifact', 'note'];
-    const KIND_FALLBACK = {
-      constraint: '硬约束',
-      decision: '已定决策',
-      contract: '接口契约',
-      artifact: '产物索引',
-      note: '备注',
-    };
-    const KIND_COPY = {
-      constraint: { hint: '不可违背的边界：范围、预算、兼容性、验收口径…', placeholder: '例如：只改 dsh-codrive 目录，不动全局 profile' },
-      decision: { hint: '已经拍板的选择，避免其他成员重复讨论或走回头路', placeholder: '例如：数据放 <DSH_HOME>/state/codrive，不放进仓库' },
-      contract: { hint: '跨成员约定的接口、字段、错误码或命名', placeholder: '例如：POST /codrive/api/state → { ok, state }' },
-      artifact: { hint: '关键文件、路径或交付物在哪，方便别人直接接手', placeholder: '例如：lib/core.js — 状态存储与校验' },
-      note: { hint: '背景、风险提示、待观察事项（不进入系统提示简报）', placeholder: '例如：Windows 下路径比较忽略大小写' },
-    };
     const RISK_LABEL = { low: '低风险', medium: '中风险', high: '高风险' };
 
     // Drafts live outside Panel so Escape / closing the drawer never discards
@@ -294,6 +280,11 @@ window.__ModuleLoader__.load({
 .cdv-chip-brand{color:var(--dsw-alias-brand-primary,#2563eb);background:rgba(37,99,235,.12);}
 .cdv-chip-neutral{color:var(--dsw-alias-label-secondary,#5b6472);background:var(--dsw-alias-bg-layer-2,rgba(128,128,128,.12));}
 .cdv-chip-human{color:var(--dsw-alias-state-success-primary,#0f766e);background:rgba(13,148,136,.12);}
+.cdv-chip-auto{color:#92400e;background:rgba(245,158,11,.14);box-shadow:inset 0 0 0 1px rgba(245,158,11,.28);}
+.cdv-kind-guide{display:flex;flex-direction:column;gap:4px;padding:8px 10px;border-radius:8px;background:var(--dsw-alias-bg-layer-2,rgba(128,128,128,.08));font-size:12px;line-height:1.6;color:var(--dsw-alias-label-secondary,#5b6472);}
+.cdv-kind-guide p{margin:0;}
+.cdv-kind-guide .cdv-kind-hint{font-weight:600;color:var(--dsw-alias-label-primary,#1f2328);}
+.cdv-kind-label{font-weight:600;color:var(--dsw-alias-label-tertiary,#8a94a3);margin-right:3px;}
 .cdv-chip-low{color:var(--dsw-alias-state-success-primary,#15803d);background:rgba(21,128,61,.12);}
 .cdv-chip-medium{color:var(--dsw-alias-state-warn-primary,#b45309);background:rgba(217,119,6,.14);}
 .cdv-chip-high{color:var(--dsw-alias-state-error-primary,#dc2626);background:rgba(220,38,38,.12);}
@@ -449,6 +440,7 @@ window.__ModuleLoader__.load({
 .cdv-entry[data-kind="artifact"] .cdv-id{color:#fde68a;background:rgba(217,119,6,.24);}
 .cdv-chip{letter-spacing:.01em;}
 .cdv-chip-human{color:#fca5a5;background:rgba(229,72,77,.16);box-shadow:inset 0 0 0 1px rgba(229,72,77,.32);}
+.cdv-chip-auto{color:#fcd34d;background:rgba(245,158,11,.16);box-shadow:inset 0 0 0 1px rgba(245,158,11,.32);}
 .cdv-chip-certain{color:#fecaca;background:rgba(220,38,38,.26);box-shadow:inset 0 0 0 1px rgba(248,113,113,.46);}
 .cdv-chip-brand{color:#93c5fd;background:rgba(59,130,246,.16);}
 .cdv-chip-low{color:#86efac;background:rgba(34,197,94,.13);}
@@ -594,6 +586,9 @@ window.__ModuleLoader__.load({
 .cdv-page[data-compact="true"] .cdv-lane-output{max-height:114px;}
 .cdv-page[data-compact="true"] .cdv-group .cdv-entry-actions,.cdv-page[data-compact="true"] .cdv-group .cdv-revisions,.cdv-page[data-compact="true"] .cdv-group .cdv-entry-rationale,.cdv-page[data-compact="true"] .cdv-card>.cdv-hint,.cdv-page[data-compact="true"] .cdv-utterances{display:none;}
 .cdv-intake textarea{display:block;width:100%;box-sizing:border-box;margin:5px 0 9px;font:inherit;color:var(--dsw-alias-label-primary,#cbd5e1);background:rgba(148,163,184,.10);border:1px solid rgba(148,163,184,.38);border-radius:8px;padding:8px;resize:vertical;}
+.cdv-intake-quotes{margin:8px 0 10px;padding:8px 10px;border:1px dashed rgba(139,92,246,.45);border-radius:8px;background:rgba(139,92,246,.08);}
+.cdv-intake-quotes-title{font-size:11.5px;line-height:1.5;color:var(--dsw-alias-label-secondary,#a5b4fc);margin-bottom:4px;}
+.cdv-intake-quote{margin:5px 0 0;padding:5px 8px;border-left:2px solid rgba(139,92,246,.6);white-space:pre-wrap;word-break:break-word;font-size:12px;line-height:1.55;color:var(--dsw-alias-label-secondary,#cbd5e1);max-height:160px;overflow:auto;}
 .cdv-intake .cdv-compose-actions{justify-content:flex-end;margin-top:4px;}
 .cdv-fold-bar{display:flex;flex-wrap:wrap;gap:5px;padding:2px 0 3px;}
 .cdv-fold-chip{font-size:11px;padding:3px 8px;border-radius:999px;border:1px solid rgba(148,163,184,.35);}
@@ -634,10 +629,13 @@ window.__ModuleLoader__.load({
       const [confirmClearGoal, setConfirmClearGoal] = useState(false);
       const [folds, toggleFold] = useSectionFolds('brief', sessionId);
       const limits = view.limits || {};
+      // One authority for every label, explanation and placeholder: the server's
+      // KINDS metadata (publicState.kinds). Nothing here keeps a second copy.
+      const kindMeta = (k) => view.kinds?.[k] || { label: k, hint: '', definition: '', useFor: '', notFor: '', placeholder: '' };
       const active = view.entries.filter((e) => e.status === 'active');
       const retired = view.entries.filter((e) => e.status === 'retired');
       const foldItems = [['goal', '目标']];
-      KIND_ORDER.forEach((k) => { if (active.some((e) => e.kind === k)) foldItems.push([`kind-${k}`, view.kinds?.[k]?.label || KIND_FALLBACK[k]]); });
+      KIND_ORDER.forEach((k) => { if (active.some((e) => e.kind === k)) foldItems.push([`kind-${k}`, kindMeta(k).label]); });
       foldItems.push(['add', '添加共识']);
       if (view.events.length > 0) foldItems.push(['activity', '最近动态']);
       const isEmpty = !view.goal && active.length === 0;
@@ -727,7 +725,7 @@ window.__ModuleLoader__.load({
           setRationale('');
           setAdding(false);
           saveDraft(sessionId, { adding: false, text: '', rationale: '', kind });
-          setFlash({ tone: 'ok', text: `已记下这条${view.kinds?.[kind]?.label || KIND_FALLBACK[kind]}，同工作区的成员已可见。` });
+          setFlash({ tone: 'ok', text: `已记下这条${kindMeta(kind).label}，同工作区的成员已可见。` });
         }
       };
 
@@ -827,7 +825,8 @@ window.__ModuleLoader__.load({
                 h(
                   'div',
                   { className: 'cdv-meta' },
-                  isHumanOwned(view.goal) && h('span', { className: 'cdv-chip cdv-chip-human', title: '用户手写的目标受保护，Agent 不能直接覆盖' }, '你手写 · 受保护'),
+                  isHumanOwned(view.goal) && h('span', { className: 'cdv-chip cdv-chip-human', title: '用户手写或确认的目标受保护，Agent 不能直接覆盖' }, '你手写 · 受保护'),
+                  view.goal.autoParsed && !isHumanOwned(view.goal) && h('span', { className: 'cdv-chip cdv-chip-auto', title: '由本地请求解析器自动提取，尚未经用户确认；可以直接修订，或在下方草案处确认后归你保护。' }, '自动提取 · 未确认'),
                   h('span', { title: fullTime(view.goal.at) }, `${whoLabel(view.goal.by)} · ${fmtTime(view.goal.at)} 更新`),
                 ),
               )
@@ -845,7 +844,7 @@ window.__ModuleLoader__.load({
           return h(
             'div',
             { className: 'cdv-card cdv-form', key: e.id },
-            h('div', { className: 'cdv-eyebrow', style: { marginBottom: 0 } }, h('span', null, `修订 ${e.id} · ${view.kinds?.[e.kind]?.label || KIND_FALLBACK[e.kind]}`)),
+            h('div', { className: 'cdv-eyebrow', style: { marginBottom: 0 } }, h('span', null, `修订 ${e.id} · ${kindMeta(e.kind).label}`)),
             h('textarea', {
               className: 'cdv-textarea',
               value: editText,
@@ -893,6 +892,7 @@ window.__ModuleLoader__.load({
             'div',
             { className: 'cdv-meta' },
                 isHumanOwned(e) && h('span', { className: 'cdv-chip cdv-chip-human', title: '用户手写或确认过的内容受保护，Agent 不能直接改写或移除' }, e.by?.role === 'human' ? '用户写的 · 受保护' : '用户确认的 · 受保护'),
+            e.autoParsed && !isHumanOwned(e) && h('span', { className: 'cdv-chip cdv-chip-auto', title: '由本地请求解析器自动提取，尚未经用户确认；可以直接修订、移除，或在原话处确认。' }, '自动提取 · 未确认'),
             h('span', { className: 'who', title: whoLabel(e.by) }, whoLabel(e.by)),
             h('span', { className: 'cdv-dot-sep' }),
             h('span', { title: fullTime(e.at) }, fmtTime(e.at)),
@@ -932,16 +932,23 @@ window.__ModuleLoader__.load({
               'div',
               { className: 'cdv-chips', role: 'group', 'aria-label': '条目类型' },
               KIND_ORDER.map((k) =>
-                h('button', { key: k, type: 'button', className: 'cdv-chip-btn', 'data-active': kind === k ? 'true' : undefined, 'aria-pressed': kind === k, onClick: () => chooseKind(k) }, view.kinds?.[k]?.label || KIND_FALLBACK[k]),
+                h('button', { key: k, type: 'button', className: 'cdv-chip-btn', 'data-active': kind === k ? 'true' : undefined, 'aria-pressed': kind === k, onClick: () => chooseKind(k) }, kindMeta(k).label),
               ),
             ),
-            h('div', { className: 'cdv-hint' }, KIND_COPY[kind].hint),
+            h(
+              'div',
+              { className: 'cdv-kind-guide', 'data-testid': 'kind-guide' },
+              h('p', { className: 'cdv-kind-hint' }, kindMeta(kind).hint),
+              kindMeta(kind).definition && h('p', null, h('span', { className: 'cdv-kind-label' }, '是什么'), kindMeta(kind).definition),
+              kindMeta(kind).useFor && h('p', null, h('span', { className: 'cdv-kind-label' }, '适合放'), kindMeta(kind).useFor),
+              kindMeta(kind).notFor && h('p', null, h('span', { className: 'cdv-kind-label' }, '不适合'), kindMeta(kind).notFor),
+            ),
             h('textarea', {
               className: 'cdv-textarea',
               value: text,
               autoFocus: true,
               maxLength: limits.entryText || 2000,
-              placeholder: KIND_COPY[kind].placeholder,
+              placeholder: kindMeta(kind).placeholder,
               'aria-label': '共识内容',
               onChange: (e) => changeAddText(e.target.value),
               onKeyDown: (e) => {
@@ -1004,7 +1011,7 @@ window.__ModuleLoader__.load({
             h(
               'div',
               { className: 'cdv-card cdv-group', 'data-kind': k },
-              h('div', { className: 'cdv-group-title' }, h('span', null, view.kinds?.[k]?.label || KIND_FALLBACK[k]), h('span', { className: 'cdv-eyebrow-count', style: { marginLeft: 'auto', fontWeight: 500 } }, list.length)),
+              h('div', { className: 'cdv-group-title' }, h('span', null, kindMeta(k).label), h('span', { className: 'cdv-eyebrow-count', style: { marginLeft: 'auto', fontWeight: 500 } }, list.length)),
               list.map(entryView),
             ),
           );
@@ -1483,7 +1490,9 @@ window.__ModuleLoader__.load({
             // Record the user's edited draft locally, then let DSH submit the
             // untouched human words. The visible bubble is the original text;
             // no internal routing envelope is shown or sent as a second turn.
-            const recorded = await mutate('intake_record', fields, 'intake_record');
+            // confirmed: true means the human explicitly reviewed/edited and
+            // confirmed this draft, so these records become human-owned.
+            const recorded = await mutate('intake_record', { ...fields, confirmed: true }, 'intake_record');
             if (!recorded) return;
             toNative(sessionId, intake.raw);
             nativeActions.submit();
@@ -1605,6 +1614,12 @@ window.__ModuleLoader__.load({
         intake && !folds.intake && h('section', { className: 'cdv-card cdv-intake', 'data-testid': 'intake-preview', 'aria-label': '可编辑请求解析草案' },
           h('div', { className: 'cdv-section-title' }, '请求解析草案 · 尚未发送，可修改'),
           h('div', { className: 'cdv-hint' }, intake.analysis),
+          (Array.isArray(intake.quotes) ? intake.quotes : []).length > 0 && h(
+            'div',
+            { className: 'cdv-intake-quotes', 'data-testid': 'intake-quotes', 'aria-label': '识别到的引用，仅供审阅' },
+            h('div', { className: 'cdv-intake-quotes-title' }, `识别到 ${intake.quotes.length} 段引用 · 仅作背景，不参与目标、硬约束或任务`),
+            intake.quotes.map((quote, index) => h('blockquote', { key: index, className: 'cdv-intake-quote' }, quote)),
+          ),
           h('label', { className: 'cdv-settings-muted', htmlFor: 'cdv-intake-goal' }, '目标'),
           h('textarea', { id: 'cdv-intake-goal', className: 'cdv-settings-input', 'data-testid': 'intake-goal', rows: 2, value: intake.goal, onChange: (e) => setIntake({ ...intake, goal: e.target.value }) }),
           h('label', { className: 'cdv-settings-muted', htmlFor: 'cdv-intake-constraints' }, '硬约束 · 每行一条'),

@@ -71,7 +71,7 @@ async function post(route, method, body, rawMethod = 'POST') {
   return { status, headers, json: text ? JSON.parse(text) : null };
 }
 
-test('host registers the co-drive tools, one prompt digest and one API route', () => {
+test('host registers the co-drive tools, one lightweight prompt pointer and one API route', () => {
   const h = harness();
   assert.equal(name, 'dsh-codrive');
   assert.deepEqual(inject, ['tools', 'systemPrompt', 'webServer']);
@@ -84,6 +84,79 @@ test('host registers the co-drive tools, one prompt digest and one API route', (
   assert.equal(h.routes[0].path, '/codrive/api');
   assert.equal(h.routes[0].auth, undefined, 'keep the webserver default auth (required)');
   assert.equal(h.warnings.length, 0);
+});
+
+test('tool schemas stay compact while keeping every public action, field and bound', () => {
+  const h = harness();
+  const expectedNames = ['codrive_ask', 'codrive_brief', 'codrive_dispatch', 'codrive_history', 'codrive_lane', 'codrive_spec', 'codrive_verify'];
+  assert.deepEqual([...h.tools.keys()].sort(), expectedNames);
+  const expectedKeys = {
+    codrive_brief: ['action', 'kind', 'id', 'text', 'rationale', 'include_retired'],
+    codrive_spec: ['action', 'parentVersion', 'title', 'goals', 'constraints', 'requirements', 'assumptions', 'unknowns', 'changeKind', 'changeSummary', 'sourceUtteranceIds', 'version', 'reason'],
+    codrive_ask: ['action', 'id', 'question', 'context', 'options', 'recommended', 'rationale', 'risk', 'reversible', 'impact'],
+    codrive_dispatch: ['utteranceId', 'action', 'targetLaneId', 'title', 'brief', 'priority', 'dependsOn', 'specVersion', 'requirementIds', 'acceptance', 'text', 'detail'],
+    codrive_lane: ['action', 'reason', 'summary', 'verified', 'open', 'next'],
+    codrive_history: ['query', 'type', 'id', 'laneId', 'limit'],
+    codrive_verify: ['laneId', 'verdict', 'summary', 'evidence'],
+  };
+  for (const [name, keys] of Object.entries(expectedKeys)) {
+    const tool = h.tools.get(name);
+    assert.deepEqual(Object.keys(tool.parameters.properties), keys, name);
+    assert.equal(tool.parameters.additionalProperties, false, name);
+    assert.ok(tool.description.length > 80, name);
+  }
+  assert.deepEqual(h.tools.get('codrive_brief').parameters.properties.action.enum, ['read', 'set_goal', 'add', 'update', 'retire']);
+  assert.deepEqual(h.tools.get('codrive_brief').parameters.properties.kind.enum, ['constraint', 'decision', 'contract', 'artifact', 'note']);
+  assert.deepEqual(h.tools.get('codrive_spec').parameters.properties.action.enum, ['read', 'save', 'restore', 'versions']);
+  assert.deepEqual(h.tools.get('codrive_ask').parameters.properties.action.enum, ['ask', 'list', 'cancel']);
+  assert.deepEqual(h.tools.get('codrive_dispatch').parameters.properties.action.enum, ['create', 'update', 'veto', 'priority', 'clarify']);
+  assert.deepEqual(h.tools.get('codrive_lane').parameters.properties.action.enum, ['list', 'park', 'checkpoint', 'relay']);
+  assert.deepEqual(h.tools.get('codrive_history').parameters.properties.type.enum, ['all', 'raw', 'spec', 'receipt', 'verification']);
+  assert.deepEqual(h.tools.get('codrive_verify').parameters.properties.verdict.enum, ['accepted', 'rejected']);
+  // The fields, types, enums and bounds above are the interface. Descriptions are
+  // the only part we compress; keep the historical schema baseline visible so a
+  // future change that adds fixed prompt bytes fails this budget on purpose.
+  const schemaChars = expectedNames.reduce((sum, name) => {
+    const { description = '', parameters } = h.tools.get(name);
+    return sum + (description.length + JSON.stringify(parameters).length);
+  }, 0);
+  assert.ok(schemaChars < 9374 * 0.7, `tool schemas grew back to ${schemaChars} chars (v0.17 baseline 9374)`);
+  assert.ok(h.tools.get('codrive_spec').parameters.properties.requirements.items.properties.status.enum.includes('removed'));
+  assert.equal(h.tools.get('codrive_ask').parameters.properties.options.minItems, 2);
+  assert.equal(h.tools.get('codrive_ask').parameters.properties.options.maxItems, 8);
+  assert.equal(h.tools.get('codrive_ask').parameters.properties.impact.maximum, 50);
+  assert.equal(h.tools.get('codrive_spec').parameters.properties.requirements.maxItems, 200);
+  assert.equal(h.tools.get('codrive_dispatch').parameters.properties.priority.maximum, 9);
+});
+
+test('main prompt is a tiny cache-stable pointer; full brief and design stay available on demand', async () => {
+  const h = harness();
+  const brief = h.tools.get('codrive_brief');
+  const spec = h.tools.get('codrive_spec');
+  const main = h.sessions.get('sess-a');
+  const prompt = () => h.prompts[0].text({ agent: main });
+  const stable = (text) => text.replace(/｜修订 \d+\.\d+】/, '｜修订 #】');
+  const before = prompt();
+  assert.match(before, /唯一主会话｜工作区/);
+  assert.match(before, /codrive_brief action=read/);
+  assert.ok(before.length < 900, `main pointer should stay tiny, got ${before.length} chars`);
+
+  const marker = '实时状态长文标记-7c91';
+  const longGoal = `${marker}：${'目标细节'.repeat(120)}`;
+  assert.match(await brief.execute({ action: 'set_goal', text: longGoal }, h.execFor('sess-a')), /已设定共驾台目标/);
+  assert.match(await brief.execute({ action: 'add', kind: 'decision', text: `${marker}：选定按需读取` }, h.execFor('sess-a')), /已记录已定决策/);
+  assert.match(await spec.execute({ action: 'save', title: '缓存优化', goals: ['保持功能'], requirements: [{ text: `${marker}：设计也要可查` }] }, h.execFor('sess-a')), /已保存活设计/);
+  const after = prompt();
+  assert.notEqual(after, before, 'the revision token should tell the model state changed');
+  assert.equal(stable(after), stable(before), 'state body must not be re-injected or churn the cached prompt');
+  assert.ok(after.length - before.length <= 4, `a state write should only change revision digits, grew ${after.length - before.length}`);
+  assert.doesNotMatch(after, /实时状态长文标记-7c91/);
+  assert.doesNotMatch(after, /已定决策/);
+  const fullBrief = await brief.execute({ action: 'read' }, h.execFor('sess-a'));
+  assert.ok(fullBrief.includes(marker));
+  assert.ok(fullBrief.length > 500, 'on-demand read still returns the full live brief');
+  assert.ok(fullBrief.length > after.length, 'the on-demand brief is much richer than the pointer');
+  assert.match(await spec.execute({ action: 'read' }, h.execFor('sess-a')), /设计也要可查/);
 });
 
 test('only the bound main sees the brief; workers and other top-level sessions are closed out; workspaces stay isolated', async () => {
@@ -266,7 +339,11 @@ test('an unacknowledged delivery is reported as not delivered and never throws',
   assert.equal(res.json.state.questions[0].answer.delivered, false);
   assert.equal(res.json.state.questions[0].answer.deliveryError, '原会话未接受答复投递');
   // The answer itself is durable and visible to the team even if the receipt is not.
-  assert.match(h.prompts[0].text({ agent: h.sessions.get('sess-a') }), /甲的问题 → 可以/);
+  // The automatic prompt only points to state; the complete brief is read on demand.
+  const reminder = h.prompts[0].text({ agent: h.sessions.get('sess-a') });
+  assert.match(reminder, /唯一主会话｜工作区/);
+  assert.equal(reminder.includes('甲的问题 → 可以'), false);
+  assert.match(await h.tools.get('codrive_brief').execute({ action: 'read' }, h.execFor('sess-a')), /甲的问题 → 可以/);
 });
 
 test('retire through tools and bad JSON body', async () => {
@@ -520,7 +597,10 @@ test('plugin enable switch persists, gates tools and RPC, and keeps existing rec
 
   res = await post(route, 'set_settings', { sessionId: 'sess-a', enabled: true });
   assert.equal(res.json.settings.enabled, true);
-  assert.match(h.prompts[0].text({ agent: h.sessions.get('sess-a') }), /停用前的目标/);
+  const restoredReminder = h.prompts[0].text({ agent: h.sessions.get('sess-a') });
+  assert.match(restoredReminder, /唯一主会话｜工作区/);
+  assert.equal(restoredReminder.includes('停用前的目标'), false);
+  assert.match(await h.tools.get('codrive_brief').execute({ action: 'read' }, h.execFor('sess-a')), /停用前的目标/);
   res = await post(route, 'set_goal', { sessionId: 'sess-a', text: '重新启用后的目标' });
   assert.equal(res.status, 200);
   assert.equal(res.json.state.goal.text, '重新启用后的目标');
@@ -555,7 +635,10 @@ test('per-session quick pause is ephemeral, leaves global enable and saved state
   assert.equal(res.status, 200);
   assert.equal(res.json.state.paused, false);
   assert.equal(res.json.state.enabled, true);
-  assert.match(h.prompts[0].text({ agent: h.sessions.get('sess-a') }), /暂停前的目标/);
+  const resumedReminder = h.prompts[0].text({ agent: h.sessions.get('sess-a') });
+  assert.match(resumedReminder, /唯一主会话｜工作区/);
+  assert.equal(resumedReminder.includes('暂停前的目标'), false);
+  assert.match(await h.tools.get('codrive_brief').execute({ action: 'read' }, h.execFor('sess-a')), /暂停前的目标/);
   res = await post(route, 'set_goal', { sessionId: 'sess-a', text: '恢复后继续' });
   assert.equal(res.status, 200);
   res = await post(route, 'set_session_paused', { sessionId: 'sess-a', paused: 'yes' });
@@ -610,7 +693,7 @@ test('update_check returns a read-only update notice and force bypasses the in-p
   assert.equal(first.status, 200);
   assert.equal(first.json.ok, true);
   assert.equal(first.json.update.status, 'available');
-  assert.equal(first.json.update.currentVersion, '0.15.0');
+  assert.equal(first.json.update.currentVersion, '0.18.0');
   assert.equal(first.json.update.latestVersion, '9.9.9');
   assert.equal(first.json.update.repoUrl, 'https://github.com/Read-More-Books/dsh-codrive');
   assert.equal(calls, 1);
@@ -642,4 +725,108 @@ test('background update check starts automatically and stops on dispose', async 
   const afterDispose = calls;
   await new Promise((resolve) => setTimeout(resolve, 25));
   assert.equal(calls, afterDispose, 'dispose clears the periodic timer');
+});
+
+test('intake_record attributes auto-extracted entries to the parser, never to the protected human author', async () => {
+  const h = harness();
+  const route = h.routes[0];
+  const brief = h.tools.get('codrive_brief');
+  // The exact sentence that used to become the malformed human-protected rule.
+  const raw = '我需要你搜集相关的开源项目，分析利弊，制作出插件思路，总结给我';
+  let res = await post(route, 'intake_record', { sessionId: 'sess-a', raw });
+  assert.equal(res.status, 200);
+  assert.equal(res.json.recorded, true);
+  let state = res.json.state;
+  assert.deepEqual(state.entries.filter((e) => e.kind === 'constraint'), [], 'no hard constraint is invented');
+  assert.equal(state.entries.length, 1, 'the fluent request is kept as one task note');
+  let auto = state.entries[0];
+  assert.equal(auto.kind, 'note');
+  assert.equal(auto.text, '请求任务：搜集相关的开源项目，分析利弊，制作出插件思路，总结给我');
+  assert.equal(auto.text.includes('我你'), false);
+  assert.equal(auto.by.role, 'agent');
+  assert.equal(auto.by.name, '请求解析器');
+  assert.equal(auto.protectedByHuman, undefined);
+  assert.equal(auto.autoParsed, true);
+  assert.equal(auto.sourceUtteranceId, res.json.utteranceId);
+  assert.match(auto.rationale, /^自动提取（未经用户确认）/);
+  assert.equal(state.goal.text, raw, 'the goal still shows the user goal verbatim');
+  assert.equal(state.goal.by.role, 'agent', 'an automatic goal is a parser draft, not a human-authored goal');
+  assert.equal(state.goal.by.name, '请求解析器');
+  assert.equal(state.goal.autoParsed, true);
+  assert.equal(state.goal.sourceUtteranceId, res.json.utteranceId);
+  assert.equal(state.goal.protectedByHuman, undefined);
+  assert.deepEqual(state.kinds.constraint, {
+    label: '硬约束',
+    hint: '不能越过的边界：范围、预算、兼容性、验收口径…',
+    definition: '用户明确要求必须遵守、不能自由取舍的边界条件；违反就要返工或验收不通过。',
+    useFor: '明确的范围、预算、截止时间、兼容性、安全红线、验收硬指标。例：只改 dsh-codrive 目录，不动全局 profile。',
+    notFor: '还在比较的方案、已经选定的路线（放已定决策），或实现说明、排查进展（放备注）。待用户拍板的取舍请用提问收件箱，不要写成硬约束。',
+    placeholder: '例如：只改 dsh-codrive 目录，不动全局 profile',
+  });
+  assert.equal(typeof state.kinds.note.notFor, 'string');
+
+  // The auto-extracted note is still editable by an agent, because it is a draft.
+  let noteResult = await brief.execute({ action: 'update', id: auto.id, text: '请求任务：整理开源项目调研结果' }, h.execFor('sess-a'));
+  assert.match(noteResult, /已修订 \[e-1\].*请求任务：整理开源项目调研结果/);
+  res = await post(route, 'state', { sessionId: 'sess-a' });
+  auto = res.json.state.entries.find((e) => e.id === auto.id);
+  assert.equal(auto.editedAt.length > 0, true);
+  assert.equal(auto.by.role, 'agent');
+
+  // A real rule still parses and is likewise an unconfirmed parser draft.
+  const ruleRaw = '请实现导出功能，不要上传到服务器，最多 3 个文件。';
+  res = await post(route, 'intake_record', { sessionId: 'sess-a', raw: ruleRaw });
+  assert.equal(res.status, 200);
+  state = res.json.state;
+  const parsedRule = state.entries.find((e) => e.kind === 'constraint' && e.sourceUtteranceId === res.json.utteranceId);
+  assert.equal(parsedRule.text, '禁止：上传到服务器；限额：≤ 3 个文件');
+  assert.equal(parsedRule.by.role, 'agent');
+  assert.equal(parsedRule.by.name, '请求解析器');
+  assert.equal(parsedRule.protectedByHuman, undefined);
+  assert.equal(parsedRule.autoParsed, true);
+
+  // Human-written entries and explicitly confirmed drafts keep human ownership.
+  res = await post(route, 'add_entry', { sessionId: 'sess-a', kind: 'constraint', text: '只改 alpha 目录' });
+  const handwritten = res.json.state.entries.find((e) => e.kind === 'constraint' && e.text === '只改 alpha 目录');
+  assert.equal(handwritten.by.role, 'human');
+  res = await post(route, 'intake_confirm', {
+    sessionId: 'sess-a', raw: '导出结果，必须保留原文。', goal: '', constraints: ['要求：保留原文'], tasks: [],
+  });
+  assert.equal(res.status, 200);
+  assert.equal(res.json.delivered, true);
+  const confirmed = res.json.state.entries.find((e) => e.kind === 'constraint' && e.text === '要求：保留原文' && e.by.role === 'human');
+  assert.ok(confirmed, 'confirmed draft is recorded as a human-owned protected entry');
+  assert.equal(confirmed.autoParsed, undefined);
+  assert.match(confirmed.rationale, /用户确认的解析/);
+  assert.match(await brief.execute({ action: 'update', id: confirmed.id, text: 'agent 想覆盖用户确认的约束' }, h.execFor('sess-a')), /不能直接改写/);
+});
+
+test('intake_record never turns a quoted instruction into a rule and never overwrites an owned human goal', async () => {
+  const h = harness();
+  const route = h.routes[0];
+  // A human-written goal is protected from every automatic draft.
+  let res = await post(route, 'set_goal', { sessionId: 'sess-a', text: '人工目标：整理 dsh-optimizer 的问题' });
+  assert.equal(res.status, 200);
+  const quoted = '还是那个会话，我发送：“插件名字：“dsh-optimizer”，并且仓库我已经建好。另外，要记得调用ponatail技能。”，结果插件分析之后的结果：“目标 插件名字：“dsh-optimizer” 你手写 · 受保护”。我希望修复引用误判。';
+  res = await post(route, 'intake_record', { sessionId: 'sess-a', raw: quoted });
+  assert.equal(res.status, 200);
+  assert.deepEqual(res.json.state.entries, [], 'quoted instructions and pasted review results create no constraints or tasks');
+  assert.equal(res.json.state.goal.text, '人工目标：整理 dsh-optimizer 的问题', 'the automatic draft leaves a human-owned goal untouched');
+  assert.equal(res.json.state.goal.by.role, 'human');
+  assert.equal(res.json.intake.quotes.length >= 2, true);
+  assert.equal(res.json.intake.quotes.some((q) => q.includes('ponatail')), true, 'the quotation is returned for review');
+  assert.equal(res.json.intake.constraints.some((c) => c.includes('ponatail')), false, 'the quotation never becomes a hard constraint');
+  assert.equal(res.json.intake.goal.includes('ponatail'), false, 'the quotation never leaks into the goal');
+
+  // The explicit review action may confirm the edited draft as human-owned.
+  res = await post(route, 'intake_record', {
+    sessionId: 'sess-a', raw: '导出结果，必须保留原文。', goal: '导出结果', constraints: ['要求：保留原文'], tasks: [], confirmed: true,
+  });
+  assert.equal(res.status, 200);
+  assert.equal(res.json.state.goal.by.role, 'human', 'a reviewed goal is human-owned');
+  assert.equal(res.json.state.goal.autoParsed, undefined);
+  const confirmed = res.json.state.entries.find((e) => e.kind === 'constraint' && e.text === '要求：保留原文');
+  assert.equal(confirmed.by.role, 'human');
+  assert.match(confirmed.rationale, /用户确认的解析/);
+  assert.equal(confirmed.autoParsed, undefined);
 });

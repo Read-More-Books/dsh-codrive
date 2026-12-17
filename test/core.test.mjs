@@ -334,40 +334,266 @@ test('corruption warning persists across polling reads and clears only after a s
   assert.equal(renderDigest(committed).includes('无法读取'), false);
 });
 
-test('legacy request-parsed constraints are normalized on load, while sidebar additions stay verbatim', () => {
+test('legacy auto-parsed entries are re-evaluated on load: misparses retired, valid rules kept as parser output, human content untouched', () => {
   const { wsA, base, store } = setup();
   const HUMAN = { role: 'human', name: '用户' };
+  const AGENT = { role: 'agent', name: '别的 agent' };
   const raw = '必须保留原文，不要自动发送';
+  const badRequest = '我需要你搜集相关的开源项目，分析利弊，制作出插件思路，总结给我';
+  const taskRequest = '请实现导出功能，不要上传到服务器，最多 3 个文件。';
+  const uBad = store.addUtterance(wsA, badRequest, HUMAN).utterance;
+  const uGood = store.addUtterance(wsA, raw, HUMAN).utterance;
+  const uTask = store.addUtterance(wsA, taskRequest, HUMAN).utterance;
+
+  // Entries below mimic the rows written by 0.15.0: all claimed to be "human"
+  // (the old parser's bug), identified only by the legacy rationale string.
   const sidebar = store.addEntry(wsA, 'constraint', raw, '', HUMAN).entry;
-  const parsed = store.addEntry(wsA, 'constraint', raw, '来自 u-1 的本地解析', HUMAN).entry;
-  const confirmed = store.addEntry(wsA, 'constraint', raw, '来自 u-2 用户确认的解析', HUMAN).entry;
+  const parsed = store.addEntry(wsA, 'constraint', raw, `来自 ${uGood.id} 的本地解析`, HUMAN).entry;
+  const misparsed = store.addEntry(wsA, 'constraint', '要求：我你搜集相关的开源项目', `来自 ${uBad.id} 的本地解析`, HUMAN).entry;
+  const badTask = store.addEntry(wsA, 'note', '请求任务：我你搜集相关的开源项目', `来自 ${uBad.id} 的本地解析`, HUMAN).entry;
+  const goodTask = store.addEntry(wsA, 'note', '请求任务：实现导出功能，不要上传到服务器，最多 3 个文件', `来自 ${uTask.id} 的本地解析`, HUMAN).entry;
+  const confirmed = store.addEntry(wsA, 'constraint', raw, `来自 ${uGood.id} 用户确认的解析`, HUMAN).entry;
   const edited = store.addEntry(wsA, 'constraint', raw, '', HUMAN).entry;
   store.updateEntry(wsA, edited.id, { text: '必须保留原文' }, HUMAN);
   store.updateEntry(wsA, edited.id, { text: raw }, HUMAN);
-  const editedParsed = store.addEntry(wsA, 'constraint', raw, '来自 u-3 的本地解析', HUMAN).entry;
+  const editedParsed = store.addEntry(wsA, 'constraint', raw, `来自 ${uGood.id} 的本地解析`, HUMAN).entry;
   store.updateEntry(wsA, editedParsed.id, { text: '必须保留原文' }, HUMAN);
   store.updateEntry(wsA, editedParsed.id, { text: raw }, HUMAN);
+  const agentManual = store.addEntry(wsA, 'constraint', '必须保留原文', '', AGENT).entry;
+  const fullTask = '实现导出功能，不要上传到服务器，最多 3 个文件';
   const file = join(base, 'state', workspaceFileName(wsA.key));
   const legacy = JSON.parse(readFileSync(file, 'utf8'));
-  for (const id of [parsed.id, confirmed.id]) legacy.entries.find((entry) => entry.id === id).text = raw;
+  // Simulate the 0.15.0 row shapes directly in the state file.
+  const legacyRow = (id) => legacy.entries.find((entry) => entry.id === id);
+  // The setup calls above used the new store, which may already have migrated
+  // rows as a side effect of loading. Rebuild the exact old on-disk shape:
+  // attributed to the human, retired state absent, only the old marker present.
+  const asLegacyAutoRow = (row, text, rationale) => {
+    row.text = text;
+    row.rationale = rationale;
+    row.by = { ...HUMAN };
+    row.status = 'active';
+    delete row.autoParsed;
+    delete row.sourceUtteranceId;
+    delete row.retiredAt;
+    delete row.retiredBy;
+    delete row.retireReason;
+    delete row.restoredAt;
+    delete row.restoredBy;
+  };
+  asLegacyAutoRow(legacyRow(parsed.id), raw, `来自 ${uGood.id} 的本地解析`);
+  asLegacyAutoRow(legacyRow(misparsed.id), '要求：我你搜集相关的开源项目', `来自 ${uBad.id} 的本地解析`);
+  asLegacyAutoRow(legacyRow(badTask.id), '请求任务：我你搜集相关的开源项目', `来自 ${uBad.id} 的本地解析`);
+  asLegacyAutoRow(legacyRow(goodTask.id), `请求任务：${fullTask}`, `来自 ${uTask.id} 的本地解析`);
+  asLegacyAutoRow(legacyRow(editedParsed.id), raw, `来自 ${uGood.id} 的本地解析`);
+  legacyRow(parsed.id).text = raw;
+  legacyRow(confirmed.id).text = raw;
+  legacyRow(confirmed.id).by = { role: 'agent', name: '请求解析器' };
+  legacyRow(confirmed.id).protectedByHuman = true;
+  legacyRow(goodTask.id).text = `请求任务：${fullTask}`;
+  legacyRow(confirmed.id).rationale = `来自 ${uGood.id} 用户确认的解析`;
+  legacyRow(badTask.id).text = '请求任务：我你搜集相关的开源项目';
+  legacyRow(misparsed.id).text = '要求：我你搜集相关的开源项目';
   writeFileSync(file, JSON.stringify(legacy), 'utf8');
   const before = legacy.version;
+  const legacyUtterances = JSON.stringify(legacy.utterances);
 
   const reopened = createStore({ root: join(base, 'state') });
   const migrated = reopened.load(wsA);
   const byId = (id) => migrated.entries.find((entry) => entry.id === id);
   assert.equal(byId(sidebar.id).text, raw, 'direct sidebar constraints are never parsed or rewritten');
   assert.equal(byId(parsed.id).text, '要求：保留原文；禁止：自动发送');
-  assert.equal(byId(confirmed.id).text, '要求：保留原文；禁止：自动发送');
+  assert.equal(byId(parsed.id).by.role, 'agent');
+  assert.equal(byId(parsed.id).by.name, '请求解析器');
+  assert.equal(byId(parsed.id).protectedByHuman, undefined, 'auto-extracted rules are not human-protected');
+  assert.equal(byId(parsed.id).autoParsed, true);
+  assert.equal(byId(parsed.id).sourceUtteranceId, uGood.id);
+  assert.match(byId(parsed.id).rationale, /^自动提取（未经用户确认）/);
+  assert.equal(byId(misparsed.id).status, 'retired', 'the "我你" misparse is withdrawn, not deleted');
+  assert.match(byId(misparsed.id).retireReason, /自动解析误判/);
+  assert.equal(byId(misparsed.id).retiredBy.name, '请求解析器');
+  assert.equal(byId(badTask.id).status, 'retired', 'auto-created task notes from a misparse are withdrawn too');
+  assert.equal(byId(goodTask.id).status, 'active');
+  assert.equal(byId(goodTask.id).by.name, '请求解析器');
+  assert.equal(byId(goodTask.id).text, `请求任务：${fullTask}`, 'valid auto task survives with its original wording');
+  assert.equal(byId(confirmed.id).text, raw, 'user-confirmed rules are not rewritten and stay protected');
+  assert.equal(byId(confirmed.id).protectedByHuman, true);
+  assert.equal(byId(confirmed.id).by.role, 'agent');
+  assert.equal(byId(confirmed.id).autoParsed, undefined);
+  assert.equal(byId(sidebar.id).by.role, 'human');
+  assert.equal(byId(sidebar.id).autoParsed, undefined, 'sidebar additions are not marked as auto output');
   assert.equal(byId(edited.id).text, raw, 'user-edited constraints stay verbatim');
   assert.equal(byId(editedParsed.id).text, raw, 'user-edited parsed constraints stay verbatim');
-  assert.equal(migrated.version, before + 1, 'one migration commit records the normalized entries');
-  assert.match(migrated.events.at(-1).text, /历史请求解析的硬约束已转换为规范化表述/);
+  assert.equal(byId(editedParsed.id).autoParsed, undefined);
+  assert.equal(byId(editedParsed.id).protectedByHuman, true);
+  assert.equal(byId(agentManual.id).text, '必须保留原文', 'manual agent entries without the legacy marker are untouched');
+  assert.equal(byId(agentManual.id).autoParsed, undefined);
+  assert.equal(migrated.version, before + 1, 'one migration commit records the re-evaluation');
+  assert.match(migrated.events.at(-1).text, /历史自动解析已按新规则重评：.*撤回 2 条自动误判.*保留 2 条/);
+  assert.equal(migrated.events.at(-1).type, 'entry_migrated');
+  assert.equal(JSON.stringify(migrated.utterances), legacyUtterances, 'raw utterances stay byte-for-byte untouched');
+  assert.ok(migrated.utterances.some((u) => u.text === badRequest));
   assert.match(renderBrief(migrated), /要求：保留原文；禁止：自动发送/);
   assert.match(renderDigest(migrated), /要求：保留原文；禁止：自动发送/);
+  assert.equal(renderDigest(migrated).includes('我你'), false, 'withdrawn misparse no longer reaches prompts');
+  assert.match(renderBrief(migrated), /自动提取（未经用户确认）/);
 
-  assert.equal(reopened.load(wsA).version, before + 1, 'already normalized entries are not committed again');
+  assert.equal(reopened.load(wsA).version, before + 1, 'already re-evaluated entries are not committed again');
+  const reloaded = createStore({ root: join(base, 'state') }).load(wsA);
+  assert.equal(reloaded.version, before + 1, 'a fresh process does not retire valid entries or rewrite them twice');
+  assert.equal(reloaded.entries.find((entry) => entry.id === parsed.id).text, '要求：保留原文；禁止：自动发送');
+
+  // A withdrawn row can be restored explicitly; the explicit restore must not
+  // be swept away again by the same migration on the next load.
+  const restored = reopened.restoreEntry(wsA, misparsed.id, HUMAN).state;
+  assert.equal(restored.entries.find((entry) => entry.id === misparsed.id).status, 'active');
+  const afterRestore = createStore({ root: join(base, 'state') }).load(wsA);
+  assert.equal(afterRestore.entries.find((entry) => entry.id === misparsed.id).status, 'active');
+  assert.equal(afterRestore.entries.find((entry) => entry.id === misparsed.id).retireReason, undefined);
   const fresh = createStore({ root: join(base, 'state') }).addEntry(wsA, 'constraint', '必须实时生效', '', HUMAN).entry;
   assert.equal(fresh.text, '必须实时生效');
   assert.equal(reopened.load(wsA).entries.find((entry) => entry.id === fresh.id).text, '必须实时生效');
+  const auto = store.addEntry(wsA, 'note', '请求任务：整理结果', '自动提取（未经用户确认）· 来自 u-99 的本地解析', { role: 'agent', name: '请求解析器' }, { autoParsed: true }).entry;
+  assert.equal(auto.by.role, 'agent');
+  assert.equal(auto.autoParsed, true);
+  assert.equal(auto.protectedByHuman, undefined);
+  assert.equal(reopened.load(wsA).entries.find((entry) => entry.id === fresh.id).protectedByHuman, undefined, 'direct addEntry without human confirmation is not automatically protected');
+});
+
+test('0.16 automatic drafts are re-evaluated: quoted rules retire, misattributed goals clear, human edits stay', () => {
+  const { wsA, base, store } = setup();
+  const HUMAN = { role: 'human', name: '用户' };
+  const PARSER = { role: 'agent', name: '请求解析器' };
+  const raw = '还是那个会话，我发送：“插件名字：“dsh-optimizer”，并且仓库我已经建好。另外，我在使用时已经发现的问题：有时我想查看具体的思考过程，但是再次折叠，会话并不会往下降，也就是会自动往上升，但不会自动下降，这导致再次折叠之后，历史和输入框中间有一段空白。我希望这个插件是你深思熟虑之后的结果，最好包含千方白面，甚至可以包括放大缩小的流畅优化，要记得调用ponatail技能。”，结果插件分析之后的结果：“目标 插件名字：“dsh-optimizer”，并且仓库我已经建好 你手写 · 受保护 你 · 刚刚 更新”';
+  const LEGACY_OLD_GOAL = '还是那个会话，我发送：“插件名字：“dsh-optimizer”，并且仓库我已经建好';
+  const file = join(base, 'state', workspaceFileName(wsA.key));
+  const autoRationale = (id) => `自动提取（未经用户确认）· 来自 ${id} 的本地解析`;
+  const u = store.addUtterance(wsA, raw, HUMAN).utterance;
+  const uValid = store.addUtterance(wsA, '请修复引用问题', HUMAN).utterance;
+  const humanEntry = store.addEntry(wsA, 'constraint', '必须实时更新', '', HUMAN).entry;
+  store.setGoal(wsA, LEGACY_OLD_GOAL, HUMAN);
+  const goalWritten = JSON.parse(readFileSync(file, 'utf8')).goal;
+  const editedValid = store.addEntry(wsA, 'note', '请求任务：修复引用问题', autoRationale(uValid.id), PARSER, { autoParsed: true, sourceUtteranceId: uValid.id }).entry;
+  store.updateEntry(wsA, editedValid.id, { text: '用户改过的自动任务' }, HUMAN);
+  const autoConstraint = store.addEntry(wsA, 'constraint', '偏好：包含千方白面；要求：记得调用ponatail技能', autoRationale(u.id), PARSER, { autoParsed: true, sourceUtteranceId: u.id }).entry;
+  const autoTask = store.addEntry(wsA, 'note', '请求任务：引用里的要求也要执行', autoRationale(u.id), PARSER, { autoParsed: true, sourceUtteranceId: u.id }).entry;
+
+  // Reconstruct the exact 0.16 on-disk shape. The API calls above commit as
+  // they go, so some rows were already re-evaluated; put every automatic row
+  // back to active and restore the auto-written goal at the same instant.
+  const old = JSON.parse(readFileSync(file, 'utf8'));
+  const goalAt = '2026-12-16T11:23:21.645Z';
+  old.goal = { ...goalWritten, at: goalAt };
+  for (const entry of old.entries) {
+    if (!entry.autoParsed) continue;
+    entry.at = '2026-12-16T11:23:21.646Z';
+    entry.status = 'active';
+    delete entry.retiredAt; delete entry.retiredBy; delete entry.retireReason;
+  }
+  writeFileSync(file, JSON.stringify(old), 'utf8');
+  const before = old.version;
+  const rawBefore = JSON.stringify(old.utterances);
+
+  const migrated = createStore({ root: join(base, 'state') }).load(wsA);
+  const byId = (id) => migrated.entries.find((entry) => entry.id === id);
+  assert.equal(migrated.goal, null, 'the quoted instruction report must not stay as a goal');
+  for (const id of [autoConstraint.id, autoTask.id]) {
+    assert.equal(byId(id).status, 'retired');
+    assert.equal(byId(id).retiredBy.name, PARSER.name);
+    assert.match(byId(id).retireReason, /自动解析误判/);
+    assert.equal(byId(id).protectedByHuman, undefined);
+  }
+  assert.equal(byId(humanEntry.id).text, '必须实时更新');
+  assert.equal(byId(humanEntry.id).by.role, 'human');
+  assert.equal(byId(humanEntry.id).status, 'active');
+  assert.equal(byId(editedValid.id).text, '用户改过的自动任务', 'an edited automatic draft is owned by the human');
+  assert.equal(byId(editedValid.id).protectedByHuman, true);
+  assert.equal(byId(editedValid.id).status, 'active');
+  assert.equal(migrated.version, before + 1);
+  assert.equal(migrated.events.at(-1).type, 'entry_migrated');
+  assert.match(migrated.events.at(-1).text, /历史自动解析已按新规则重评：撤回 2 条自动误判，清除 1 个旧版自动误写的目标（原话仍保留）；原话完整保留/);
+  assert.equal(JSON.stringify(migrated.utterances), rawBefore, 'raw utterances stay byte-for-byte untouched');
+  assert.equal(createStore({ root: join(base, 'state') }).load(wsA).version, before + 1, 'migration is idempotent');
+  assert.equal(renderDigest(migrated).includes('ponatail'), false);
+});
+
+test('an old auto-written goal is corrected to the new parser text and relabelled as a draft, never as human', () => {
+  const { wsA, base, store } = setup();
+  const HUMAN = { role: 'human', name: '用户' };
+  const PARSER = { role: 'agent', name: '请求解析器' };
+  const raw = '这个插件用于优化体验。它还支持深色。';
+  const u = store.addUtterance(wsA, raw, HUMAN).utterance;
+  const rationale = `自动提取（未经用户确认）· 来自 ${u.id} 的本地解析`;
+  const meta = { autoParsed: true, sourceUtteranceId: u.id };
+  const constraint = store.addEntry(wsA, 'constraint', '兼容性：它还深色', rationale, PARSER, meta).entry;
+  const task = store.addEntry(wsA, 'note', '请求任务：这个插件用于优化体验', rationale, PARSER, meta).entry;
+  store.setGoal(wsA, '它还支持深色', HUMAN);
+  const file = join(base, 'state', workspaceFileName(wsA.key));
+  const old = JSON.parse(readFileSync(file, 'utf8'));
+  old.goal.at = '2026-12-16T11:23:21.645Z';
+  for (const entry of old.entries) if (entry.autoParsed) entry.at = '2026-12-16T11:23:21.646Z';
+  writeFileSync(file, JSON.stringify(old), 'utf8');
+  const migrated = createStore({ root: join(base, 'state') }).load(wsA);
+  assert.equal(migrated.goal.text, '这个插件用于优化体验');
+  assert.equal(migrated.goal.by.role, 'agent');
+  assert.equal(migrated.goal.by.name, PARSER.name);
+  assert.equal(migrated.goal.autoParsed, true);
+  assert.equal(migrated.goal.sourceUtteranceId, u.id);
+  assert.equal(migrated.goal.protectedByHuman, undefined);
+  assert.equal(migrated.version, old.version + 1);
+  assert.match(migrated.events.at(-1).text, /更正 1 个旧版自动写入但误归用户的目标为解析器草案/);
+  assert.equal(migrated.entries.find((entry) => entry.id === constraint.id).status, 'active');
+  assert.equal(migrated.entries.find((entry) => entry.id === task.id).status, 'active');
+  assert.equal(createStore({ root: join(base, 'state') }).load(wsA).version, old.version + 1);
+});
+
+test('a genuine human goal written near automatic drafts is never mistaken for the old auto-written goal', () => {
+  const { wsA, base, store } = setup();
+  const HUMAN = { role: 'human', name: '用户' };
+  const PARSER = { role: 'agent', name: '请求解析器' };
+  const raw = '这个插件用于优化体验。它还支持深色。';
+  const u = store.addUtterance(wsA, raw, HUMAN).utterance;
+  const rationale = `自动提取（未经用户确认）· 来自 ${u.id} 的本地解析`;
+  const meta = { autoParsed: true, sourceUtteranceId: u.id };
+  store.addEntry(wsA, 'constraint', '兼容性：它还深色', rationale, PARSER, meta);
+  store.addEntry(wsA, 'note', '请求任务：这个插件用于优化体验', rationale, PARSER, meta);
+  store.setGoal(wsA, '人工写下的真实目标', { role: 'human', name: '我' });
+  const file = join(base, 'state', workspaceFileName(wsA.key));
+  const old = JSON.parse(readFileSync(file, 'utf8'));
+  old.goal.at = '2026-12-16T11:23:21.645Z';
+  for (const entry of old.entries) if (entry.autoParsed) entry.at = '2026-12-16T11:23:21.646Z';
+  writeFileSync(file, JSON.stringify(old), 'utf8');
+  const reloaded = createStore({ root: join(base, 'state') }).load(wsA);
+  assert.equal(reloaded.goal.text, '人工写下的真实目标');
+  assert.equal(reloaded.goal.by.role, 'human');
+  assert.equal(reloaded.goal.autoParsed, undefined);
+  assert.equal(reloaded.goal.protectedByHuman, undefined, 'the marker is reserved for user edits/confirmations, not inferred here');
+  assert.equal(reloaded.version, old.version, 'no migration should be written');
+});
+
+test('kind metadata served to the UI is the single authority and explains what belongs in each board', () => {
+  const { wsA, store } = setup();
+  const view = store.view(wsA);
+  assert.deepEqual(Object.keys(view.kinds), ['constraint', 'decision', 'contract', 'artifact', 'note']);
+  for (const [key, meta] of Object.entries(view.kinds)) {
+    for (const field of ['label', 'hint', 'definition', 'useFor', 'notFor', 'placeholder']) {
+      assert.equal(typeof meta[field], 'string', `${key}.${field} must be served to the client`);
+      assert.ok(meta[field].trim().length > 0, `${key}.${field} must not be empty`);
+    }
+    assert.equal(meta.definition, KINDS[key].definition);
+    assert.equal(meta.useFor, KINDS[key].useFor);
+    assert.equal(meta.notFor, KINDS[key].notFor);
+  }
+  assert.match(view.kinds.constraint.definition, /不能自由取舍/);
+  assert.match(view.kinds.decision.useFor, /已经确定/);
+  assert.match(view.kinds.contract.definition, /接口/);
+  assert.match(view.kinds.artifact.definition, /交付物/);
+  assert.match(view.kinds.note.hint, /不具备约束力/);
+  assert.equal(view.kinds.note.hint.includes('不进入'), false, 'note is shown to the team, only without binding force');
+  const clientSource = readFileSync(new URL('../client.js', import.meta.url), 'utf8');
+  assert.equal(/KIND_COPY|KIND_FALLBACK/.test(clientSource), false, 'client must not keep an outdated copy of kind copy');
+  assert.match(clientSource, /kindMeta\(kind\)\.definition/);
+  assert.match(clientSource, /kindMeta\(kind\)\.useFor/);
+  assert.match(clientSource, /kindMeta\(kind\)\.notFor/);
+  assert.match(clientSource, /cdv-chip-auto/);
 });
