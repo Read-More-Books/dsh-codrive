@@ -31,13 +31,16 @@ import {
 } from './lib/coordinator.js';
 import { explainLanes, orderedLanes } from './lib/queue.js';
 import { analyzeRequest } from './lib/intake.js';
+import { createInputReviews, requestInputReview } from './lib/input-review.js';
 import {
   createJournal, currentSpec, diffSpecs, renderDiff, renderSpec,
   searchHistory,
 } from './lib/journal.js';
 import { createPrefs, EVENT_LIMITS } from './lib/prefs.js';
 import { translateText } from './lib/translate.js';
-import { createUpdateChecker, UPDATE_INTERVAL_MS } from './lib/update.js';
+import {
+  createUpdateChecker, createUpdateScheduler, UPDATE_CHECK_MINUTES, UPDATE_CHECK_OPTIONS,
+} from './lib/update.js';
 
 export const name = 'dsh-codrive';
 export const inject = ['tools', 'systemPrompt', 'webServer'];
@@ -778,6 +781,8 @@ function settingsPayload(ctx, prefs, store, sessionId) {
     enabled: raw.enabled === true,
     eventLimit: raw.eventLimit,
     eventLimits: [...EVENT_LIMITS],
+    updateCheckMinutes: raw.updateCheckMinutes,
+    updateCheckOptions: UPDATE_CHECK_OPTIONS.map((option) => ({ ...option })),
     paused: isSessionPaused(ctx, sessionId),
     updatedAt: raw.updatedAt || null,
     workspace: report,
@@ -785,14 +790,54 @@ function settingsPayload(ctx, prefs, store, sessionId) {
   };
 }
 
-async function rpc(ctx, prefs, store, journal, method, body) {
+async function modelReviewFor(ctx, raw, sessionId) {
+  try {
+    const review = await requestInputReview({
+      llm: service(ctx, 'llm'),
+      selection: service(ctx, 'agentDefaultModel')?.currentSelection?.(),
+      raw,
+      sessionId: sessionId || 'codrive-input-review',
+    });
+    return { review };
+  } catch (error) {
+    const code = error && typeof error.code === 'string' ? error.code : 'MODEL_FAILED';
+    const reason = error instanceof Error ? error.message : String(error);
+    logWarn(ctx, '[codrive] 模型输入校订不可用，按原文继续:', reason);
+    const readable = code === 'MODEL_UNAVAILABLE' ? '当前没有可用的对话模型或模型选择'
+      : code === 'MODEL_TIMEOUT' ? '模型校订超时'
+      : code === 'QUOTE_MUTATED' ? '模型试图修改引用内容，已拒绝'
+      : `模型校订失败（${reason.slice(0, 120)}）`;
+    return {
+      review: {
+        raw,
+        corrected: raw,
+        corrections: [],
+        ambiguity: null,
+        confidence: 'low',
+        needsChoice: false,
+        summary: '模型校订暂时不可用，已按原文继续。',
+        status: 'unavailable',
+        error: readable,
+        errorCode: code,
+        quotes: analyzeRequest(raw).quotes,
+      },
+    };
+  }
+}
+
+async function rpc(ctx, prefs, store, journal, method, body, onUpdateIntervalChange, reviews) {
   if (method === 'settings') return { settings: settingsPayload(ctx, prefs, store, body.sessionId) };
   if (method === 'set_settings') {
     if (body.enabled !== undefined && typeof body.enabled !== 'boolean') throw new CoDriveError('INVALID_FIELD', 'enabled 必须是布尔值');
     if (body.eventLimit !== undefined && !EVENT_LIMITS.includes(Number(body.eventLimit))) throw new CoDriveError('INVALID_FIELD', `最近动态条数只能从 ${EVENT_LIMITS.join(' / ')} 中选择`);
-    if (body.enabled === undefined && body.eventLimit === undefined) throw new CoDriveError('INVALID_FIELD', 'enabled 或 eventLimit 至少提供一个');
+    if (body.updateCheckMinutes !== undefined && !UPDATE_CHECK_MINUTES.includes(Number(body.updateCheckMinutes))) throw new CoDriveError('INVALID_FIELD', `自动检查更新间隔只能从 ${UPDATE_CHECK_MINUTES.join(' / ')} 分钟中选择`);
+    if (body.enabled === undefined && body.eventLimit === undefined && body.updateCheckMinutes === undefined) throw new CoDriveError('INVALID_FIELD', 'enabled、eventLimit 或 updateCheckMinutes 至少提供一个');
     if (body.enabled !== undefined) prefs.setEnabled(body.enabled);
     if (body.eventLimit !== undefined) prefs.setEventLimit(Number(body.eventLimit));
+    if (body.updateCheckMinutes !== undefined) {
+      prefs.setUpdateCheckMinutes(Number(body.updateCheckMinutes));
+      if (typeof onUpdateIntervalChange === 'function') onUpdateIntervalChange(Number(body.updateCheckMinutes));
+    }
     return { settings: settingsPayload(ctx, prefs, store, body.sessionId) };
   }
   const workspace = workspaceForSession(ctx, body.sessionId);
@@ -819,6 +864,7 @@ async function rpc(ctx, prefs, store, journal, method, body) {
       state: {
         ...state, laneQueue: laneQueueFor(ctx, state),
         eventLimit: prefs.eventLimit,
+        inputReviews: reviews ? reviews.list(workspace) : [],
         // The untruncated append-only journal is the sole source for what the
         // human actually said and for design versions shown to the user.
         utterances: c.raw,
@@ -940,15 +986,87 @@ async function rpc(ctx, prefs, store, journal, method, body) {
     }
     case 'intake_analyze': {
       if (typeof body.text !== 'string' || !body.text.trim() || body.text.length > LIMITS.utterance) throw new CoDriveError('INVALID_FIELD', '原话不能为空且不能超过输入上限');
+      if (body.useModel === true) {
+        const original = body.text.trim();
+        const { review } = await modelReviewFor(ctx, original, body.sessionId);
+        const parsed = analyzeRequest(review.corrected);
+        return {
+          intake: {
+            ...parsed,
+            raw: original,
+            corrected: review.corrected,
+            corrections: review.corrections,
+            ambiguity: review.ambiguity,
+            confidence: review.confidence,
+            needsChoice: review.needsChoice,
+            modelError: review.error || null,
+            analysis: review.error
+              ? '模型校订暂不可用，以下为本地规则预解析草案；原文未改动，确认前不会发送。'
+              : '已用当前对话模型校订并做本地解析。这是可编辑草案；尚未发送给主会话，也尚未改动任务。请检查后再确认。',
+          },
+          review: { ...review, quotedOnly: Array.isArray(review.quotes) && review.quotes.length > 0 },
+          routed: false,
+          persisted: false,
+        };
+      }
       return { intake: analyzeRequest(body.text), routed: false, persisted: false };
     }
-    case 'intake_record': {
-      // Native Enter is allowed to continue to DSH normally, so the human
-      // bubble shows the user's own words. This records the plugin-side
-      // analysis without sending a second wrapped message to the model.
+    case 'intake_prepare': {
       if (typeof body.raw !== 'string' || !body.raw.trim() || body.raw.length > LIMITS.utterance) throw new CoDriveError('INVALID_FIELD', '原话不能为空且不能超过输入上限');
       const original = body.raw.trim();
-      const parsed = analyzeRequest(original);
+      const { review } = await modelReviewFor(ctx, original, body.sessionId);
+      const parsed = analyzeRequest(review.corrected);
+      const stored = reviews
+        ? reviews.add(workspace, { ...review, sessionId: body.sessionId, quotes: parsed.quotes })
+        : { ...review, id: 'ir-preview', createdAt: new Date().toISOString(), sessionId: body.sessionId, quotes: parsed.quotes };
+      return {
+        ...persisted(),
+        review: stored,
+        corrected: stored.corrected,
+        needsChoice: stored.needsChoice === true,
+        intake: {
+          ...parsed,
+          raw: original,
+          corrected: stored.corrected,
+          corrections: stored.corrections,
+          ambiguity: stored.ambiguity,
+          confidence: stored.confidence,
+          needsChoice: stored.needsChoice === true,
+          modelError: stored.error || null,
+        },
+      };
+    }
+    case 'intake_review_decide': {
+      const id = typeof body.id === 'string' ? body.id.trim() : '';
+      const item = reviews && id ? reviews.get(workspace, id) : null;
+      if (!item) throw new CoDriveError('NOT_FOUND', '找不到这条输入审核记录');
+      if (!item.ambiguity || !Array.isArray(item.ambiguity.options)) throw new CoDriveError('INVALID_FIELD', '这条审核没有可选择的歧义');
+      const index = Number(body.option);
+      if (!Number.isInteger(index) || index < 0 || index >= item.ambiguity.options.length) throw new CoDriveError('INVALID_FIELD', '请选择审核里提供的选项');
+      if (item.status === 'needs_choice') throw new CoDriveError('INVALID_FIELD', '这条审校还未发送：请直接选择发送修正稿或原文，或暂不发送');
+      const option = item.ambiguity.options[index];
+      const clarification = `【共驾台 · 输入歧义澄清】用户对刚才消息（审核 ${item.id}）里的歧义作出决定：${item.ambiguity.question}\n用户选择：${option.label}${option.description ? `（${option.description}）` : ''}\n请按这个解释继续；不要把它当成一条新的独立需求，也不要重做已完成且不受影响的工作。`;
+      const delivery = await deliverAnswer(ctx, body.sessionId, clarification, { kind: 'codrive-input-clarify', summary: `共驾台输入歧义澄清 ${item.id}` });
+      if (!delivery.delivered) throw new CoDriveError('DELIVERY_FAILED', `你的选择已记下，但暂未送达主会话${delivery.error ? `（${delivery.error}）` : ''}；请稍后重试。`);
+      reviews.update(workspace, id, { status: 'resolved', decision: { option: index, label: option.label, at: new Date().toISOString() } });
+      return { ...persisted(), delivered: true, decision: { option: index, label: option.label } };
+    }
+    case 'intake_review_dismiss': {
+      const id = typeof body.id === 'string' ? body.id.trim() : '';
+      const item = reviews && id ? reviews.get(workspace, id) : null;
+      if (!item) throw new CoDriveError('NOT_FOUND', '找不到这条输入审核记录');
+      reviews.update(workspace, id, { status: 'dismissed', dismissedAt: new Date().toISOString() });
+      return persisted();
+    }
+    case 'intake_record': {
+      // Called after the native composer accepted the human's message (raw or
+      // model-corrected). It records the preflight result and refreshes the
+      // local draft without sending a second wrapped message to the model.
+      if (typeof body.raw !== 'string' || !body.raw.trim() || body.raw.length > LIMITS.utterance) throw new CoDriveError('INVALID_FIELD', '原话不能为空且不能超过输入上限');
+      const original = body.raw.trim();
+      const requestedCorrection = typeof body.corrected === 'string' ? body.corrected.trim() : '';
+      const corrected = requestedCorrection && requestedCorrection.length <= LIMITS.utterance ? requestedCorrection : original;
+      const parsed = analyzeRequest(corrected);
       const goal = typeof body.goal === 'string' ? body.goal.trim() : parsed.goal;
       if (goal.length > LIMITS.goal) throw new CoDriveError('INVALID_FIELD', '目标过长');
       const edits = (value, fallback) => {
@@ -982,7 +1100,20 @@ async function rpc(ctx, prefs, store, journal, method, body) {
         for (const text of tasks) store.addEntry(workspace, 'note', `请求任务：${text}`, autoParseRationale(utterance.id), REQUEST_PARSER, autoMeta);
       }
       try { store.addUtterance(workspace, original, { role: 'human', name: '用户', sessionId: body.sessionId }); } catch (error) { logWarn(ctx, '[codrive] mirror utterance:', errText(error)); }
-      return { ...persisted(), utteranceId: utterance.id, recorded: true, routed: false, intake: { ...parsed, goal, constraints, tasks } };
+      if (reviews && typeof body.reviewId === 'string' && body.reviewId) {
+        const existing = reviews.get(workspace, body.reviewId);
+        if (existing) {
+          const nextStatus = ['clean', 'notice', 'needs_choice', 'preview'].includes(existing.status) ? 'applied' : existing.status;
+          reviews.update(workspace, body.reviewId, { status: nextStatus, appliedAt: new Date().toISOString(), appliedText: corrected });
+        }
+      }
+      return {
+        ...persisted(),
+        utteranceId: utterance.id,
+        recorded: true,
+        routed: false,
+        intake: { ...parsed, raw: original, corrected, goal, constraints, tasks },
+      };
     }
     case 'intake_confirm': {
       if (typeof body.raw !== 'string' || !body.raw.trim() || body.raw.length > LIMITS.utterance) throw new CoDriveError('INVALID_FIELD', '原话不能为空且不能超过输入上限');
@@ -1080,7 +1211,7 @@ function sendJson(res, status, payload) {
   res.end(JSON.stringify(payload));
 }
 
-function makeHandler(ctx, prefs, store, journal, updates) {
+function makeHandler(ctx, prefs, store, journal, updates, onUpdateIntervalChange, reviews) {
   return async function handleCodrive(req, res) {
     try {
       if (req.method !== 'POST') {
@@ -1100,7 +1231,7 @@ function makeHandler(ctx, prefs, store, journal, updates) {
         sendJson(res, 200, { ok: true, update });
         return;
       }
-      const result = await rpc(ctx, prefs, store, journal, method, body);
+      const result = await rpc(ctx, prefs, store, journal, method, body, onUpdateIntervalChange, reviews);
       sendJson(res, 200, { ok: true, ...result });
     } catch (error) {
       if (error instanceof CoDriveError) {
@@ -1283,26 +1414,30 @@ export function apply(ctx, config = {}) {
     ...(configRoot ? { root: configRoot } : {}),
   });
   const prefs = createPrefs(configRoot ? { root: configRoot } : {});
+  const reviews = createInputReviews(configRoot ? { root: configRoot } : {});
   PREFS.set(ctx, prefs);
-  const autoCheckIntervalMs = Number.isFinite(config.updateAutoCheckIntervalMs) && config.updateAutoCheckIntervalMs > 0 ? config.updateAutoCheckIntervalMs : UPDATE_INTERVAL_MS;
+  // A positive config interval is kept as the initial test/embedding override.
+  // Otherwise the persisted user choice (six hours by default) owns the timer.
+  const configuredIntervalMs = Number.isFinite(config.updateAutoCheckIntervalMs) && config.updateAutoCheckIntervalMs > 0 ? config.updateAutoCheckIntervalMs : null;
+  let autoCheckIntervalMs = configuredIntervalMs ?? prefs.updateCheckMinutes * 60 * 1000;
   const updates = createUpdateChecker({ fetchImpl: config.updateFetch, intervalMs: autoCheckIntervalMs });
+  let updateScheduler = null;
+  const applyUpdateInterval = (minutes) => {
+    const nextMs = Number(minutes) * 60 * 1000;
+    autoCheckIntervalMs = updates.setIntervalMs(nextMs);
+    if (updateScheduler) updateScheduler.reschedule(nextMs);
+  };
   if (config.updateAutoCheck !== false) {
+    const delay = Number.isFinite(config.updateAutoCheckDelayMs) && config.updateAutoCheckDelayMs >= 0 ? config.updateAutoCheckDelayMs : 2500;
+    updateScheduler = createUpdateScheduler({
+      check: () => updates.check(),
+      intervalMs: autoCheckIntervalMs,
+      delayMs: delay,
+      onError: (error) => logWarn(ctx, '[codrive] 自动检查更新失败:', errText(error)),
+    });
     const startUpdateCheck = () => {
-      const delay = Number.isFinite(config.updateAutoCheckDelayMs) && config.updateAutoCheckDelayMs >= 0 ? config.updateAutoCheckDelayMs : 2500;
-      let timer;
-      let stopped = false;
-      const schedule = (ms) => {
-        timer = setTimeout(async () => {
-          await updates.check().catch((error) => logWarn(ctx, '[codrive] 自动检查更新失败:', errText(error)));
-          if (!stopped) schedule(autoCheckIntervalMs);
-        }, ms);
-        if (typeof timer.unref === 'function') timer.unref();
-      };
-      schedule(delay);
-      return () => {
-        stopped = true;
-        clearTimeout(timer);
-      };
+      updateScheduler.start();
+      return () => updateScheduler.stop();
     };
     if (typeof ctx.effect === 'function') ctx.effect(startUpdateCheck);
     else startUpdateCheck();
@@ -1743,7 +1878,7 @@ export function apply(ctx, config = {}) {
   }
 
   if (ctx.webServer?.register) {
-    const handler = makeHandler(ctx, prefs, store, journal, updates);
+    const handler = makeHandler(ctx, prefs, store, journal, updates, applyUpdateInterval, reviews);
     ctx.effect(() => ctx.webServer.register({ kind: 'prefix', path: '/codrive/api', handler }));
   } else {
     logWarn(ctx, '[codrive] webServer 不可用：只看简报工具时无妨，但界面面板不可用');

@@ -109,6 +109,73 @@ window.__ModuleLoader__.load({
       return data;
     }
 
+    // Both the sidebar and settings share this live update status. The server
+    // owns the check timer/cache; this hook only reflects its result and lets
+    // either surface request an immediate (forced) check.
+    const CDV_UPDATE_EVENT = 'codrive:update-status';
+    const CDV_UPDATE_POLL_MS = 20000;
+    const CDV_UPDATE_REPO = 'https://github.com/Read-More-Books/dsh-codrive';
+    function useUpdateStatus() {
+      const [update, setUpdate] = useState(null);
+      const [updateBusy, setUpdateBusy] = useState(false);
+      const aliveRef = useRef(true);
+      useEffect(() => {
+        aliveRef.current = true;
+        return () => { aliveRef.current = false; };
+      }, []);
+      const broadcast = (next) => {
+        if (aliveRef.current) setUpdate(next);
+        if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
+          window.dispatchEvent(new CustomEvent(CDV_UPDATE_EVENT, { detail: next }));
+        }
+      };
+      const checkUpdate = useCallback(async (force) => {
+        if (force) setUpdateBusy(true);
+        try {
+          const data = await call(LAST_SESSION.id || '', 'update_check', { force: force === true });
+          if (data && data.update) broadcast(data.update);
+        } catch (e) {
+          if (aliveRef.current) setUpdate((prev) => ({ ...(prev || {}), status: 'unavailable', error: (e && e.message) || String(e) }));
+        } finally {
+          if (force && aliveRef.current) setUpdateBusy(false);
+        }
+      }, []);
+      useEffect(() => {
+        checkUpdate(false);
+        const timer = setInterval(() => checkUpdate(false), CDV_UPDATE_POLL_MS);
+        const onBroadcast = (event) => {
+          const next = event && event.detail;
+          if (next && typeof next === 'object' && aliveRef.current) setUpdate(next);
+        };
+        window.addEventListener(CDV_UPDATE_EVENT, onBroadcast);
+        return () => {
+          clearInterval(timer);
+          window.removeEventListener(CDV_UPDATE_EVENT, onBroadcast);
+        };
+      }, [checkUpdate]);
+      return { update, updateBusy, checkUpdate };
+    }
+    function UpdateNotice({ update, onCheck, busy, style }) {
+      if (!update || update.status !== 'available') return null;
+      const current = update.currentVersion || '';
+      const latest = update.latestVersion || '';
+      const href = update.releaseUrl || update.repoUrl || CDV_UPDATE_REPO;
+      return h('div', {
+        className: 'cdv-banner cdv-banner-warn cdv-update-banner',
+        role: 'status',
+        'aria-live': 'polite',
+        'data-testid': 'sidebar-update-available',
+        style: style || { margin: '10px 16px 0' },
+      },
+        h(Icon, { name: 'info', size: 13 }),
+        h('span', { className: 'cdv-grow' }, `发现共驾台新版本 v${latest}（当前 v${current}）。建议前往 GitHub 查看新版并更新。`),
+        h('span', { className: 'cdv-update-actions' },
+          h('a', { href, target: '_blank', rel: 'noopener noreferrer', 'data-testid': 'sidebar-update-release' }, '查看新版'),
+          h('button', { type: 'button', 'data-testid': 'sidebar-update-check', disabled: busy, onClick: () => onCheck(true) }, busy ? '检查中…' : '检查更新'),
+        ),
+      );
+    }
+
     // ───────────────────────────── Icons ─────────────────────────────
     function Wheel({ size = 14 }) {
       return h(
@@ -220,6 +287,10 @@ window.__ModuleLoader__.load({
 .cdv-banner-bad{color:var(--dsw-alias-state-error-primary,#dc2626);background:rgba(220,38,38,.09);}
 .cdv-banner-warn{color:var(--dsw-alias-state-warn-primary,#b45309);background:rgba(217,119,6,.12);}
 .cdv-banner button{margin-left:auto;border:none;background:transparent;color:inherit;text-decoration:underline;cursor:pointer;font:inherit;padding:4px 6px;min-height:28px;flex-shrink:0;}
+.cdv-update-banner{flex-wrap:wrap;align-items:center;}
+.cdv-update-banner .cdv-update-actions{margin-left:auto;display:inline-flex;align-items:center;gap:8px;flex-wrap:wrap;}
+.cdv-update-banner .cdv-update-actions a{color:inherit;font-weight:650;text-decoration:underline;cursor:pointer;white-space:nowrap;min-height:26px;display:inline-flex;align-items:center;}
+.cdv-update-banner .cdv-update-actions button{margin-left:0;border:1px solid currentColor;border-radius:7px;padding:2px 8px;min-height:26px;text-decoration:none;}
 .cdv-alerts{display:flex;flex-direction:column;gap:6px;padding:10px 12px 0;}
 .cdv-card{border:1px solid var(--dsw-alias-border-l2,rgba(128,128,128,.24));border-radius:12px;padding:12px 13px;background:var(--dsw-alias-bg-base,#fafafa);}
 .cdv-eyebrow{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:12px;font-weight:600;color:var(--dsw-alias-label-tertiary,#8a94a3);letter-spacing:.03em;margin-bottom:6px;}
@@ -590,6 +661,24 @@ window.__ModuleLoader__.load({
 .cdv-intake-quotes-title{font-size:11.5px;line-height:1.5;color:var(--dsw-alias-label-secondary,#a5b4fc);margin-bottom:4px;}
 .cdv-intake-quote{margin:5px 0 0;padding:5px 8px;border-left:2px solid rgba(139,92,246,.6);white-space:pre-wrap;word-break:break-word;font-size:12px;line-height:1.55;color:var(--dsw-alias-label-secondary,#cbd5e1);max-height:160px;overflow:auto;}
 .cdv-intake .cdv-compose-actions{justify-content:flex-end;margin-top:4px;}
+.cdv-input-review{margin:0;border:1px solid rgba(96,165,250,.42);border-left:4px solid #60a5fa;border-radius:12px;padding:11px 12px;background:rgba(59,130,246,.075);display:flex;flex-direction:column;gap:7px;}
+.cdv-input-review[data-status="needs_choice"]{border-color:rgba(251,191,36,.5);border-left-color:#fbbf24;background:rgba(245,158,11,.08);}
+.cdv-input-review[data-status="unavailable"]{border-color:rgba(248,113,113,.45);border-left-color:#f87171;background:rgba(239,68,68,.07);}
+.cdv-input-review-title{display:flex;align-items:center;gap:7px;flex-wrap:wrap;font-size:12.5px;font-weight:650;}
+.cdv-review-tag{display:inline-block;border-radius:999px;padding:1px 7px;font-size:11px;background:rgba(96,165,250,.18);color:#93c5fd;}
+.cdv-review-tag[data-tone="warn"]{background:rgba(251,191,36,.18);color:#fcd34d;}
+.cdv-review-tag[data-tone="bad"]{background:rgba(248,113,113,.18);color:#fca5a5;}
+.cdv-review-line{font-size:12px;line-height:1.65;white-space:pre-wrap;word-break:break-word;}
+.cdv-review-diff{font-size:11.5px;line-height:1.7;color:var(--dsw-alias-label-secondary,#9fb0c7);}
+.cdv-review-diff del{color:#fca5a5;text-decoration:line-through;}.cdv-review-diff ins{color:#86efac;text-decoration:none;}
+.cdv-review-options{display:flex;flex-direction:column;gap:5px;}
+.cdv-review-option{text-align:left;border:1px solid rgba(148,163,184,.34);background:rgba(148,163,184,.08);color:inherit;border-radius:8px;padding:6px 9px;cursor:pointer;font:inherit;font-size:12px;line-height:1.55;}
+.cdv-review-option:hover:not(:disabled){border-color:#60a5fa;background:rgba(96,165,250,.12);}
+.cdv-review-option[data-recommended="true"]{border-color:rgba(96,165,250,.65);}
+.cdv-review-option:disabled{opacity:.55;cursor:default;}
+.cdv-review-option-desc{display:block;font-size:11px;opacity:.78;margin-top:2px;}
+.cdv-review-actions{display:flex;flex-wrap:wrap;gap:6px;align-items:center;}
+.cdv-review-small{font-size:11px;padding:4px 9px;}
 .cdv-fold-bar{display:flex;flex-wrap:wrap;gap:5px;padding:2px 0 3px;}
 .cdv-fold-chip{font-size:11px;padding:3px 8px;border-radius:999px;border:1px solid rgba(148,163,184,.35);}
 
@@ -1401,6 +1490,20 @@ window.__ModuleLoader__.load({
       const s = String(value || '');
       return s.length > max ? `${s.slice(0, max)}…（完整内容见共享简报或原会话）` : s;
     }
+    // Sidebar notices: a pending low-confidence decision, a model-unavailable
+    // warning, or an ambiguity attached to a message that was already sent.
+    // Pure typo notices are applied automatically and intentionally stay quiet.
+    function reviewNeedsAttention(review) {
+      if (!review || !review.id) return false;
+      if (['dismissed', 'superseded', 'clean', 'preview'].includes(review.status)) return false;
+      if (review.status === 'needs_choice' || review.status === 'unavailable' || review.status === 'notice') return true;
+      if (review.status === 'applied') {
+        if (review.ambiguity && !review.decision) return true;
+        const corrected = typeof review.corrected === 'string' && review.corrected !== review.raw;
+        return corrected || (Array.isArray(review.corrections) && review.corrections.length > 0);
+      }
+      return false;
+    }
 
     function FlowTab({ view, sessionId, busy, mutate, flash, setFlash, draft, setDraft, refresh, compact, onCompact }) {
       const [confirmPolicy, setConfirmPolicy] = useState(false);
@@ -1408,6 +1511,7 @@ window.__ModuleLoader__.load({
       const [intake, setIntakeState] = useState(() => getDraft(sessionId).intake || null);
       const setIntake = (next) => { setIntakeState(next); saveDraft(sessionId, { intake: next }); };
       const [intakeBusy, setIntakeBusy] = useState(false);
+      const [reviewBusy, setReviewBusy] = useState('');
       const [cost, setCost] = useState(null);
       const FOLD_KEY = `codrive.columns.v1:${sessionId}`;
       const [folds, setFolds] = useState(() => { try { return JSON.parse(window.localStorage.getItem(FOLD_KEY) || '{}') || {}; } catch { return {}; } });
@@ -1428,6 +1532,8 @@ window.__ModuleLoader__.load({
       const maxText = view.limits?.utterance || 4000;
       const lanes = Array.isArray(view.lanes) ? view.lanes : [];
       const utterances = Array.isArray(view.utterances) ? view.utterances : [];
+      const inputReviews = Array.isArray(view.inputReviews) ? view.inputReviews : [];
+      const attentionReviews = inputReviews.filter(reviewNeedsAttention);
       const statuses = view.laneStatuses || {};
       const laneQueue = view.laneQueue || { items: {}, capacities: {}, policy: view.queuePolicy?.lanes };
       const sortedLanes = lanes.slice().sort((a, b) => (Number.isInteger(a.priority) ? a.priority : 5) - (Number.isInteger(b.priority) ? b.priority : 5) || String(a.createdAt || '').localeCompare(String(b.createdAt || '')) || String(a.id).localeCompare(String(b.id), undefined, { numeric: true }));
@@ -1472,9 +1578,11 @@ window.__ModuleLoader__.load({
         if (!value || submitting || intakeBusy || !isMain) return;
         setIntakeBusy(true);
         try {
-          const data = await call(sessionId, 'intake_analyze', { text: value });
+          const data = await call(sessionId, 'intake_analyze', { text: value, useModel: true });
           setIntake(data.intake);
-          setFlash({ tone: 'info', text: '已生成可编辑的解析草案；尚未发送给主会话，也尚未改动任务。请检查并修改后再确认。' });
+          setFlash(data.intake.modelError
+            ? { tone: 'warn', text: `${data.intake.modelError}；已生成可编辑的本地解析草案，原文保留。` }
+            : { tone: 'info', text: '已用模型校订并生成可编辑的解析草案；尚未发送给主会话，也尚未改动任务。请检查并修改后再确认。' });
         } catch (error) {
           setFlash({ tone: 'bad', text: (error && error.message) || String(error) });
         } finally { setIntakeBusy(false); }
@@ -1483,7 +1591,9 @@ window.__ModuleLoader__.load({
         if (!intake || intakeBusy || submitting) return;
         setIntakeBusy(true);
         try {
-          const fields = { raw: intake.raw, goal: intake.goal, constraints: intake.constraints, tasks: intake.tasks };
+          const originalRaw = intake.raw;
+          const correctedText = typeof intake.corrected === 'string' && intake.corrected.trim() ? intake.corrected.trim() : originalRaw;
+          const fields = { raw: originalRaw, corrected: correctedText, goal: intake.goal, constraints: intake.constraints, tasks: intake.tasks };
           const row = syncFor(sessionId);
           const nativeActions = row.actions;
           if (nativeActions && typeof nativeActions.submit === 'function') {
@@ -1494,13 +1604,15 @@ window.__ModuleLoader__.load({
             // confirmed this draft, so these records become human-owned.
             const recorded = await mutate('intake_record', { ...fields, confirmed: true }, 'intake_record');
             if (!recorded) return;
-            toNative(sessionId, intake.raw);
+            toNative(sessionId, correctedText);
             nativeActions.submit();
             setIntake(null);
             saveDraft(sessionId, { sayText: '', intake: null });
             publishDraft(sessionId, '');
             toNative(sessionId, '');
-            setFlash({ tone: 'ok', text: '已保存确认后的目标、硬约束与任务草案，并把你的原话交回 DSH 原生提交。内部解析与路由不会显示为你的消息。' });
+            setFlash({ tone: 'ok', text: correctedText !== originalRaw
+              ? '已保存确认后的目标、硬约束与任务草案，并把模型校订稿交回 DSH 原生提交；原始原话仍保留在共驾台流水账。'
+              : '已保存确认后的目标、硬约束与任务草案，并把你的原话交回 DSH 原生提交。内部解析与路由不会显示为你的消息。' });
             return;
           }
           const data = await mutate('intake_confirm', fields, 'intake_confirm');
@@ -1510,6 +1622,61 @@ window.__ModuleLoader__.load({
             setFlash({ tone: data.delivered ? 'ok' : 'warn', text: data.delivered ? '已按你确认的草案保存目标、硬约束与任务索引，并把原话与草案内部送达唯一主会话。' : `草案已保存，但暂未送达主会话${data.deliveryError ? `（${data.deliveryError}）` : ''}。` });
           }
         } finally { setIntakeBusy(false); }
+      };
+
+      const dismissReview = async (review) => {
+        if (!review || reviewBusy) return;
+        setReviewBusy(review.id);
+        try {
+          const data = await mutate('intake_review_dismiss', { id: review.id }, 'intake_review');
+          if (data) {
+            setFlash({ tone: 'info', text: review.status === 'needs_choice'
+              ? '这次暂不发送；原文仍在输入框，可继续手动修改。'
+              : '已收起这条输入提示，不想再提醒的决断已跳过；消息本身不变。' });
+          }
+        } finally { setReviewBusy(''); }
+      };
+
+      const decideAmbiguity = async (review, optionIndex) => {
+        if (!review || !review.ambiguity || reviewBusy) return;
+        setReviewBusy(review.id);
+        try {
+          const data = await mutate('intake_review_decide', { id: review.id, option: optionIndex }, 'intake_review');
+          if (data && data.delivered) {
+            const option = review.ambiguity.options[optionIndex];
+            setFlash({ tone: 'ok', text: `已把你的选择（${option.label}）作为澄清送达主会话；先前的消息保持，不会重发原文。` });
+          }
+        } finally { setReviewBusy(''); }
+      };
+
+      const sendReviewChoice = async (review, chosenText, optionIndex) => {
+        if (!review || reviewBusy || intakeBusy) return;
+        const chosen = typeof chosenText === 'string' && chosenText.trim() ? chosenText.trim() : review.raw;
+        setReviewBusy(review.id);
+        try {
+          const nativeActions = syncFor(sessionId).actions;
+          if (!nativeActions || typeof nativeActions.submit !== 'function') {
+            setDraft(chosen);
+            setFlash({ tone: 'info', text: '已把选定文本放回输入框；这台宿主没有可用的原生提交入口，请手动发送或重新解析。' });
+            return;
+          }
+          const recorded = await mutate('intake_record', { raw: review.raw, corrected: chosen, reviewId: review.id }, 'intake_record');
+          if (!recorded) return;
+          toNative(sessionId, chosen);
+          nativeActions.submit();
+          try { toNative(sessionId, ''); } catch { /* host clears after submit */ }
+          if (Number.isInteger(optionIndex) && review.ambiguity && review.ambiguity.options[optionIndex]) {
+            const option = review.ambiguity.options[optionIndex];
+            const decided = await mutate('intake_review_decide', { id: review.id, option: optionIndex }, 'intake_review');
+            if (decided && decided.delivered) {
+              setFlash({ tone: 'ok', text: `已按选定理解发送并告知主会话：${option.label}。` });
+              return;
+            }
+          }
+          setFlash({ tone: 'ok', text: chosen !== review.raw
+            ? '已按模型修正稿提交你的消息；原始输入仍保留在共驾台流水账。'
+            : '已按原文提交你的消息；模型提示仍可在侧边栏决定。' });
+        } finally { setReviewBusy(''); }
       };
 
       const claimPrimary = async () => {
@@ -1533,6 +1700,57 @@ window.__ModuleLoader__.load({
         const money = (v) => `¥${(Number(v) || 0).toFixed(4)}`;
         const session = c.sessionCost == null ? '未匹配到本会话记录' : money(c.sessionCost);
         return `费用（真实账本，非估算）｜本会话 ${session} · 今日 ${money(c.todayCost)} · 今日调用 ${c.todayCalls || 0} 次`;
+      };
+
+      const renderInputReview = (review) => {
+        const corrections = Array.isArray(review.corrections) ? review.corrections : [];
+        const ambiguity = review.ambiguity && Array.isArray(review.ambiguity.options) && review.ambiguity.options.length ? review.ambiguity : null;
+        const pending = review.status === 'needs_choice';
+        const unavailable = review.status === 'unavailable';
+        const decided = review.decision;
+        const busyReview = Boolean(reviewBusy) || intakeBusy || submitting;
+        const tag = pending ? '需要你决定' : unavailable ? '模型校订不可用' : (ambiguity && !decided ? '请你确认理解' : '已自动校订');
+        const tone = pending || (ambiguity && !decided) ? 'warn' : (unavailable ? 'bad' : undefined);
+        return h('section', {
+          key: review.id, className: 'cdv-input-review', 'data-testid': 'input-review', 'data-status': review.status, 'aria-label': '输入校订审核',
+        },
+          h('div', { className: 'cdv-input-review-title' },
+            h('span', { className: 'cdv-review-tag', 'data-tone': tone }, tag),
+            review.summary && h('span', null, review.summary),
+            h('button', { type: 'button', className: 'cdv-btn cdv-btn-ghost cdv-review-small', style: { marginLeft: 'auto' }, disabled: busyReview, onClick: () => dismissReview(review), 'data-testid': 'input-review-dismiss' }, pending ? '暂不发送' : '收起'),
+          ),
+          unavailable && h('div', { className: 'cdv-review-line' }, `${review.error || '模型暂时没有返回。'} 这条消息未受阻断，已按原文继续发送。`),
+          corrections.length > 0 && h('div', { className: 'cdv-review-diff' },
+            '已校订：',
+            corrections.slice(0, 8).map((c, i) => h('span', { key: i }, i > 0 ? '；' : '', h('del', null, c.from || '∅'), ' → ', h('ins', null, c.to || '∅'))),
+          ),
+          corrections.length === 0 && !unavailable && review.corrected && review.corrected !== review.raw && h('div', { className: 'cdv-review-diff' },
+            '已校订：', h('del', null, review.raw), ' → ', h('ins', null, review.corrected),
+          ),
+          corrections.length === 0 && !unavailable && review.corrected === review.raw && h('div', { className: 'cdv-review-diff' }, '没有发现需要自动修改的错别字。'),
+          (Array.isArray(review.quotes) ? review.quotes.length : 0) > 0 && h('div', { className: 'cdv-review-line', style: { fontSize: '11px', opacity: 0.82 } },
+            `已保护 ${review.quotes.length} 段引用/原话：只作背景，不参与指令、约束或任务。`),
+          ambiguity && !decided && h(React.Fragment, null,
+            h('div', { className: 'cdv-review-line' },
+              h('b', null, '歧义 · '), ambiguity.question,
+              ambiguity.detail && h('div', { style: { opacity: 0.82, marginTop: '2px' } }, ambiguity.detail),
+            ),
+            h('div', { className: 'cdv-review-options' },
+              ambiguity.options.map((option, index) => h('button', {
+                key: index, type: 'button', className: 'cdv-review-option', disabled: busyReview,
+                'data-testid': `input-review-option-${index}`, 'data-recommended': ambiguity.recommended === index ? 'true' : undefined,
+                onClick: () => (pending ? sendReviewChoice(review, review.corrected || review.raw, index) : decideAmbiguity(review, index)),
+              }, `${ambiguity.recommended === index ? '推荐 · ' : ''}${option.label}`, option.description && h('span', { className: 'cdv-review-option-desc' }, option.description))),
+            ),
+          ),
+          decided && h('div', { className: 'cdv-review-line' }, `你已选择：${decided.label} · 已作为澄清告知主会话`),
+          pending && h('div', { className: 'cdv-review-actions' },
+            ambiguity && h('span', { className: 'cdv-hint' }, '选一个意思会按模型修正稿发送；若只想原样发送：'),
+            h('button', { type: 'button', className: 'cdv-btn cdv-btn-primary cdv-review-small', disabled: busyReview, 'data-testid': 'input-review-send-corrected', onClick: () => sendReviewChoice(review, review.corrected || review.raw) }, '按修正稿发送'),
+            review.corrected && review.corrected !== review.raw && h('button', { type: 'button', className: 'cdv-btn cdv-btn-ghost cdv-review-small', disabled: busyReview, 'data-testid': 'input-review-send-original', onClick: () => sendReviewChoice(review, review.raw) }, '按原文发送'),
+            h('span', { className: 'cdv-hint' }, '不选就不会发送；原文仍在输入框。'),
+          ),
+        );
       };
 
       return h(
@@ -1581,6 +1799,10 @@ window.__ModuleLoader__.load({
             h('button', { type: 'button', className: 'cdv-btn cdv-btn-primary', disabled: savingPolicy, onClick: () => setMode('auto', true), 'data-testid': 'policy-confirm-auto' }, savingPolicy ? '正在保存…' : '确认放宽，之后沿用'),
           ),
         ),
+        isMain && attentionReviews.length > 0 && h('section',
+          { 'aria-label': '输入校订与审核', 'data-testid': 'input-review-list', style: { display: 'flex', flexDirection: 'column', gap: '8px' } },
+          attentionReviews.map(renderInputReview),
+        ),
         h(
           'form',
           { className: 'cdv-card cdv-compose', noValidate: true, style: folds.compose ? { display: 'none' } : undefined, onSubmit: (e) => { e.preventDefault(); if (isMain) submit(); } },
@@ -1614,6 +1836,18 @@ window.__ModuleLoader__.load({
         intake && !folds.intake && h('section', { className: 'cdv-card cdv-intake', 'data-testid': 'intake-preview', 'aria-label': '可编辑请求解析草案' },
           h('div', { className: 'cdv-section-title' }, '请求解析草案 · 尚未发送，可修改'),
           h('div', { className: 'cdv-hint' }, intake.analysis),
+          ((Array.isArray(intake.corrections) && intake.corrections.length > 0) || (intake.corrected && intake.corrected !== intake.raw)) && h('div', { className: 'cdv-review-diff', 'data-testid': 'intake-corrections', style: { margin: '7px 0' } },
+            '模型校订：',
+            (Array.isArray(intake.corrections) && intake.corrections.length > 0
+              ? intake.corrections.slice(0, 8).map((c, i) => h('span', { key: i }, i > 0 ? '；' : '', h('del', null, c.from || '∅'), ' → ', h('ins', null, c.to || '∅')))
+              : h(React.Fragment, null, h('del', null, intake.raw), ' → ', h('ins', null, intake.corrected))),
+          ),
+          intake.ambiguity && h('div', { className: 'cdv-review-line', style: { margin: '7px 0' } },
+            h('b', null, intake.needsChoice ? '模型拿不准 · ' : '待你确认的理解 · '), intake.ambiguity.question,
+            intake.ambiguity.detail && h('div', { style: { opacity: 0.82 } }, intake.ambiguity.detail),
+            Array.isArray(intake.ambiguity.options) && intake.ambiguity.options.length > 0 && h('div', { style: { opacity: 0.9, marginTop: '3px' } },
+              '可选读法：', intake.ambiguity.options.map((o, i) => `${intake.ambiguity.recommended === i ? '推荐『' : '『'}${o.label}』`).join(' / ')),
+          ),
           (Array.isArray(intake.quotes) ? intake.quotes : []).length > 0 && h(
             'div',
             { className: 'cdv-intake-quotes', 'data-testid': 'intake-quotes', 'aria-label': '识别到的引用，仅供审阅' },
@@ -1890,6 +2124,7 @@ window.__ModuleLoader__.load({
       const info = typeof props.useTabInfo === 'function' ? props.useTabInfo() : null;
       const visible = !info || !info.tab || info.tab.visible !== false;
       const { view, error, refresh, busy, mutate, flash, setFlash } = useCodriveData(sessionId, visible, 4000);
+      const updateNotice = useUpdateStatus();
       const [tab, setTab] = useState(() => readTab(sessionId));
       const [compact, setCompactState] = useState(() => readStoredFlag(COMPACT_KEY));
       const setCompact = (next) => {
@@ -1982,6 +2217,7 @@ window.__ModuleLoader__.load({
           h('section', { className: 'cdv-page', 'data-visible': visible ? 'true' : 'false', 'data-enabled': 'false', 'aria-label': '共驾台' },
             h('header', { className: 'cdv-head' }, h('div', { className: 'cdv-logo' }, h(Wheel, { size: 20 })), h('div', { className: 'cdv-titles' }, h('div', { className: 'cdv-title' }, '共驾台'), h('div', { className: 'cdv-sub' }, '当前工作区 · 插件已停用')),
               h('button', { type: 'button', className: 'cdv-head-toggle', 'data-state': 'off', 'data-testid': 'sidebar-quick-toggle', disabled: quickBusy, onClick: () => toggleGlobal(true), title: '在全局重新启用共驾台' }, h(Icon, { name: 'retry', size: 12 }), quickBusy ? '正在启用…' : '开启共驾台')),
+            h(UpdateNotice, { update: updateNotice.update, onCheck: updateNotice.checkUpdate, busy: updateNotice.updateBusy }),
             h('div', { className: 'cdv-disabled', 'data-testid': 'plugin-disabled' },
               h('div', { className: 'cdv-disabled-icon' }, h(Icon, { name: 'pause', size: 22 })),
               h('div', { className: 'cdv-disabled-title' }, '共驾台当前未启用'),
@@ -1997,6 +2233,7 @@ window.__ModuleLoader__.load({
           h('section', { className: 'cdv-page', 'data-visible': visible ? 'true' : 'false', 'data-paused': 'true', 'aria-label': '共驾台' },
             h('header', { className: 'cdv-head' }, h('div', { className: 'cdv-logo' }, h(Wheel, { size: 20 })), h('div', { className: 'cdv-titles' }, h('div', { className: 'cdv-title' }, '共驾台'), h('div', { className: 'cdv-sub' }, '当前会话 · 已暂时关闭')),
               h('button', { type: 'button', className: 'cdv-head-toggle', 'data-state': 'paused', 'data-testid': 'sidebar-quick-toggle', disabled: quickBusy, onClick: () => toggleSession(false), title: '恢复当前会话的共驾台，保留已有配置与历史' }, h(Icon, { name: 'retry', size: 12 }), quickBusy ? '正在恢复…' : '恢复共驾台')),
+            h(UpdateNotice, { update: updateNotice.update, onCheck: updateNotice.checkUpdate, busy: updateNotice.updateBusy }),
             h('div', { className: 'cdv-disabled', 'data-testid': 'session-paused' },
               h('div', { className: 'cdv-disabled-icon' }, h(Icon, { name: 'pause', size: 22 })),
               h('div', { className: 'cdv-disabled-title' }, '当前会话已暂时关闭共驾台'),
@@ -2026,6 +2263,7 @@ window.__ModuleLoader__.load({
           ),
           view && h('button', { type: 'button', className: 'cdv-head-toggle', 'data-state': 'on', 'data-testid': 'sidebar-quick-toggle', disabled: quickBusy || busy === 'session_paused', onClick: () => toggleSession(true), title: '暂时关闭当前会话的共驾台；不改全局设置，点击即可恢复' }, h(Icon, { name: 'pause', size: 12 }), quickBusy ? '正在暂停…' : '暂时关闭'),
         ),
+        h(UpdateNotice, { update: updateNotice.update, onCheck: updateNotice.checkUpdate, busy: updateNotice.updateBusy }),
         h(
           'div',
           { className: 'cdv-tabs', role: 'tablist', 'aria-label': '共驾台视图' },
@@ -2094,6 +2332,7 @@ window.__ModuleLoader__.load({
       const { view, busy, mutate, refresh } = useCodriveData(sessionId, Boolean(sessionId), 5000);
       const nativeDraft = typeof useInput === 'function' ? useInput((state) => (state && typeof state.draft === 'string' ? state.draft : '')) : '';
       const buttonRef = useRef(null);
+      const preparingRef = useRef(false);
       const [toggleBusy, setToggleBusy] = useState(false);
       const globalEnabled = Boolean(view && view.enabled === true);
       const paused = Boolean(view && view.paused);
@@ -2120,7 +2359,7 @@ window.__ModuleLoader__.load({
         if (!sessionId || !enabled || !isMain) return undefined;
         const onKeyDown = (event) => {
           const now = latest.current;
-          if (!now.enabled || !now.isMain || now.busy === 'utterance') return;
+          if (!now.enabled || !now.isMain || now.busy === 'utterance' || preparingRef.current) return;
           if (event.key !== 'Enter' || event.shiftKey || event.altKey || event.isComposing) return;
           const target = event.target;
           if (!target || typeof target.closest !== 'function' || target.closest('.cdv-page,.cdv-settings')) return;
@@ -2135,19 +2374,62 @@ window.__ModuleLoader__.load({
           if (!composer || !composer.contains(target)) return;
           const text = typeof now.nativeDraft === 'string' ? now.nativeDraft.trim() : '';
           if (!text) return;
-          // DSH remains the owner of submitting the human message. The user
-          // sees their own words in the conversation, never the plugin's
-          // routing envelope. Separately, the backend records the raw words
-          // and refreshes the local goal/constraint/task draft for the side
-          // panel. Do not preventDefault, clear the composer, or send a
-          // second wrapped steer message here.
-          call(sessionId, 'intake_record', { raw: text }).catch((error) => {
-            console.error('[codrive] 本地原话记录失败；原生消息不受影响', error);
-          });
+          event.preventDefault();
+          event.stopImmediatePropagation();
+          preparingRef.current = true;
+          (async () => {
+            try {
+              const data = await call(sessionId, 'intake_prepare', { raw: text });
+              const review = data && data.review;
+              if (!review) throw new Error('缺少输入校订结果');
+              if (data.needsChoice === true) {
+                // Truly uncertain: keep the original in the composer and let
+                // the human decide in the right sidebar; nothing is submitted.
+                if (typeof open === 'function') open(sessionId);
+                await refresh();
+                return;
+              }
+              const correctedText = typeof data.corrected === 'string' && data.corrected.trim() ? data.corrected.trim() : text;
+              const row = syncFor(sessionId);
+              const actions = row.actions || inputActions;
+              if (!actions || typeof actions.submit !== 'function') {
+                if (typeof open === 'function') open(sessionId);
+                await refresh();
+                return;
+              }
+              // The model only preflights the words. DSH still owns the actual
+              // user message: put the corrected text into the native composer
+              // and invoke its submit action once. No routing envelope is sent.
+              toNative(sessionId, correctedText);
+              actions.submit();
+              try { toNative(sessionId, ''); } catch { /* DSH already cleared it */ }
+              try {
+                await call(sessionId, 'intake_record', { raw: text, corrected: correctedText, reviewId: review.id });
+              } catch (error) {
+                console.error('[codrive] 原话已提交，但共驾台记录失败', error);
+              }
+              await refresh();
+            } catch (error) {
+              console.error('[codrive] 模型输入校订失败，回退为原文提交', error);
+              try {
+                const row = syncFor(sessionId);
+                const actions = row.actions || inputActions;
+                if (actions && typeof actions.submit === 'function') {
+                  toNative(sessionId, text);
+                  actions.submit();
+                  try { toNative(sessionId, ''); } catch { /* already cleared */ }
+                } else if (typeof open === 'function') open(sessionId);
+              } catch (fallbackError) {
+                console.error('[codrive] 原文回退提交失败', fallbackError);
+              }
+            } finally {
+              preparingRef.current = false;
+            }
+          })();
         };
         window.addEventListener('keydown', onKeyDown, true);
         return () => window.removeEventListener('keydown', onKeyDown, true);
-      }, [sessionId, enabled, isMain, mutate]);
+      }, [sessionId, enabled, isMain, open, refresh, inputActions]);
       useEffect(() => {
         if (!sessionId || !globalEnabled || !isMain) return undefined;
         const onPauseKey = (event) => {
@@ -2162,6 +2444,8 @@ window.__ModuleLoader__.load({
       }, [sessionId, globalEnabled, isMain, paused, toggleBusy, mutate]);
       if (!sessionId || !view) return null;
       const openCount = view.questions.filter((q) => q.status === 'open').length;
+      const inputReviewCount = (Array.isArray(view.inputReviews) ? view.inputReviews : []).filter(reviewNeedsAttention).length;
+      const attentionCount = openCount + inputReviewCount;
       const toggle = async () => {
         if (toggleBusy) return;
         setToggleBusy(true);
@@ -2187,7 +2471,7 @@ window.__ModuleLoader__.load({
       if (!enabled) {
         return h(React.Fragment, null, h('style', null, CSS), h('div', { className: 'cdv-entry-group', 'data-state': paused ? 'paused' : 'off' }, quick));
       }
-      const title = openCount > 0 ? `在右侧栏打开共驾台：${openCount} 个问题等你拍板` : '在右侧栏打开共驾台：当前工作区的共享简报与决策收件箱';
+      const title = attentionCount > 0 ? `在右侧栏打开共驾台：${openCount} 个问题、${inputReviewCount} 条输入校订需要你看一眼` : '在右侧栏打开共驾台：当前工作区的共享简报与决策收件箱';
       return h(
         React.Fragment,
         null,
@@ -2198,7 +2482,7 @@ window.__ModuleLoader__.load({
             { ref: buttonRef, type: 'button', className: 'cdv-entry-btn', title, 'aria-label': title, 'data-testid': 'codrive-entry', onClick: () => { if (typeof open === 'function') open(sessionId); } },
             h(Wheel, { size: 13 }),
             h('span', null, '共驾台'),
-            openCount > 0 && h('span', { className: 'cdv-badge', 'aria-label': `${openCount} 个待决问题` }, openCount > 99 ? '99+' : openCount),
+            attentionCount > 0 && h('span', { className: 'cdv-badge', 'aria-label': `${attentionCount} 项待处理` }, attentionCount > 99 ? '99+' : attentionCount),
           ),
           quick,
         ),
@@ -2216,9 +2500,8 @@ window.__ModuleLoader__.load({
       const [busy, setBusy] = useState('');
       const [overrideText, setOverrideText] = useState('');
       const [confirmAuto, setConfirmAuto] = useState(false);
-      const [update, setUpdate] = useState(null);
-      const [updateBusy, setUpdateBusy] = useState(false);
       const dirty = useRef(false);
+      const { update, updateBusy, checkUpdate } = useUpdateStatus();
       const refresh = useCallback(async () => {
         const id = LAST_SESSION.id || '';
         setSessionId(id);
@@ -2237,18 +2520,6 @@ window.__ModuleLoader__.load({
         const timer = setInterval(refresh, 4000);
         return () => clearInterval(timer);
       }, [refresh]);
-      const checkUpdate = useCallback(async (force) => {
-        if (force) setUpdateBusy(true);
-        try {
-          const data = await call(LAST_SESSION.id || '', 'update_check', { force: force === true });
-          if (data && data.update) setUpdate(data.update);
-        } catch (e) {
-          setUpdate((prev) => ({ ...(prev || {}), status: 'unavailable', error: (e && e.message) || String(e) }));
-        } finally {
-          if (force) setUpdateBusy(false);
-        }
-      }, []);
-      useEffect(() => { checkUpdate(false); }, [checkUpdate]);
       const toggleEnabled = async (next) => {
         setBusy('enabled');
         setFlash(null);
@@ -2301,6 +2572,25 @@ window.__ModuleLoader__.load({
           setBusy('');
         }
       };
+      const chooseUpdateInterval = async (value) => {
+        const n = Number(value);
+        if (!settings || !Array.isArray(settings.updateCheckOptions) || !settings.updateCheckOptions.some((o) => Number(o.minutes) === n) || Number(settings.updateCheckMinutes) === n) return;
+        setBusy('updateInterval');
+        setFlash(null);
+        try {
+          const data = await call(LAST_SESSION.id || sessionId || '', 'set_settings', { updateCheckMinutes: n });
+          setSettings(data.settings);
+          const label = ((data.settings.updateCheckOptions || []).find((o) => Number(o.minutes) === n) || {}).label || `每 ${n} 分钟`;
+          setFlash({ tone: 'ok', text: `自动检查更新已改为「${label}」：已立即生效，后台定时器按新间隔重新计时，下次打开仍沿用。` });
+          if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
+            window.dispatchEvent(new CustomEvent('codrive:settings', { detail: data.settings }));
+          }
+        } catch (e) {
+          setError((e && e.message) || String(e));
+        } finally {
+          setBusy('');
+        }
+      };
       const applyOverride = async (folder) => {
         if (!sessionId) return;
         setBusy('workspace');
@@ -2338,9 +2628,19 @@ window.__ModuleLoader__.load({
               : '正在向 GitHub 仓库检查新版本…';
       const updateRepo = (update && update.repoUrl) || 'https://github.com/Read-More-Books/dsh-codrive';
       const updateRelease = (update && update.releaseUrl) || updateRepo;
+      const updateOptions = (settings && settings.updateCheckOptions) || [];
+      const updateInterval = (settings && settings.updateCheckMinutes) || 360;
+      const updateIntervalLabel = (updateOptions.find((o) => Number(o.minutes) === Number(updateInterval)) || {}).label || `每 ${updateInterval} 分钟`;
       return h('div', { className: 'cdv-settings', 'data-testid': 'codrive-settings', 'data-enabled': enabled ? 'true' : 'false' },
         error ? h('div', { className: 'cdv-settings-warning', role: 'alert' }, error) : null,
         flash ? h('div', { className: 'cdv-settings-ok', role: 'status', 'data-tone': flash.tone }, flash.text) : null,
+        updateStatus === 'available' && h('div', { className: 'cdv-settings-warning cdv-update-reminder', role: 'status', 'aria-live': 'polite', 'data-testid': 'settings-update-reminder' },
+          h('div', null, h('b', null, `发现共驾台新版本 v${latestVersion}`), `（当前 v${currentVersion}）。建议前往 GitHub 查看新版并更新。`),
+          h('div', { className: 'cdv-settings-row' },
+            h('a', { className: 'cdv-settings-btn', 'data-tone': 'amber', 'data-testid': 'settings-update-reminder-release', href: updateRelease, target: '_blank', rel: 'noopener noreferrer' }, '查看新版'),
+            h('button', { type: 'button', className: 'cdv-settings-btn', 'data-testid': 'settings-update-reminder-check', disabled: updateBusy, onClick: () => checkUpdate(true) }, updateBusy ? '正在检查…' : '重新检查'),
+          ),
+        ),
         h('div', { className: 'cdv-settings-advice', 'data-testid': 'settings-new-session-advice' },
           h(Icon, { name: 'info', size: 15 }),
           h('div', null, h('b', null, '使用建议：先新建会话，再启用共驾台。'), h('span', null, '共驾台从当前会话的第一句原话开始建立活设计。已有很长历史的会话，其早期意图可能尚未纳入共驾台；中途启用只会从之后的新输入开始协作，不会补读旧对话。')),
@@ -2383,7 +2683,15 @@ window.__ModuleLoader__.load({
         ),
         h('div', { className: 'cdv-settings-card', 'data-tone': updateStatus === 'available' ? 'amber' : 'blue', 'data-testid': 'settings-update', 'data-status': updateStatus },
           h('div', { className: 'cdv-settings-title' }, '插件更新', h('span', { className: 'cdv-settings-badge', 'data-tone': updateTone }, updateBadge)),
-          h('div', { className: 'cdv-settings-desc' }, '插件启动后会在后台自动向 GitHub 仓库检查更新，打开此设置页也会检查；成功结果最多缓存 6 小时。只提示新版本，不会自动下载或安装，也不会上传本地记录。'),
+          h('div', { className: 'cdv-settings-desc' }, `插件启动后会按设定的间隔在后台自动向 GitHub 仓库检查更新；打开设置页或右侧共驾台也会立即读取最新状态。当前为「${updateIntervalLabel}」；成功结果最多缓存所设间隔。只提示新版本，不会自动下载或安装，也不会上传本地记录。`),
+          h('div', { className: 'cdv-settings-row' },
+            h('label', { className: 'cdv-settings-muted', htmlFor: 'cdv-update-interval' }, '自动检查更新'),
+            h('select', { id: 'cdv-update-interval', className: 'cdv-settings-input cdv-settings-select', 'data-testid': 'settings-update-interval-select', 'aria-label': '自动检查更新间隔', value: updateInterval, disabled: busy === 'updateInterval', onChange: (event) => chooseUpdateInterval(event.target.value) },
+              updateOptions.length ? updateOptions.map((o) => h('option', { key: o.minutes, value: o.minutes }, o.label)) : h('option', { value: updateInterval }, updateIntervalLabel),
+            ),
+            busy === 'updateInterval' ? h('span', { className: 'cdv-settings-muted' }, '正在保存…') : null,
+            h('span', { className: 'cdv-settings-muted' }, '固定档位 · 修改后立即生效并持久保存'),
+          ),
           h('div', { className: 'cdv-settings-row' },
             h('span', { className: 'cdv-settings-muted', 'data-testid': 'settings-update-status', role: 'status', 'aria-live': 'polite' }, updateText),
             update && update.checkedAt ? h('span', { className: 'cdv-settings-muted', title: fullTime(update.checkedAt) }, `上次检查：${fmtTime(update.checkedAt)}`) : null,

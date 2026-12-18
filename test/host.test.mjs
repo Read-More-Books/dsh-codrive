@@ -693,7 +693,8 @@ test('update_check returns a read-only update notice and force bypasses the in-p
   assert.equal(first.status, 200);
   assert.equal(first.json.ok, true);
   assert.equal(first.json.update.status, 'available');
-  assert.equal(first.json.update.currentVersion, '0.18.0');
+  // Follow package.json so a version bump does not leave this host-level check stale.
+  assert.equal(first.json.update.currentVersion, JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version);
   assert.equal(first.json.update.latestVersion, '9.9.9');
   assert.equal(first.json.update.repoUrl, 'https://github.com/Read-More-Books/dsh-codrive');
   assert.equal(calls, 1);
@@ -725,6 +726,56 @@ test('background update check starts automatically and stops on dispose', async 
   const afterDispose = calls;
   await new Promise((resolve) => setTimeout(resolve, 25));
   assert.equal(calls, afterDispose, 'dispose clears the periodic timer');
+});
+
+test('settings expose bounded update intervals, persist the choice, and reject arbitrary values', async () => {
+  const h = harness();
+  const route = h.routes[0];
+  let res = await post(route, 'settings', { sessionId: 'sess-a' });
+  assert.equal(res.status, 200);
+  assert.equal(res.json.settings.updateCheckMinutes, 360, 'default is six hours');
+  assert.deepEqual(res.json.settings.updateCheckOptions.map((o) => o.minutes), [30, 60, 180, 360, 720, 1440]);
+  assert.ok(res.json.settings.updateCheckOptions.every((o) => typeof o.label === 'string' && o.label.length > 0));
+  res = await post(route, 'set_settings', { sessionId: 'sess-a', updateCheckMinutes: 30 });
+  assert.equal(res.status, 200);
+  assert.equal(res.json.settings.updateCheckMinutes, 30);
+  assert.equal(res.json.settings.enabled, true, 'saving the interval leaves enable state intact');
+  assert.equal(res.json.settings.eventLimit, 10, 'saving the interval leaves display count intact');
+  const persisted = JSON.parse(readFileSync(join(h.stateDir, 'settings.json'), 'utf8'));
+  assert.equal(persisted.updateCheckMinutes, 30);
+  for (const badValue of [7, 0, 1441, 'daily', null]) {
+    res = await post(route, 'set_settings', { sessionId: 'sess-a', updateCheckMinutes: badValue });
+    assert.equal(res.status, 400, 'arbitrary interval is rejected: ' + String(badValue));
+    assert.match(res.json.error, /自动检查更新间隔只能从 30 \/ 60 \/ 180 \/ 360 \/ 720 \/ 1440 分钟中选择/);
+  }
+  assert.equal((await post(route, 'settings', { sessionId: 'sess-a' })).json.settings.updateCheckMinutes, 30, 'rejected values leave the choice intact');
+  res = await post(route, 'set_settings', { sessionId: 'sess-a', updateCheckMinutes: 1440 });
+  assert.equal(res.status, 200);
+  assert.equal(res.json.settings.updateCheckMinutes, 1440);
+});
+
+test('saving a new interval re-arms the live background scheduler instead of keeping the old cadence', async () => {
+  let calls = 0;
+  const h = harness({
+    updateAutoCheck: true,
+    updateAutoCheckDelayMs: 1,
+    updateAutoCheckIntervalMs: 10,
+    updateFetch: async () => {
+      calls += 1;
+      return { ok: true, status: 200, async json() { return { tag_name: 'v9.9.9' }; } };
+    },
+  });
+  await new Promise((resolve) => setTimeout(resolve, 35));
+  assert.ok(calls >= 1, 'initial configured cadence ran');
+  const res = await post(h.routes[0], 'set_settings', { sessionId: 'sess-a', updateCheckMinutes: 30 });
+  assert.equal(res.status, 200);
+  assert.equal(res.json.settings.updateCheckMinutes, 30);
+  await new Promise((resolve) => setTimeout(resolve, 25));
+  const settled = calls;
+  await new Promise((resolve) => setTimeout(resolve, 70));
+  assert.equal(calls, settled, 'the old millisecond timer was cleared; new checks wait for the chosen 30 minutes');
+  assert.equal((await post(h.routes[0], 'settings', { sessionId: 'sess-a' })).json.settings.updateCheckMinutes, 30);
+  for (const dispose of h.effects) dispose();
 });
 
 test('intake_record attributes auto-extracted entries to the parser, never to the protected human author', async () => {
@@ -829,4 +880,119 @@ test('intake_record never turns a quoted instruction into a rule and never overw
   assert.equal(confirmed.by.role, 'human');
   assert.match(confirmed.rationale, /用户确认的解析/);
   assert.equal(confirmed.autoParsed, undefined);
+});
+
+function fakeModel(h, replies) {
+  let index = 0;
+  h.services.llm = {
+    stream(input) {
+      const reply = replies[Math.min(index, replies.length - 1)];
+      index += 1;
+      assert.equal(input.provider, 'test-provider');
+      assert.equal(input.model, 'test-model');
+      assert.match(input.system, /输入校订助手/);
+      return (async function* () {
+        // Reasoning is never part of the text-delta collector and must not leak.
+        yield { type: 'reasoning-delta', text: '内部草稿不应进入消息' };
+        const half = Math.ceil(reply.length / 2);
+        yield { type: 'text-delta', text: reply.slice(0, half) };
+        yield { type: 'text-delta', text: reply.slice(half) };
+        yield { type: 'finish', reason: { kind: 'stop' } };
+      })();
+    },
+  };
+  h.services.agentDefaultModel = { currentSelection: () => ({ provider: 'test-provider', model: 'test-model' }) };
+  return () => index;
+}
+
+test('intake_prepare + intake_record: confident typo correction is applied and its notice is recorded, not a protected human edit', async () => {
+  const h = harness();
+  const raw = '请把这段文字的在检查一下，然后总结。';
+  const corrected = '请把这段文字再检查一下，然后总结。';
+  const reply = JSON.stringify({
+    corrected, corrections: [{ from: '的在检查', to: '再检查', kind: '在/再', reason: '重复检查用「再」' }],
+    ambiguity: null, confidence: 'high', needsChoice: false, summary: '把「在」改成「再」',
+  });
+  const calls = fakeModel(h, [reply]);
+  const route = h.routes[0];
+  let res = await post(route, 'intake_prepare', { sessionId: 'sess-a', raw });
+  assert.equal(res.status, 200);
+  assert.equal(calls(), 1);
+  assert.equal(res.json.needsChoice, false);
+  assert.equal(res.json.corrected, corrected);
+  assert.equal(res.json.review.status, 'notice');
+  assert.equal(res.json.review.ambiguity, null);
+  assert.equal(res.json.intake.constraints.some((c) => c.includes('的在')), false);
+  assert.equal(res.json.state.inputReviews.length, 1);
+  assert.equal(res.json.state.goal, null, 'preflight only: nothing has been recorded or changed yet');
+
+  res = await post(route, 'intake_record', { sessionId: 'sess-a', raw, corrected, reviewId: res.json.review.id });
+  assert.equal(res.status, 200);
+  assert.equal(res.json.state.goal.text, corrected.replace(/。$/, ''));
+  assert.equal(res.json.state.goal.by.role, 'agent');
+  assert.equal(res.json.state.inputReviews[0].status, 'applied');
+  assert.equal(res.json.state.inputReviews[0].appliedText, corrected);
+  assert.equal(res.json.state.entries.some((e) => /的在检查/.test(e.text)), false);
+});
+
+test('intake_prepare: low confidence holds without submitting; medium-confidence ambiguity continues then asks for a decision in the sidebar', async () => {
+  const h = harness();
+  const raw1 = '把这个改一下';
+  const low = JSON.stringify({
+    corrected: raw1, corrections: [], confidence: 'low', needsChoice: true, summary: '无法判断指代',
+    ambiguity: { question: '要改哪一个？', detail: '缺少上下文', options: [{ label: '标题', description: '改标题' }, { label: '按钮颜色', description: '改配色' }], recommended: null },
+  });
+  const raw2 = '帮我把设置里那个改一下看看效果';
+  const corrected2 = '帮我把设置里的主标题改一下，看看效果。';
+  const medium = JSON.stringify({
+    corrected: corrected2, corrections: [{ from: '那个', to: '主标题' }], confidence: 'medium', needsChoice: false, summary: '按主标题理解，仍有歧义',
+    ambiguity: { question: '标题指主标题还是按钮文字？', detail: '两者都会改界面但方向不同', options: [{ label: '主标题', description: '' }, { label: '按钮文字', description: '' }], recommended: 0 },
+  });
+  fakeModel(h, [low, medium]);
+  const route = h.routes[0];
+  let res = await post(route, 'intake_prepare', { sessionId: 'sess-a', raw: raw1 });
+  assert.equal(res.status, 200);
+  assert.equal(res.json.needsChoice, true);
+  assert.equal(res.json.review.status, 'needs_choice');
+  assert.equal(res.json.review.corrected, raw1);
+  assert.equal(res.json.state.inputReviews.length, 1);
+
+  res = await post(route, 'intake_prepare', { sessionId: 'sess-a', raw: raw2 });
+  assert.equal(res.status, 200);
+  assert.equal(res.json.needsChoice, false);
+  assert.equal(res.json.corrected, corrected2);
+  assert.equal(res.json.review.status, 'notice');
+  assert.equal(res.json.review.ambiguity.options.length, 2);
+  const previous = res.json.state.inputReviews.find((r) => r.raw === raw1);
+  assert.equal(previous.status, 'superseded', 'a new attempt retires an unanswered old prompt');
+
+  res = await post(route, 'intake_record', { sessionId: 'sess-a', raw: raw2, corrected: corrected2, reviewId: res.json.review.id });
+  assert.equal(res.status, 200);
+  const applied = res.json.state.inputReviews.find((r) => r.id === res.json.state.inputReviews[0].id);
+  assert.equal(applied.status, 'applied');
+  assert.equal(applied.corrected, corrected2);
+  assert.equal(applied.ambiguity.question, '标题指主标题还是按钮文字？');
+  assert.equal(h.deliveries.length, 0, 'the submitted message is preserved with its ambiguity notice; no extra routing message is injected');
+
+  res = await post(route, 'intake_review_decide', { sessionId: 'sess-a', id: applied.id, option: 1 });
+  assert.equal(res.status, 200);
+  assert.equal(res.json.delivered, true);
+  const decided = res.json.state.inputReviews.find((r) => r.id === applied.id);
+  assert.equal(decided.status, 'resolved');
+  assert.equal(decided.decision.label, '按钮文字');
+  assert.match(JSON.stringify(h.deliveries), /按钮文字/);
+});
+
+test('intake_prepare degrades to the raw message when no model is available', async () => {
+  const h = harness();
+  const raw = '这句话没有错字，但是当前没有模型服务';
+  const route = h.routes[0];
+  const res = await post(route, 'intake_prepare', { sessionId: 'sess-a', raw });
+  assert.equal(res.status, 200);
+  assert.equal(res.json.corrected, raw);
+  assert.equal(res.json.needsChoice, false);
+  assert.equal(res.json.review.status, 'unavailable');
+  assert.match(res.json.review.error, /模型校订失败|没有可用|未选择/);
+  assert.equal(res.json.state.inputReviews.length, 1);
+  assert.equal(h.warnings.some((w) => /模型输入校订不可用/.test(w)), true);
 });

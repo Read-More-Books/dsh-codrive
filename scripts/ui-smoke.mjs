@@ -18,6 +18,9 @@ import { apply } from '../index.js';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const project = dirname(here);
+const pkg = JSON.parse(readFileSync(join(project, 'package.json'), 'utf8'));
+const SMOKE_LATEST = '0.29.0';
+const SMOKE_CURRENT = pkg.version;
 const edge = process.env.EDGE_PATH || 'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe';
 const reactDir = process.env.DSH_REACT_LIB || 'D:/DeepSeek Harness/resources/app/dsh/node_modules/@deepseek-ai/dsh-client-ui-react/lib';
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -136,7 +139,7 @@ const ctx = {
 const stateDir = join(base, 'state');
 const updateFetch = async () => {
   updateChecks++;
-  return { ok: true, status: 200, json: async () => ({ tag_name: 'v0.16.0', html_url: 'https://github.com/Read-More-Books/dsh-codrive/releases/tag/v0.16.0' }) };
+  return { ok: true, status: 200, json: async () => ({ tag_name: `v${SMOKE_LATEST}`, html_url: `https://github.com/Read-More-Books/dsh-codrive/releases/tag/v${SMOKE_LATEST}` }) };
 };
 apply(ctx, { stateDir, updateAutoCheck: false, updateFetch });
 const route = routes[0];
@@ -533,10 +536,21 @@ try {
   // session's preference controls, real folder detection and explicit reset.
   await evaluate(`window.__ui.mountSettings()`);
   await waitFor('native settings section renders the enable switch, policy and real session folder', () => evaluate(`(() => { const root = document.querySelector('[data-testid="codrive-settings"]'); if (!root || !document.querySelector('[data-testid="settings-enabled"]')) return false; const text = root.textContent; return root.dataset.enabled === 'true' && text.includes('启用共驾台') && text.includes('决策方式') && text.includes('不建议手动修改') && document.querySelector('[data-testid="settings-detected-workspace"]').textContent.toLowerCase().endsWith('alpha'); })()`));
-  await waitFor('settings shows the automatic update result and links to the release', () => evaluate(`(() => { const card = document.querySelector('[data-testid="settings-update"]'); if (!card || card.dataset.status !== 'available') return false; return card.textContent.includes('发现新版本 v0.16.0') && card.textContent.includes('v0.15.0') && document.querySelector('[data-testid="settings-update-release"]').getAttribute('href') === 'https://github.com/Read-More-Books/dsh-codrive/releases/tag/v0.16.0' && document.querySelector('[data-testid="settings-update-repo"]').getAttribute('href') === 'https://github.com/Read-More-Books/dsh-codrive'; })()`));
+  await waitFor('settings shows the automatic update result and links to the release', () => evaluate(`(() => { const card = document.querySelector('[data-testid="settings-update"]'); if (!card || card.dataset.status !== 'available') return false; return card.textContent.includes('发现新版本 v${SMOKE_LATEST}') && card.textContent.includes('当前 v${SMOKE_CURRENT}') && card.textContent.includes('每 6 小时（默认）') && document.querySelector('[data-testid="settings-update-release"]').getAttribute('href') === 'https://github.com/Read-More-Books/dsh-codrive/releases/tag/v${SMOKE_LATEST}' && document.querySelector('[data-testid="settings-update-repo"]').getAttribute('href') === 'https://github.com/Read-More-Books/dsh-codrive'; })()`));
   if (updateChecks !== 1) throw new Error(`expected one automatic update check, got ${updateChecks}`);
+  await waitFor('sidebar and settings both show the update reminder with a working release link', () => evaluate(`(() => { const bar = document.querySelector('[data-testid="sidebar-update-available"]'); const top = document.querySelector('[data-testid="settings-update-reminder"]'); if (!bar || !top) return false; const want = 'https://github.com/Read-More-Books/dsh-codrive/releases/tag/v${SMOKE_LATEST}'; return bar.textContent.includes('发现共驾台新版本 v${SMOKE_LATEST}') && bar.textContent.includes('当前 v${SMOKE_CURRENT}') && top.textContent.includes('发现共驾台新版本 v${SMOKE_LATEST}') && top.textContent.includes('当前 v${SMOKE_CURRENT}') && document.querySelector('[data-testid="sidebar-update-release"]').getAttribute('href') === want && document.querySelector('[data-testid="settings-update-reminder-release"]').getAttribute('href') === want; })()`));
+  await evaluate(`document.querySelector('[data-testid="sidebar-update-check"]').click()`);
+  await waitFor('sidebar manual check bypasses the cached result and refreshes both surfaces', async () => { return updateChecks === 2 && await evaluate(`document.querySelector('[data-testid="sidebar-update-check"]') && !document.querySelector('[data-testid="sidebar-update-check"]').disabled && document.querySelector('[data-testid="settings-update"]').dataset.status === 'available' && !!document.querySelector('[data-testid="settings-update-reminder"]')`); });
   await evaluate(`document.querySelector('[data-testid="settings-update-check"]').click()`);
-  await waitFor('manual update check bypasses the cached result', async () => { return updateChecks === 2 && await evaluate(`document.querySelector('[data-testid="settings-update"]').dataset.status === 'available' && !document.querySelector('[data-testid="settings-update-check"]').disabled`); });
+  await waitFor('settings manual check bypasses the cached result and refreshes both surfaces', async () => { return updateChecks === 3 && await evaluate(`document.querySelector('[data-testid="settings-update"]').dataset.status === 'available' && !document.querySelector('[data-testid="settings-update-check"]').disabled && !document.querySelector('[data-testid="sidebar-update-check"]').disabled`); });
+  const intervalOptions = await evaluate(`(() => { const s = document.querySelector('[data-testid="settings-update-interval-select"]'); return s ? [...s.options].map((o) => ({ value: o.value, label: o.textContent })) : []; })()`);
+  assert.deepEqual(intervalOptions.map((o) => o.value), ['30', '60', '180', '360', '720', '1440']);
+  assert.deepEqual(intervalOptions.map((o) => o.label), ['每 30 分钟', '每小时', '每 3 小时', '每 6 小时（默认）', '每 12 小时', '每天']);
+  assert.equal(await evaluate(`document.querySelector('[data-testid="settings-update-interval-select"]').value`), '360', 'default interval is selected from server options');
+  await evaluate(`(() => { const s = document.querySelector('[data-testid="settings-update-interval-select"]'); s.value = '30'; s.dispatchEvent(new Event('change', { bubbles: true })); })()`);
+  await waitFor('chosen automatic update interval is saved on the host and acknowledged', async () => { const r = await rpc('settings', { sessionId: 'sess-ui' }); return r.json.settings.updateCheckMinutes === 30 && await evaluate(`document.querySelector('[data-testid="settings-update-interval-select"]').value === '30' && document.body.innerText.includes('自动检查更新已改为「每 30 分钟」')`); });
+  assert.equal((await rpc('set_settings', { updateCheckMinutes: 7 })).status, 400, 'arbitrary update interval is rejected by host');
+  assert.equal((await rpc('settings', { sessionId: 'sess-ui' })).json.settings.updateCheckMinutes, 30, 'rejected interval leaves the saved choice intact');
   const settingsText = await evaluate(`document.querySelector('[data-testid="codrive-settings"]').textContent`);
   assert.doesNotMatch(settingsText, /我/, 'dedicated settings copy avoids first-person wording');
   assert.match(settingsText, /工作区对应“用户创建当前会话时所在的文件夹”/);
@@ -614,32 +628,116 @@ try {
   await waitFor('reset follows the real session folder again', async () => { const r = await rpc('settings', { sessionId: 'sess-ui' }); return r.json.settings.workspace.overridden === false && await evaluate(`!document.querySelector('[data-testid="codrive-settings"]') || !document.querySelector('[data-testid="codrive-settings"]').textContent.includes('已手动修改')`); });
   await evaluate(`window.__ui.unmountSettings()`);
 
-  // Native Enter stays a real human submission: DSH receives the keys, the
-  // visible bubble is the raw words, and the plugin only records its local
-  // draft in the background. No wrapper is steered/queued into the model.
-  const rawNative = '请把首页标题改成暖色，这是原生输入框里的原话。';
+  // Native Enter is preflighted by the host's selected model before DSH's
+  // native composer takes over: deterministic typos are corrected silently in
+  // the sent copy while the sidebar still records the applied notice.
+  const modelQueue = [];
+  let modelCalls = 0;
+  services.agentDefaultModel = { currentSelection: () => ({ provider: 'ui-smoke-provider', model: 'ui-smoke-model' }) };
+  services.llm = {
+    stream(input) {
+      assert.equal(input.provider, 'ui-smoke-provider');
+      assert.equal(input.model, 'ui-smoke-model');
+      assert.match(input.system, /输入校订助手/);
+      modelCalls += 1;
+      const reply = modelQueue.shift();
+      if (!reply) throw new Error('unexpected model review call');
+      return (async function* () {
+        yield { type: 'reasoning-delta', text: '不应被当作校订稿' };
+        const half = Math.ceil(reply.length / 2);
+        yield { type: 'text-delta', text: reply.slice(0, half) };
+        yield { type: 'text-delta', text: reply.slice(half) };
+        yield { type: 'finish', reason: { kind: 'stop' } };
+      })();
+    },
+  };
+  const pressNativeEnter = async (raw) => {
+    await evaluate(`window.__ui.setNativeDraft('sess-ui', ${JSON.stringify(raw)})`);
+    await waitFor('draft reaches the shared composer', () => evaluate(`document.querySelector('[data-testid="utterance-input"]').value === ${JSON.stringify(raw)}`));
+    return evaluate(`(() => { const el = document.getElementById('native-input'); if (!el) throw new Error('native input missing'); return el.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true })); })()`);
+  };
+  const rawNative = '请把首页标题的名称在检查一下，这是原生输入框里的原话。';
+  const correctedNative = '请把首页标题的名称再检查一下，这是原生输入框里的原话。';
+  modelQueue.push(JSON.stringify({
+    corrected: correctedNative, corrections: [{ from: '在检查', to: '再检查', kind: '在/再', reason: '表示重复检查用「再」' }],
+    ambiguity: null, confidence: 'high', needsChoice: false, summary: '把「在」改成「再」',
+  }));
   const beforeNative = await apiState();
   const promptsBeforeNative = prompts.length;
-  await evaluate(`window.__ui.setNativeDraft('sess-ui', ${JSON.stringify(rawNative)})`);
-  await waitFor('native raw words are mirrored without submission', () => evaluate(`document.querySelector('[data-testid="utterance-input"]').value === ${JSON.stringify(rawNative)}`));
-  await evaluate(`(() => {
-    window.__nativeSubmits = [];
-    const el = document.getElementById('native-input');
-    if (!el) throw new Error('native input missing');
-    el.addEventListener('keydown', (event) => {
-      if (event.key === 'Enter' && !event.shiftKey && !event.defaultPrevented) {
-        window.__nativeSubmits.push(window.__ui.nativeInputs.get('sess-ui').state.draft);
-        window.__ui.nativeInputs.get('sess-ui').actions.submit();
-      }
-    });
-    const allowed = el.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
-    window.__nativeEnterAllowed = allowed;
-  })()`);
-  await waitFor('plugin records analysed raw words separately while native submit remains untouched', async () => { const s = await apiState(); return s.journal.rawCount === beforeNative.journal.rawCount + 1 && prompts.length === promptsBeforeNative && await evaluate(`window.__nativeSubmits.length === 1 && window.__nativeSubmits[0] === ${JSON.stringify(rawNative)} && window.__nativeEnterAllowed === true`); });
+  const submitsBeforeNative = JSON.parse(await evaluate(`JSON.stringify(window.__ui.openedCalls.filter((x) => x.submitted === 'sess-ui'))`)).length;
+  const notCancelled = await pressNativeEnter(rawNative);
+  assert.equal(notCancelled, false, 'the plugin reserves Enter long enough to preflight the human input');
+  await waitFor('typo correction is auto-applied through the native submit path and remains visible as a sidebar notice', async () => {
+    const s = await apiState();
+    return s.journal.rawCount === beforeNative.journal.rawCount + 1 && prompts.length === promptsBeforeNative && modelCalls === 1
+      && s.utterances.at(-1).text === rawNative
+      && s.inputReviews[0].status === 'applied' && s.inputReviews[0].corrected === correctedNative
+      && await evaluate(`window.__ui.nativeInputs.get('sess-ui').state.draft === '' && window.__ui.openedCalls.filter((x) => x.submitted === 'sess-ui').length === ${submitsBeforeNative + 1} && window.__ui.openedCalls.filter((x) => x.submitted === 'sess-ui').at(-1).text === ${JSON.stringify(correctedNative)} && (() => { const n = document.querySelector('[data-testid="input-review"]'); return !!n && n.dataset.status === 'applied' && n.textContent.includes('已校订') && n.textContent.includes('在检查') && n.textContent.includes('再检查'); })()`);
+  });
   assert.deepEqual(prompts.slice(promptsBeforeNative), [], 'no routing envelope or duplicate user message is sent by native Enter');
-  assert.match(await tool('codrive_brief', { action: 'read' }, 'sess-ui'), /首页标题改成暖色/, 'the editable plugin analysis still receives the raw words');
+  assert.equal((await apiState()).utterances.at(-1).text, rawNative, 'the raw human words remain intact in the journal');
+  assert.equal((await apiState()).inputReviews[0].appliedText, correctedNative, 'the applied corrected draft is persisted in the review ledger');
 
-  console.log(`UI smoke OK v0.10: stable adaptive polling and persisted active tab; composer + sidebar quick pause/resume; fresh-session guidance; consistent policy colours; native settings with bounded persisted recent-activity count; on-demand clearly labelled machine translation preserving original; keyboard/toggle folding without data loss; real folder detection plus reversible override warning; semantic colour hierarchy; native-composer draft sync; native right-sidebar page; unique-main identity and explicit takeover; read-only sibling UI; untruncated raw words only to main; living design versions/tombstones/restore; scoped worker; checkpoint; quiet self-report vs main-verified acceptance; stale acceptance; persistent revocable policy; cross-workspace isolation.`);
+  // Medium-confidence ambiguity: continue with the most likely correction,
+  // submit once natively, show an explicit sidebar decision and do not resend.
+  const rawAmbiguous = '帮我把首页标题的那个改一下看看效果';
+  const correctedAmbiguous = '帮我把首页标题的主标题改一下，看看效果';
+  modelQueue.push(JSON.stringify({
+    corrected: correctedAmbiguous, corrections: [{ from: '那个', to: '主标题', kind: '指代', reason: '按最可能读法' }],
+    ambiguity: { question: '标题指主标题还是按钮文字？', detail: '两种读法修改的界面元素不同', options: [{ label: '主标题', description: '改页首标题' }, { label: '按钮文字', description: '改按钮标签' }], recommended: 0 },
+    confidence: 'medium', needsChoice: false, summary: '按主标题理解，仍需你确认',
+  }));
+  const beforeAmbiguous = await apiState();
+  const submitsBeforeAmbiguous = JSON.parse(await evaluate(`JSON.stringify(window.__ui.openedCalls.filter((x) => x.submitted === 'sess-ui'))`)).length;
+  const promptsBeforeAmbiguous = prompts.length;
+  await pressNativeEnter(rawAmbiguous);
+  await waitFor('medium-confidence ambiguity continues automatically and stays in the sidebar for a decision', async () => {
+    const s = await apiState();
+    return s.journal.rawCount === beforeAmbiguous.journal.rawCount + 1 && prompts.length === promptsBeforeAmbiguous && modelCalls === 2
+      && s.inputReviews[0].status === 'applied' && s.inputReviews[0].corrected === correctedAmbiguous && s.inputReviews[0].ambiguity.recommended === 0
+      && await evaluate(`window.__ui.openedCalls.filter((x) => x.submitted === 'sess-ui').length === ${submitsBeforeAmbiguous + 1} && window.__ui.openedCalls.filter((x) => x.submitted === 'sess-ui').at(-1).text === ${JSON.stringify(correctedAmbiguous)} && (() => { const n = document.querySelector('[data-testid="input-review"]'); return !!n && n.dataset.status === 'applied' && n.textContent.includes('请你确认理解') && n.textContent.includes('标题指主标题还是按钮文字') && !!document.querySelector('[data-testid="input-review-option-1"]') && !!document.querySelector('[data-testid="input-review-dismiss"]'); })()`);
+  });
+  // A later click sends a clarification through the internal main-session
+  // channel only; it must never resubmit the original human message.
+  const deliveriesBeforeDecision = prompts.length;
+  const submitsBeforeDecision = JSON.parse(await evaluate(`JSON.stringify(window.__ui.openedCalls.filter((x) => x.submitted === 'sess-ui'))`)).length;
+  await evaluate(`document.querySelector('[data-testid="input-review-option-1"]').click()`);
+  await waitFor('sidebar ambiguity choice is delivered as a clarification without resubmitting the message', async () => {
+    const s = await apiState();
+    return s.inputReviews[0].status === 'resolved' && s.inputReviews[0].decision.label === '按钮文字'
+      && prompts.length === deliveriesBeforeDecision + 1 && JSON.stringify(prompts.at(-1)).includes('按钮文字')
+      && await evaluate(`window.__ui.openedCalls.filter((x) => x.submitted === 'sess-ui').length === ${submitsBeforeDecision} && !document.querySelector('[data-testid="input-review"]')`);
+  });
+
+  // Low confidence: do not guess and do not call native submit. The words stay
+  // in the composer; the sidebar asks the human to choose corrected or raw.
+  const rawLow = '把那个再弄一下';
+  modelQueue.push(JSON.stringify({
+    corrected: rawLow, corrections: [], ambiguity: { question: '“那个”指什么？', detail: '信息不足', options: [{ label: '首页标题', description: '' }, { label: '按钮颜色', description: '' }], recommended: null },
+    confidence: 'low', needsChoice: true, summary: '拿不准，先问用户',
+  }));
+  const beforeLow = await apiState();
+  const submitsBeforeLow = JSON.parse(await evaluate(`JSON.stringify(window.__ui.openedCalls.filter((x) => x.submitted === 'sess-ui'))`)).length;
+  const promptsBeforeLow = prompts.length;
+  await pressNativeEnter(rawLow);
+  await waitFor('low-confidence input is held for human choice, never guessed or submitted', async () => {
+    const s = await apiState();
+    return s.journal.rawCount === beforeLow.journal.rawCount && prompts.length === promptsBeforeLow && modelCalls === 3
+      && s.inputReviews[0].status === 'needs_choice' && s.inputReviews[0].corrected === rawLow
+      && await evaluate(`window.__ui.nativeInputs.get('sess-ui').state.draft === ${JSON.stringify(rawLow)} && window.__ui.openedCalls.filter((x) => x.submitted === 'sess-ui').length === ${submitsBeforeLow} && (() => { const n = document.querySelector('[data-testid="input-review"]'); return !!n && n.dataset.status === 'needs_choice' && n.textContent.includes('需要你决定') && !!document.querySelector('[data-testid="input-review-send-corrected"]'); })()`);
+  });
+  // Human decision from the sidebar sends once natively, records the raw words,
+  // retires the pending notice and clears the composer.
+  const submitsBeforeLowChoice = JSON.parse(await evaluate(`JSON.stringify(window.__ui.openedCalls.filter((x) => x.submitted === 'sess-ui'))`)).length;
+  await evaluate(`document.querySelector('[data-testid="input-review-option-0"]').click()`);
+  await waitFor('human picks an interpretation; pending notice becomes applied and the choice is routed as clarification', async () => {
+    const s = await apiState();
+    return s.journal.rawCount === beforeLow.journal.rawCount + 1 && s.inputReviews[0].status === 'resolved' && s.inputReviews[0].decision.label === '首页标题'
+      && prompts.length === promptsBeforeLow + 1 && JSON.stringify(prompts.at(-1)).includes('首页标题')
+      && await evaluate(`window.__ui.nativeInputs.get('sess-ui').state.draft === '' && window.__ui.openedCalls.filter((x) => x.submitted === 'sess-ui').length === ${submitsBeforeLowChoice + 1} && window.__ui.openedCalls.filter((x) => x.submitted === 'sess-ui').at(-1).text === ${JSON.stringify(rawLow)}`);
+  });
+
+  console.log(`UI smoke OK v0.20: model input review (auto-corrected typo notice, ambiguity continuation with sidebar decision, low-confidence hold and fail-safe fallback); update reminder on both sidebar and settings, shared forced-check refresh, persisted auto-check interval choices and live reschedule; stable adaptive polling and persisted active tab; composer + sidebar quick pause/resume; fresh-session guidance; consistent policy colours; native settings with bounded persisted recent-activity count; on-demand clearly labelled machine translation preserving original; keyboard/toggle folding without data loss; real folder detection plus reversible override warning; semantic colour hierarchy; native-composer draft sync; native right-sidebar page; unique-main identity and explicit takeover; read-only sibling UI; untruncated raw words only to main; living design versions/tombstones/restore; scoped worker; checkpoint; quiet self-report vs main-verified acceptance; stale acceptance; persistent revocable policy; cross-workspace isolation.`);
   console.log(`Final fixture v${st.version}: raw words=${(await apiState()).journal.rawCount}, design versions=${st.design.versions.length}, lanes=${st.lanes.length}, policy=${st.policy.mode}; ${prompts.length} prompts queued to main only.`);
 } catch (error) {
   console.error('UI smoke FAILED:', error.stack || error);

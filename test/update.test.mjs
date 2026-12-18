@@ -2,10 +2,14 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   CURRENT_VERSION,
+  DEFAULT_UPDATE_CHECK_MINUTES,
   REPO,
+  UPDATE_CHECK_MINUTES,
+  UPDATE_CHECK_OPTIONS,
   UPDATE_INTERVAL_MS,
   compareVersions,
   createUpdateChecker,
+  createUpdateScheduler,
   fetchLatest,
 } from '../lib/update.js';
 
@@ -138,4 +142,102 @@ test('failed checks retry sooner and concurrent checks share one request', async
   at += 5 * 60 * 1000;
   assert.equal((await checker.check()).status, 'available', 'failed check retries after five minutes');
   assert.equal(calls, 3);
+});
+
+test('update check interval is a server-owned six-hour default with bounded options', () => {
+  assert.equal(DEFAULT_UPDATE_CHECK_MINUTES, 360);
+  assert.equal(UPDATE_INTERVAL_MS, 360 * 60 * 1000);
+  assert.deepEqual([...UPDATE_CHECK_MINUTES], [30, 60, 180, 360, 720, 1440]);
+  assert.equal(UPDATE_CHECK_OPTIONS.length, UPDATE_CHECK_MINUTES.length);
+  assert.deepEqual(UPDATE_CHECK_OPTIONS.map((o) => o.minutes), [...UPDATE_CHECK_MINUTES]);
+  for (const option of UPDATE_CHECK_OPTIONS) {
+    assert.ok(Number.isInteger(option.minutes) && option.minutes > 0);
+    assert.equal(typeof option.label, 'string');
+    assert.ok(option.label.trim().length > 0);
+  }
+  assert.ok(UPDATE_CHECK_OPTIONS.some((o) => o.minutes === 360 && o.label.includes('默认')));
+  assert.ok(Object.isFrozen(UPDATE_CHECK_OPTIONS) && UPDATE_CHECK_OPTIONS.every(Object.isFrozen));
+});
+
+test('update checker accepts a live interval change and uses it for cache expiry', async () => {
+  let at = Date.UTC(2026, 11, 18, 0, 0, 0);
+  let calls = 0;
+  const checker = createUpdateChecker({
+    current: '0.18.0',
+    now: () => at,
+    fetchImpl: async () => { calls += 1; return json({ tag_name: 'v0.19.0' }); },
+  });
+  assert.equal(checker.intervalMs, UPDATE_INTERVAL_MS);
+  assert.equal((await checker.check()).status, 'available');
+  at += 29 * 60 * 1000;
+  assert.equal((await checker.check()).cached, true);
+  assert.equal(calls, 1);
+  assert.equal(checker.setIntervalMs(30 * 60 * 1000), 30 * 60 * 1000);
+  assert.equal(checker.intervalMs, 30 * 60 * 1000);
+  at += 2 * 60 * 1000;
+  const afterChange = await checker.check();
+  assert.equal(afterChange.cached, undefined, 'the shorter chosen interval is honored immediately');
+  assert.equal(calls, 2);
+  checker.setIntervalMs(24 * 60 * 60 * 1000);
+  at += 60 * 60 * 1000;
+  assert.equal((await checker.check()).cached, true, 'a longer interval keeps the cached result longer');
+  assert.equal(calls, 2);
+  assert.throws(() => checker.setIntervalMs(0), /UPDATE_INTERVAL_INVALID/);
+  assert.throws(() => checker.setIntervalMs('360'), /UPDATE_INTERVAL_INVALID/);
+  assert.equal(checker.intervalMs, 24 * 60 * 60 * 1000, 'an invalid change leaves the previous interval intact');
+});
+
+test('update scheduler re-arms immediately, coalesces live reschedules, and stops cleanly', async () => {
+  let nextId = 0;
+  const timers = new Map();
+  const setTimer = (fn, ms) => { const id = ++nextId; timers.set(id, { fn, ms }); return id; };
+  const clearTimer = (id) => { timers.delete(id); };
+  const pending = () => [...timers.values()].map((t) => t.ms);
+  const fire = async (ms) => {
+    const found = [...timers.entries()].find(([, t]) => t.ms === ms);
+    if (!found) throw new Error(`no timer for ${ms}`);
+    timers.delete(found[0]);
+    await found[1].fn();
+  };
+  let calls = 0;
+  let release = null;
+  let gate = null;
+  const scheduler = createUpdateScheduler({
+    intervalMs: 6 * 60 * 60 * 1000,
+    delayMs: 2500,
+    setTimer,
+    clearTimer,
+    check: async () => {
+      calls += 1;
+      if (gate) await gate;
+    },
+  });
+  assert.equal(scheduler.intervalMs, 6 * 60 * 60 * 1000);
+  scheduler.start();
+  scheduler.start();
+  assert.deepEqual(pending(), [2500], 'start is idempotent and waits for the startup delay');
+  await fire(2500);
+  assert.equal(calls, 1);
+  assert.deepEqual(pending(), [6 * 60 * 60 * 1000], 'a completed check uses the chosen interval');
+  scheduler.reschedule(30 * 60 * 1000);
+  assert.equal(scheduler.intervalMs, 30 * 60 * 1000);
+  assert.deepEqual(pending(), [30 * 60 * 1000], 'idle reschedule clears the old timer and arms the new one');
+
+  gate = new Promise((resolve) => { release = resolve; });
+  const running = fire(30 * 60 * 1000);
+  await Promise.resolve();
+  assert.equal(calls, 2, 'timer fired and check is in flight');
+  scheduler.reschedule(60 * 60 * 1000);
+  assert.deepEqual(pending(), [], 'no overlapping timer while the current check is running');
+  scheduler.reschedule(24 * 60 * 60 * 1000);
+  assert.deepEqual(pending(), [], 'multiple live changes coalesce to the latest interval');
+  release();
+  await running;
+  assert.deepEqual(pending(), [24 * 60 * 60 * 1000], 'the latest interval is armed after the in-flight check finishes');
+  assert.throws(() => scheduler.reschedule(-1), /UPDATE_INTERVAL_INVALID/);
+  assert.equal(scheduler.intervalMs, 24 * 60 * 60 * 1000);
+  scheduler.stop();
+  assert.deepEqual(pending(), []);
+  scheduler.start();
+  assert.deepEqual(pending(), [], 'a stopped scheduler cannot be restarted by accident');
 });

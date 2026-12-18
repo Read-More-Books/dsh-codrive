@@ -13,6 +13,16 @@ test('request analysis proposes editable goal, constraints and tasks without sid
   assert.match(a.analysis, /确认前不会发送/);
 });
 
+test('negative verb keeps its object: 先不动手 is never miswritten as 先改动手', () => {
+  assert.equal(normalizeConstraint('先不动手，先向我确认'), '禁止：先动手；要求：先向你确认');
+  assert.equal(normalizeConstraint('不要动这个文件'), '禁止：动这个文件');
+  assert.equal(normalizeConstraint('不得改动'), '禁止：改动');
+  const a = analyzeRequest('深化双引号识别的机制，可能是强调，可能是专业名词，可能是引用等等。另外，搜寻相关的项目，分析利弊，觉得有价值等等返回给我，先不动手，先向我确认。');
+  assert.deepEqual(a.constraints, ['禁止：先动手；要求：先向你确认']);
+  assert.equal(a.constraints.some((rule) => rule.includes('改动手')), false);
+  assert.equal(normalizeConstraint(a.constraints[0]), a.constraints[0], 'normalization is idempotent');
+});
+
 test('parsed hard constraints use explicit rule wording while the raw request stays verbatim', () => {
   const raw = '增加自动检查更新，这是仓库：https://github.com/Read-More-Books/dsh-codrive。硬约束除了用户在侧边直接添加的话语以外，插件从用户请求中解析出来的约束要显示解析之后的话，不要直接显示用户的原话，以便用户观察插件的解析结果。';
   const a = analyzeRequest(raw);
