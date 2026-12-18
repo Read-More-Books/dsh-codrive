@@ -91,7 +91,7 @@ test('tool schemas stay compact while keeping every public action, field and bou
   const expectedNames = ['codrive_ask', 'codrive_brief', 'codrive_dispatch', 'codrive_history', 'codrive_lane', 'codrive_spec', 'codrive_verify'];
   assert.deepEqual([...h.tools.keys()].sort(), expectedNames);
   const expectedKeys = {
-    codrive_brief: ['action', 'kind', 'id', 'text', 'rationale', 'include_retired'],
+    codrive_brief: ['action', 'kind', 'id', 'text', 'rationale', 'scope', 'decision', 'replacementId', 'reason', 'include_retired'],
     codrive_spec: ['action', 'parentVersion', 'title', 'goals', 'constraints', 'requirements', 'assumptions', 'unknowns', 'changeKind', 'changeSummary', 'sourceUtteranceIds', 'version', 'reason'],
     codrive_ask: ['action', 'id', 'question', 'context', 'options', 'recommended', 'rationale', 'risk', 'reversible', 'impact'],
     codrive_dispatch: ['utteranceId', 'action', 'targetLaneId', 'title', 'brief', 'priority', 'dependsOn', 'specVersion', 'requirementIds', 'acceptance', 'text', 'detail'],
@@ -105,7 +105,7 @@ test('tool schemas stay compact while keeping every public action, field and bou
     assert.equal(tool.parameters.additionalProperties, false, name);
     assert.ok(tool.description.length > 80, name);
   }
-  assert.deepEqual(h.tools.get('codrive_brief').parameters.properties.action.enum, ['read', 'set_goal', 'add', 'update', 'retire']);
+  assert.deepEqual(h.tools.get('codrive_brief').parameters.properties.action.enum, ['read', 'set_goal', 'add', 'update', 'retire', 'supersede']);
   assert.deepEqual(h.tools.get('codrive_brief').parameters.properties.kind.enum, ['constraint', 'decision', 'contract', 'artifact', 'note']);
   assert.deepEqual(h.tools.get('codrive_spec').parameters.properties.action.enum, ['read', 'save', 'restore', 'versions']);
   assert.deepEqual(h.tools.get('codrive_ask').parameters.properties.action.enum, ['ask', 'list', 'cancel']);
@@ -880,6 +880,105 @@ test('intake_record never turns a quoted instruction into a rule and never overw
   assert.equal(confirmed.by.role, 'human');
   assert.match(confirmed.rationale, /用户确认的解析/);
   assert.equal(confirmed.autoParsed, undefined);
+});
+
+test('host dictionary persists, rejects duplicates, and protects terms through the real preflight path', async () => {
+  const h = harness();
+  const route = h.routes[0];
+  let res = await post(route, 'set_settings', { sessionId: 'sess-a', userDictionary: ['Ponytail', 'dsh-codrive'] });
+  assert.equal(res.status, 200);
+  assert.deepEqual(res.json.settings.userDictionary, ['Ponytail', 'dsh-codrive']);
+  assert.equal(JSON.parse(readFileSync(join(h.stateDir, 'settings.json'), 'utf8')).userDictionary[0], 'Ponytail');
+  res = await post(route, 'settings', { sessionId: 'sess-a' });
+  assert.deepEqual(res.json.settings.userDictionary, ['Ponytail', 'dsh-codrive']);
+  res = await post(route, 'set_settings', { sessionId: 'sess-a', userDictionary: [' Ponytail ', 'ponytail', 'dsh-codrive'] });
+  assert.equal(res.status, 200);
+  assert.deepEqual(res.json.settings.userDictionary, ['Ponytail', 'dsh-codrive'], 'duplicates are normalized instead of stored twice');
+  for (const bad of [['x'.repeat(41)], 'not-an-array', ['   ']]) {
+    const rejected = await post(route, 'set_settings', { sessionId: 'sess-a', userDictionary: bad });
+    assert.equal(rejected.status, 400);
+  }
+  assert.deepEqual((await post(route, 'settings', { sessionId: 'sess-a' })).json.settings.userDictionary, ['Ponytail', 'dsh-codrive']);
+  const reply = JSON.stringify({
+    corrected: '请把 Ponytale 和 Tailscale 配置好',
+    corrections: [
+      { from: 'Ponytail', to: 'Ponytale', reason: '猜测拼写' },
+      { from: 'tailscale', to: 'Tailscale', reason: '产品名大小写' },
+    ],
+    ambiguity: null, confidence: 'high', needsChoice: false, summary: '校订',
+  });
+  const calls = fakeModel(h, [reply]);
+  res = await post(route, 'intake_prepare', { sessionId: 'sess-a', raw: '请把 Ponytail 和 tailscale 配置好' });
+  assert.equal(res.status, 200);
+  assert.equal(calls(), 1);
+  assert.equal(res.json.corrected, '请把 Ponytail 和 Tailscale 配置好');
+  assert.equal(res.json.state.inputReviews[0].corrected, '请把 Ponytail 和 Tailscale 配置好');
+});
+
+test('host correction RPC applies decisions one by one and sign-off closes further edits', async () => {
+  const h = harness();
+  const route = h.routes[0];
+  const raw = '请把 tailscale 和 ponatail 改好';
+  fakeModel(h, [JSON.stringify({
+    corrected: '请把 Tailscale 和 Ponytail 改好',
+    corrections: [{ from: 'tailscale', to: 'Tailscale' }, { from: 'ponatail', to: 'Ponytail' }],
+    ambiguity: null, confidence: 'high', needsChoice: false, summary: '名称校订',
+  })]);
+  let res = await post(route, 'intake_prepare', { sessionId: 'sess-a', raw });
+  assert.equal(res.status, 200);
+  const first = res.json.review;
+  assert.ok(first.corrections.length >= 3);
+  res = await post(route, 'intake_review_correction', { sessionId: 'sess-a', id: first.id, correctionId: first.corrections[1].id, decision: 'ignored' });
+  assert.equal(res.status, 200);
+  assert.equal(res.json.changed, true);
+  assert.equal(res.json.review.corrected, '请把 Tailscale 和 ponytail 改好');
+  assert.equal(res.json.review.correctionTrail.at(-1).action, 'ignored');
+  assert.equal(res.json.review.correctionTrail.at(-1).by.role, 'human');
+  assert.equal(res.json.state.inputReviews.find((r) => r.id === first.id).correctionTrail.length, 1);
+  res = await post(route, 'intake_record', { sessionId: 'sess-a', raw, corrected: res.json.review.corrected, reviewId: first.id });
+  assert.equal(res.status, 200);
+  const signed = res.json.state.inputReviews.find((r) => r.id === first.id);
+  assert.equal(signed.status, 'applied');
+  assert.equal(signed.signoff.status, 'signed');
+  assert.equal(signed.signoff.by.role, 'human');
+  assert.equal(signed.signoff.choice, 'corrected');
+  res = await post(route, 'intake_review_correction', { sessionId: 'sess-a', id: first.id, correctionId: first.corrections[1].id, decision: 'accepted' });
+  assert.notEqual(res.status, 200);
+  assert.match(res.json.error, /签收|关闭/);
+});
+
+test('host goal and decision RPCs preserve human protection and expose confirmation and invalidation', async () => {
+  const h = harness();
+  const route = h.routes[0];
+  let res = await post(route, 'intake_record', { sessionId: 'sess-a', raw: '设计一个导出工具，方便团队以后复用。' });
+  assert.equal(res.status, 200);
+  assert.equal(res.json.state.goal.confirmation.status, 'unconfirmed');
+  res = await post(route, 'confirm_goal', { sessionId: 'sess-a' });
+  assert.equal(res.status, 200);
+  assert.equal(res.json.confirmed, true);
+  assert.equal(res.json.state.goal.confirmation.status, 'confirmed');
+  assert.equal(res.json.state.goal.by.name, '请求解析器');
+  assert.equal(res.json.state.goal.provenance.origin, 'parser');
+  const overwrite = await h.tools.get('codrive_brief').execute({ action: 'set_goal', text: 'agent 想覆盖' }, h.execFor('sess-a'));
+  assert.match(overwrite, /不能直接覆盖|用户手写|失败/);
+  res = await post(route, 'state', { sessionId: 'sess-a' });
+  assert.equal(res.json.state.goal.text, '设计一个导出工具，方便团队以后复用');
+  assert.equal((await post(route, 'confirm_goal', { sessionId: 'sess-a' })).json.confirmed, false);
+
+  res = await post(route, 'add_entry', { sessionId: 'sess-a', kind: 'decision', text: '先用 JSON 存储', decision: { background: '数据量小。', alternatives: ['SQLite'], cost: '写入变多后查询不便。', boundary: '单工作区。' } });
+  assert.equal(res.status, 200);
+  const oldId = res.json.state.entries.find((e) => e.text === '先用 JSON 存储').id;
+  res = await post(route, 'add_entry', { sessionId: 'sess-a', kind: 'decision', text: '改用 SQLite', decision: { background: '事件量增加。', alternatives: ['继续 JSON'], boundary: '本机。' } });
+  const newId = res.json.state.entries.find((e) => e.text === '改用 SQLite').id;
+  assert.equal(res.status, 200);
+  res = await post(route, 'supersede_decision', { sessionId: 'sess-a', id: oldId, replacementId: newId, reason: '写入量超出边界' });
+  assert.equal(res.status, 200);
+  assert.equal(res.json.superseded, oldId);
+  const state = res.json.state;
+  assert.equal(state.entries.find((e) => e.id === oldId).status, 'superseded');
+  assert.equal(state.entries.find((e) => e.id === oldId).supersededBy, newId);
+  assert.deepEqual(state.entries.find((e) => e.id === newId).decision.supersedes, [oldId]);
+  assert.equal(state.entries.find((e) => e.id === oldId).decision.background, '数据量小。');
 });
 
 function fakeModel(h, replies) {

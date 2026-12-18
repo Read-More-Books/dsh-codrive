@@ -30,9 +30,14 @@ window.__ModuleLoader__.load({
       kind: 'constraint',
       text: '',
       rationale: '',
+      scope: 'shared',
+      addDecision: null,
       editingId: null,
       editText: '',
       editRationale: '',
+      editScope: 'shared',
+      editDecision: null,
+      dictTerm: '',
     });
     function getDraft(sessionId) {
       return { ...EMPTY_DRAFT, ...(DRAFTS.get(sessionId) || {}) };
@@ -681,6 +686,36 @@ window.__ModuleLoader__.load({
 .cdv-review-small{font-size:11px;padding:4px 9px;}
 .cdv-fold-bar{display:flex;flex-wrap:wrap;gap:5px;padding:2px 0 3px;}
 .cdv-fold-chip{font-size:11px;padding:3px 8px;border-radius:999px;border:1px solid rgba(148,163,184,.35);}
+.cdv-evidence,.cdv-decision-record{margin-top:6px;padding:7px 9px;border-radius:8px;border:1px solid rgba(148,163,184,.25);background:rgba(148,163,184,.06);font-size:11.5px;line-height:1.65;color:var(--dsw-alias-label-secondary,#9fb0c7);white-space:pre-wrap;overflow-wrap:anywhere;}
+.cdv-decision-record{border-left:3px solid rgba(139,92,246,.6);}
+.cdv-provenance-quote{margin-top:3px;padding-left:7px;border-left:2px solid rgba(139,92,246,.55);}
+.cdv-provenance-quote b,.cdv-decision-record b{color:var(--dsw-alias-label-primary,#cbd5e1);font-weight:600;}
+.cdv-evidence details{margin-top:3px;}
+.cdv-evidence summary{cursor:pointer;color:#93c5fd;}
+.cdv-evidence-history{margin-top:4px;padding-top:4px;border-top:1px dashed rgba(148,163,184,.28);}
+.cdv-correction-item{padding:6px 8px;border-radius:8px;border:1px solid rgba(148,163,184,.24);background:rgba(148,163,184,.05);display:flex;flex-direction:column;gap:4px;}
+.cdv-correction-item+.cdv-correction-item{margin-top:5px;}
+.cdv-correction-item[data-decision="ignored"]{opacity:.78;background:rgba(248,113,113,.05);}
+.cdv-correction-item[data-decision="pending"]{border-color:rgba(251,191,36,.45);background:rgba(251,191,36,.06);}
+.cdv-correction-actions{display:flex;flex-wrap:wrap;gap:5px;align-items:center;}
+.cdv-correction-actions .cdv-review-small[data-active="true"]{border-color:#60a5fa;background:rgba(96,165,250,.2);color:#bfdbfe;opacity:1;}
+.cdv-correction-reason{display:block;margin-top:2px;opacity:.82;}
+.cdv-signoff{padding-top:6px;border-top:1px dashed rgba(148,163,184,.28);}
+.cdv-signoff[data-status="signed"]{color:#86efac;}
+.cdv-signoff-text{margin-top:3px;white-space:pre-wrap;overflow-wrap:anywhere;color:var(--dsw-alias-label-primary,#cbd5e1);}
+.cdv-signoff-history{margin-top:3px;color:var(--dsw-alias-label-secondary,#9fb0c7);}
+.cdv-signoff-history summary{cursor:pointer;color:#93c5fd;}
+.cdv-dictionary-card{display:flex;flex-direction:column;gap:7px;padding:10px 12px;border-style:dashed;}
+.cdv-dictionary-title{font-size:12.5px;font-weight:650;}
+.cdv-dictionary-chips{display:flex;flex-wrap:wrap;gap:5px;}
+.cdv-dictionary-chip{display:inline-flex;align-items:center;gap:3px;padding:2px 5px 2px 8px;border-radius:999px;border:1px solid rgba(139,92,246,.45);background:rgba(139,92,246,.12);font-size:11.5px;line-height:1.6;}
+.cdv-dictionary-remove{border:0;background:transparent;color:inherit;cursor:pointer;padding:0 3px;font-size:14px;line-height:1;opacity:.75;}
+.cdv-dictionary-remove:hover:not(:disabled){opacity:1;color:#fca5a5;}
+.cdv-dictionary-remove:disabled{opacity:.4;cursor:default;}
+.cdv-dictionary-form{display:flex;flex-wrap:wrap;gap:6px;align-items:center;}
+.cdv-dictionary-form .cdv-input{flex:1;min-width:150px;min-height:30px;box-sizing:border-box;border:1px solid rgba(148,163,184,.36);border-radius:8px;padding:5px 8px;background:rgba(148,163,184,.08);color:var(--dsw-alias-label-primary,#e5edf8);font:inherit;font-size:12px;}
+.cdv-dictionary-form .cdv-input:focus{outline:1px solid #60a5fa;border-color:#60a5fa;}
+.cdv-settings-row .cdv-dictionary-chips{margin:2px 0;}
 
 `;
 
@@ -712,9 +747,16 @@ window.__ModuleLoader__.load({
       const [kind, setKind] = useState(initial.kind || 'constraint');
       const [text, setText] = useState(initial.text);
       const [rationale, setRationale] = useState(initial.rationale);
+      const [scope, setScope] = useState(initial.scope || 'shared');
+      const [addDecision, setAddDecision] = useState(initial.addDecision || {});
       const [editingId, setEditingId] = useState(initial.editingId);
       const [editText, setEditText] = useState(initial.editText);
       const [editRationale, setEditRationale] = useState(initial.editRationale);
+      const [editScope, setEditScope] = useState(initial.editScope || 'shared');
+      const [editDecision, setEditDecision] = useState(initial.editDecision || {});
+      const [replacing, setReplacing] = useState(null);
+      const [replacementId, setReplacementId] = useState('');
+      const [replacementReason, setReplacementReason] = useState('');
       const [confirmClearGoal, setConfirmClearGoal] = useState(false);
       const [folds, toggleFold] = useSectionFolds('brief', sessionId);
       const limits = view.limits || {};
@@ -723,13 +765,34 @@ window.__ModuleLoader__.load({
       const kindMeta = (k) => view.kinds?.[k] || { label: k, hint: '', definition: '', useFor: '', notFor: '', placeholder: '' };
       const active = view.entries.filter((e) => e.status === 'active');
       const retired = view.entries.filter((e) => e.status === 'retired');
+      const supersededEntries = view.entries.filter((e) => e.status === 'superseded');
+      const scopes = view.scopes || {};
+      const confirmations = view.confirmationStates || {};
+      const origins = view.provenanceOrigins || {};
       const foldItems = [['goal', '目标']];
       KIND_ORDER.forEach((k) => { if (active.some((e) => e.kind === k)) foldItems.push([`kind-${k}`, kindMeta(k).label]); });
+      if (supersededEntries.length) foldItems.push(['superseded', '已失效决策']);
       foldItems.push(['add', '添加共识']);
       if (view.events.length > 0) foldItems.push(['activity', '最近动态']);
       const isEmpty = !view.goal && active.length === 0;
       const draft = getDraft(sessionId);
       const addHasDraft = hasAddDraft(draft);
+      const decisionBlank = (d) => !['background', 'cost', 'boundary'].some((k) => String(d?.[k] || '').trim()) && !(Array.isArray(d?.alternatives) ? d.alternatives : String(d?.alternatives || '').split('\n')).some((v) => String(v || '').trim());
+      const decisionOf = (d) => {
+        const value = { background: String(d?.background || '').trim(), cost: String(d?.cost || '').trim(), boundary: String(d?.boundary || '').trim(), alternatives: (Array.isArray(d?.alternatives) ? d.alternatives : String(d?.alternatives || '').split('\n')).map((v) => String(v || '').trim()).filter(Boolean) };
+        return Object.fromEntries(Object.entries(value).filter(([, v]) => (Array.isArray(v) ? v.length : v)));
+      };
+      const decisionEqual = (a, b) => JSON.stringify(decisionOf(a)) === JSON.stringify(decisionOf(b));
+      const changeDecision = (which, field, value) => {
+        const next = { ...((which === 'add' ? addDecision : editDecision) || {}), [field]: value };
+        if (which === 'add') {
+          setAddDecision(next);
+          saveDraft(sessionId, { adding: true, addDecision: next });
+        } else {
+          setEditDecision(next);
+          saveDraft(sessionId, { editingId, editDecision: next });
+        }
+      };
       const goalDirty = goalDraft.trim() !== (view.goal ? view.goal.text : '');
 
       const startGoal = () => {
@@ -806,14 +869,41 @@ window.__ModuleLoader__.load({
         setRationale(value);
         saveDraft(sessionId, { adding: true, rationale: value });
       };
+      const changeScope = (which, value) => {
+        if (which === 'add') {
+          setScope(value);
+          saveDraft(sessionId, { adding: true, scope: value });
+        } else {
+          setEditScope(value);
+          saveDraft(sessionId, { editingId, editScope: value });
+        }
+      };
+      const scopeSelect = (which, value) => h('label', { className: 'cdv-field' },
+        h('span', { className: 'cdv-field-label' }, '作用域'),
+        h('select', { className: 'cdv-input', value: value || 'shared', 'aria-label': '作用域', onChange: (ev) => changeScope(which, ev.target.value) },
+          Object.entries(scopes).map(([key, meta]) => h('option', { key, value: key }, `${meta.label || key}${meta.hint ? ` — ${meta.hint}` : ''}`))),
+      );
+      const decisionFields = (which, value) => h('fieldset', { className: 'cdv-decision-fields', style: { border: '1px solid var(--dsw-alias-border-subtle,#d9dee8)', borderRadius: 10, padding: '8px', margin: '8px 0' } },
+        h('legend', { className: 'cdv-field-label' }, '决策记录 · 背景、备选与代价（可选，但建议留下便于复盘）'),
+        h('label', { className: 'cdv-field' }, h('span', { className: 'cdv-field-label' }, '背景 / 为什么需要决定'),
+          h('textarea', { className: 'cdv-textarea', value: value?.background || '', maxLength: limits.decisionBackground || 1200, 'aria-label': '决策背景', onChange: (ev) => changeDecision(which, 'background', ev.target.value) })),
+        h('label', { className: 'cdv-field' }, h('span', { className: 'cdv-field-label' }, '备选方案（每行一个）'),
+          h('textarea', { className: 'cdv-textarea', value: Array.isArray(value?.alternatives) ? value.alternatives.join('\n') : (value?.alternatives || ''), 'aria-label': '备选方案', placeholder: '每行一个，最多 8 项', onChange: (ev) => changeDecision(which, 'alternatives', ev.target.value) })),
+        h('label', { className: 'cdv-field' }, h('span', { className: 'cdv-field-label' }, '代价 / 后果'),
+          h('textarea', { className: 'cdv-textarea', value: value?.cost || '', maxLength: limits.decisionCost || 1000, 'aria-label': '决策代价或后果', onChange: (ev) => changeDecision(which, 'cost', ev.target.value) })),
+        h('label', { className: 'cdv-field' }, h('span', { className: 'cdv-field-label' }, '适用边界（何时需要重新考虑）'),
+          h('textarea', { className: 'cdv-textarea', value: value?.boundary || '', maxLength: limits.decisionBoundary || 800, 'aria-label': '决策适用边界', onChange: (ev) => changeDecision(which, 'boundary', ev.target.value) })),
+      );
       const submitEntry = async () => {
         if (!text.trim() || busy) return;
-        const done = await mutate('add_entry', { kind, text, rationale: rationale.trim() || undefined }, 'add_entry');
+        const done = await mutate('add_entry', { kind, text, rationale: rationale.trim() || undefined, scope, ...(kind === 'decision' ? { decision: decisionOf(addDecision) } : {}) }, 'add_entry');
         if (done) {
           setText('');
           setRationale('');
+          setScope('shared');
+          setAddDecision({});
           setAdding(false);
-          saveDraft(sessionId, { adding: false, text: '', rationale: '', kind });
+          saveDraft(sessionId, { adding: false, text: '', rationale: '', kind, scope: 'shared', addDecision: {} });
           setFlash({ tone: 'ok', text: `已记下这条${kindMeta(kind).label}，同工作区的成员已可见。` });
         }
       };
@@ -822,7 +912,9 @@ window.__ModuleLoader__.load({
         setEditingId(e.id);
         setEditText(e.text);
         setEditRationale(e.rationale || '');
-        saveDraft(sessionId, { editingId: e.id, editText: e.text, editRationale: e.rationale || '' });
+        setEditScope(e.scope || 'shared');
+        setEditDecision(e.decision || {});
+        saveDraft(sessionId, { editingId: e.id, editText: e.text, editRationale: e.rationale || '', editScope: e.scope || 'shared', editDecision: e.decision || {} });
         setFlash(null);
       };
       const changeEditText = (value) => {
@@ -837,16 +929,21 @@ window.__ModuleLoader__.load({
         setEditingId(null);
         setEditText('');
         setEditRationale('');
-        saveDraft(sessionId, { editingId: null, editText: '', editRationale: '' });
+        setEditScope('shared');
+        setEditDecision({});
+        saveDraft(sessionId, { editingId: null, editText: '', editRationale: '', editScope: 'shared', editDecision: {} });
       };
       const submitEdit = async (id) => {
         if (!editText.trim() || busy) return;
-        const done = await mutate('update_entry', { id, text: editText, rationale: editRationale.trim() }, `edit:${id}`);
+        const original = view.entries.find((it) => it.id === id);
+        const done = await mutate('update_entry', { id, text: editText, rationale: editRationale.trim(), scope: editScope, ...(original?.kind === 'decision' ? { decision: decisionOf(editDecision) } : {}) }, `edit:${id}`);
         if (done) {
           setEditingId(null);
           setEditText('');
           setEditRationale('');
-          saveDraft(sessionId, { editingId: null, editText: '', editRationale: '' });
+          setEditScope('shared');
+          setEditDecision({});
+          saveDraft(sessionId, { editingId: null, editText: '', editRationale: '', editScope: 'shared', editDecision: {} });
           setFlash({ tone: 'ok', text: `已修订 ${id} 并记录修订前后内容。` });
         }
       };
@@ -859,6 +956,18 @@ window.__ModuleLoader__.load({
         const done = await mutate('retire_entry', { id }, `retire:${id}`);
         if (done) {
           setFlash({ tone: 'ok', text: `已移除 ${id}，它不再进入简报。`, actionLabel: '撤销', onAction: () => restoreEntry(id) });
+        }
+      };
+      const confirmEntry = async (id) => {
+        const done = await mutate('confirm_entry', { id }, `confirm:${id}`);
+        if (done) setFlash({ tone: 'ok', text: `已确认 ${id}：文字保留自动提取来源，同时标记为你确认过的受保护内容。` });
+      };
+      const supersedeDecision = async (id) => {
+        if (!replacementId || busy) return;
+        const done = await mutate('supersede_decision', { id, replacementId, reason: replacementReason.trim() || undefined }, `supersede:${id}`);
+        if (done) {
+          setReplacing(null); setReplacementId(''); setReplacementReason('');
+          setFlash({ tone: 'ok', text: `${id} 已标记为被 ${replacementId} 取代；历史保留在已失效决策中。` });
         }
       };
       const eventLimit = [10, 20, 30, 50].includes(Number(view.eventLimit)) ? Number(view.eventLimit) : 10;
@@ -918,6 +1027,13 @@ window.__ModuleLoader__.load({
                   view.goal.autoParsed && !isHumanOwned(view.goal) && h('span', { className: 'cdv-chip cdv-chip-auto', title: '由本地请求解析器自动提取，尚未经用户确认；可以直接修订，或在下方草案处确认后归你保护。' }, '自动提取 · 未确认'),
                   h('span', { title: fullTime(view.goal.at) }, `${whoLabel(view.goal.by)} · ${fmtTime(view.goal.at)} 更新`),
                 ),
+                evidenceView({ ...view.goal, id: 'goal' }),
+                view.goal.confirmation?.status !== 'confirmed' && h('div', { className: 'cdv-row', style: { marginTop: 6 } },
+                  h('button', { type: 'button', className: 'cdv-btn cdv-btn-primary cdv-review-small', disabled: !!busy, 'data-testid': 'goal-confirm', onClick: async () => {
+                    const done = await mutate('confirm_goal', {}, 'confirm_goal');
+                    if (done) setFlash({ tone: 'ok', text: '已确认目标；自动提取来源保留，目标转为受保护的用户确认内容。' });
+                  } }, busy === 'confirm_goal' ? '确认中…' : '确认这个目标'),
+                ),
               )
             : h(
                 React.Fragment,
@@ -926,6 +1042,44 @@ window.__ModuleLoader__.load({
                 h('div', { className: 'cdv-row', style: { marginTop: 8 } }, h('button', { type: 'button', className: 'cdv-btn cdv-btn-primary', onClick: startGoal }, '设定目标')),
               ),
       );
+
+      function evidenceView(e) {
+        const p = e.provenance || {};
+        const c = e.confirmation || { status: 'unconfirmed' };
+        const trace = Array.isArray(e.confirmationTrace) ? e.confirmationTrace : [];
+        const actions = { migrated: '旧数据补全', confirmed: '确认', edited: '改写', ignored: '忽略', retired: '移除', restored: '恢复', superseded: '失效', reopened: '撤回忽略' };
+        return h('div', { className: 'cdv-evidence', 'data-testid': `evidence-${e.id || 'goal'}` },
+          h('div', { className: 'cdv-meta' },
+            h('span', { className: 'cdv-chip cdv-chip-neutral' }, `${origins[p.origin] || p.origin || '来源未知'} · 来源`),
+            h('span', { className: 'cdv-chip cdv-chip-neutral' }, `${confirmations[c.status] || c.status || '未确认草稿'} · 确认态`),
+            h('span', null, `作用域：${scopes[e.scope || 'shared']?.label || e.scope || '共享库'}`),
+            h('span', null, e.editState === 'edited' || e.editedAt || e.edits > 0 ? '已被用户改写' : '未改写'),
+          ),
+          p.quote && h('div', { className: 'cdv-provenance-quote' }, h('b', null, '来源引文：'), `“${p.quote}”`),
+          p.parser && h('div', { className: 'cdv-hint' }, `解析器：${p.parser}${p.utteranceId ? ` · 来源 ${p.utteranceId}` : ''}${p.reviewId ? ` · 审阅 ${p.reviewId}` : ''}`),
+          e.provenanceNote && h('div', { className: 'cdv-hint' }, e.provenanceNote),
+          trace.length > 0 && h('details', { className: 'cdv-revisions' },
+            h('summary', null, `确认与操作留痕（${trace.length}）`),
+            trace.map((t, i) => h('div', { className: 'cdv-revision', key: `${t.at || 'migrated'}-${i}` },
+              h('div', { className: 'cdv-meta', style: { marginLeft: 0 } }, h('b', null, actions[t.action] || t.action || '记录'), ` · ${t.at ? fullTime(t.at) : '时间未知'}`),
+              h('div', { className: 'cdv-hint' }, `${whoLabel(t.by)}${t.note ? ` · ${t.note}` : ''}${Array.isArray(t.changed) && t.changed.length ? ` · 改动字段：${t.changed.join('、')}` : ''}${t.previous ? ` · 此前：${t.previous}` : ''}${t.byEntry ? ` · 被 ${t.byEntry} 取代` : ''}${t.reason ? ` · ${t.reason}` : ''}`),
+            )),
+          ),
+        );
+      }
+      const decisionRecordView = (e) => {
+        if (e.kind !== 'decision') return null;
+        const d = e.decision || {};
+        const has = d.background || d.cost || d.boundary || (Array.isArray(d.alternatives) && d.alternatives.length) || (Array.isArray(d.supersedes) && d.supersedes.length);
+        if (!has) return null;
+        return h('div', { className: 'cdv-decision-record', 'data-testid': `decision-record-${e.id}` },
+          d.background && h('div', null, h('b', null, '背景：'), d.background),
+          d.cost && h('div', null, h('b', null, '代价 / 后果：'), d.cost),
+          d.boundary && h('div', null, h('b', null, '适用边界：'), d.boundary),
+          Array.isArray(d.alternatives) && d.alternatives.length > 0 && h('div', null, h('b', null, '当时的备选方案：'), h('ul', null, d.alternatives.map((a, i) => h('li', { key: i }, a)))),
+          Array.isArray(d.supersedes) && d.supersedes.length > 0 && h('div', null, h('b', null, '取代了：'), d.supersedes.join('、')),
+        );
+      };
 
       const entryView = (e) => {
         const editing = editingId === e.id;
@@ -948,6 +1102,8 @@ window.__ModuleLoader__.load({
                 }
               },
             }),
+            e.kind === 'decision' && decisionFields('edit', editDecision),
+            scopeSelect('edit', editScope),
             h(
               'label',
               { className: 'cdv-field' },
@@ -964,7 +1120,7 @@ window.__ModuleLoader__.load({
             h(
               'div',
               { className: 'cdv-row' },
-              h('button', { type: 'button', className: 'cdv-btn cdv-btn-primary', disabled: !!busy || !editText.trim() || (editText === e.text && editRationale.trim() === (e.rationale || '')), onClick: () => submitEdit(e.id) }, busy === `edit:${e.id}` ? '保存中…' : '保存修订'),
+              h('button', { type: 'button', className: 'cdv-btn cdv-btn-primary', disabled: !!busy || !editText.trim() || (editText === e.text && editRationale.trim() === (e.rationale || '') && (editScope || 'shared') === (e.scope || 'shared') && (e.kind !== 'decision' || decisionEqual(editDecision, e.decision))), onClick: () => submitEdit(e.id) }, busy === `edit:${e.id}` ? '保存中…' : '保存修订'),
               h('button', { type: 'button', className: 'cdv-btn cdv-btn-ghost', disabled: !!busy, onClick: cancelEdit }, '取消'),
               h('span', { className: 'cdv-hint', style: { marginLeft: 'auto' } }, `${editText.length}/${limits.entryText || 2000}`),
             ),
@@ -977,6 +1133,13 @@ window.__ModuleLoader__.load({
           { className: 'cdv-entry', key: e.id, 'data-kind': e.kind },
           h('div', { className: 'cdv-entry-top' }, h('span', { className: 'cdv-id', title: `条目 ${e.id}` }, e.id), h('div', { className: 'cdv-text' }, e.text)),
           e.rationale && h('div', { className: 'cdv-rationale' }, e.rationale),
+          decisionRecordView(e),
+          evidenceView({ ...e, id: e.id }),
+          e.status === 'superseded' && h('div', { className: 'cdv-decision-record', style: { borderLeft: '3px solid #d97706', paddingLeft: 8 } },
+            h('b', null, `已失效：被 ${e.supersededBy || '另一条决策'} 取代`),
+            e.supersededReason && h('div', null, `原因：${e.supersededReason}`),
+            h('div', { className: 'cdv-hint' }, `${whoLabel(e.supersededByActor)} · ${e.supersededAt ? fullTime(e.supersededAt) : '时间未知'}`),
+          ),
           h(
             'div',
             { className: 'cdv-meta' },
@@ -989,9 +1152,25 @@ window.__ModuleLoader__.load({
             h(
               'div',
               { className: 'cdv-entry-actions' },
-              h('button', { type: 'button', className: 'cdv-actionbtn', disabled: !!busy, onClick: () => startEdit(e), title: `修订 ${e.id}`, 'aria-label': `编辑 ${e.id}` }, h(Icon, { name: 'edit', size: 12 }), '编辑'),
-              h('button', { type: 'button', className: 'cdv-actionbtn', disabled: !!busy, 'data-danger': 'true', onClick: () => retireEntry(e.id), title: '移除后不再生效，可在提示条撤销', 'aria-label': `移除 ${e.id}` }, '移除'),
+              e.status === 'active' && e.confirmation?.status !== 'confirmed' && h('button', { type: 'button', className: 'cdv-actionbtn', disabled: !!busy, 'data-testid': `entry-confirm-${e.id}`, onClick: () => confirmEntry(e.id), title: '确认后保留自动来源记录，并转为受保护的用户确认内容' }, busy === `confirm:${e.id}` ? '确认中…' : '确认'),
+              e.status === 'active' && h('button', { type: 'button', className: 'cdv-actionbtn', disabled: !!busy, onClick: () => startEdit(e), title: `修订 ${e.id}`, 'aria-label': `编辑 ${e.id}` }, h(Icon, { name: 'edit', size: 12 }), '编辑'),
+              e.status === 'active' && h('button', { type: 'button', className: 'cdv-actionbtn', disabled: !!busy, 'data-danger': 'true', 'data-testid': `entry-ignore-${e.id}`, onClick: () => retireEntry(e.id), title: '移除后不再生效，可在提示条撤销', 'aria-label': `移除 ${e.id}` }, e.confirmation?.status === 'confirmed' ? '移除' : '忽略'),
             ),
+          ),
+          e.status === 'active' && e.kind === 'decision' && active.filter((it) => it.kind === 'decision' && it.id !== e.id).length > 0 && h('div', { style: { marginTop: 6 } },
+            replacing === e.id
+              ? h('div', { className: 'cdv-form', 'data-testid': `supersede-form-${e.id}` },
+                  h('label', { className: 'cdv-field' }, h('span', { className: 'cdv-field-label' }, `取代它的新决策（使 ${e.id} 失效）`),
+                    h('select', { className: 'cdv-input', value: replacementId, 'aria-label': '取代它的新决策', onChange: (ev) => setReplacementId(ev.target.value) },
+                      h('option', { value: '' }, '选择生效中的决策…'),
+                      active.filter((it) => it.kind === 'decision' && it.id !== e.id).map((it) => h('option', { key: it.id, value: it.id }, `${it.id} · ${String(it.text).slice(0, 42)}`)))),
+                  h('label', { className: 'cdv-field' }, h('span', { className: 'cdv-field-label' }, '取代原因 / 适用边界变化（可选）'),
+                    h('input', { className: 'cdv-input', value: replacementReason, maxLength: limits.supersedeReason || 1000, onChange: (ev) => setReplacementReason(ev.target.value) })),
+                  h('div', { className: 'cdv-row' },
+                    h('button', { type: 'button', className: 'cdv-btn cdv-btn-primary', disabled: !!busy || !replacementId, 'data-testid': `supersede-submit-${e.id}`, onClick: () => supersedeDecision(e.id) }, busy === `supersede:${e.id}` ? '保存中…' : '确认失效链'),
+                    h('button', { type: 'button', className: 'cdv-btn cdv-btn-ghost', disabled: !!busy, onClick: () => { setReplacing(null); setReplacementId(''); setReplacementReason(''); } }, '取消')),
+                )
+              : h('button', { type: 'button', className: 'cdv-actionbtn', disabled: !!busy, 'data-testid': `supersede-open-${e.id}`, onClick: () => { setReplacing(e.id); setReplacementId(''); setReplacementReason(''); } }, '标记为被取代…'),
           ),
           e.editedAt && revisions.length > 0 &&
             h(
@@ -1060,6 +1239,8 @@ window.__ModuleLoader__.load({
                 onChange: (e) => changeAddRationale(e.target.value),
               }),
             ),
+            kind === 'decision' && decisionFields('add', addDecision),
+            scopeSelect('add', scope),
             h(
               'div',
               { className: 'cdv-row' },
@@ -1105,6 +1286,13 @@ window.__ModuleLoader__.load({
             ),
           );
         }),
+        supersededEntries.length > 0 && h(FoldBlock, { namespace: 'brief', id: 'superseded', folds },
+          h('div', { className: 'cdv-card cdv-group', 'data-testid': 'superseded-list' },
+            h('div', { className: 'cdv-group-title' }, h('span', null, '已失效决策'), h('span', { className: 'cdv-eyebrow-count', style: { marginLeft: 'auto', fontWeight: 500 } }, supersededEntries.length)),
+            h('div', { className: 'cdv-hint', style: { marginBottom: 6 } }, '不再生效，但保留正文、来源和失效链，方便日后复盘。'),
+            supersededEntries.map(entryView),
+          ),
+        ),
         h(FoldBlock, { namespace: 'brief', id: 'add', folds }, addBox),
         retired.length > 0 &&
           h(
@@ -1121,6 +1309,7 @@ window.__ModuleLoader__.load({
                   h('span', { className: 'cdv-id', style: { marginRight: 5 } }, e.id),
                   e.text,
                 ),
+                evidenceView(e),
                 h('button', { type: 'button', className: 'cdv-actionbtn', disabled: !!busy, onClick: () => restoreEntry(e.id) }, busy === `restore:${e.id}` ? '恢复中…' : '恢复'),
               ),
             ),
@@ -1431,7 +1620,7 @@ window.__ModuleLoader__.load({
         const onSettings = (event) => {
           const detail = event && event.detail;
           if (!detail || typeof detail.enabled !== 'boolean') return;
-          patch(key, (prev) => (prev.view ? { ...prev, view: { ...prev.view, enabled: detail.enabled, ...(Number.isInteger(detail.eventLimit) ? { eventLimit: detail.eventLimit } : {}), ...(typeof detail.paused === 'boolean' ? { paused: detail.paused } : {}) } } : prev));
+          patch(key, (prev) => (prev.view ? { ...prev, view: { ...prev.view, enabled: detail.enabled, ...(Number.isInteger(detail.eventLimit) ? { eventLimit: detail.eventLimit } : {}), ...(typeof detail.paused === 'boolean' ? { paused: detail.paused } : {}), ...(Array.isArray(detail.userDictionary) ? { userDictionary: detail.userDictionary.slice() } : {}) } } : prev));
         };
         window.addEventListener('codrive:settings', onSettings);
         return () => {
@@ -1496,7 +1685,7 @@ window.__ModuleLoader__.load({
     function reviewNeedsAttention(review) {
       if (!review || !review.id) return false;
       if (['dismissed', 'superseded', 'clean', 'preview'].includes(review.status)) return false;
-      if (review.status === 'needs_choice' || review.status === 'unavailable' || review.status === 'notice') return true;
+      if (['needs_choice', 'unavailable', 'notice', 'resolved'].includes(review.status)) return true;
       if (review.status === 'applied') {
         if (review.ambiguity && !review.decision) return true;
         const corrected = typeof review.corrected === 'string' && review.corrected !== review.raw;
@@ -1512,6 +1701,10 @@ window.__ModuleLoader__.load({
       const setIntake = (next) => { setIntakeState(next); saveDraft(sessionId, { intake: next }); };
       const [intakeBusy, setIntakeBusy] = useState(false);
       const [reviewBusy, setReviewBusy] = useState('');
+      const [dictBusy, setDictBusy] = useState(false);
+      const [dictTerm, setDictTermState] = useState(() => getDraft(sessionId).dictTerm || '');
+      const setDictTerm = (value) => { setDictTermState(value); saveDraft(sessionId, { dictTerm: value }); };
+      const userDictionary = Array.isArray(view.userDictionary) ? view.userDictionary : [];
       const [cost, setCost] = useState(null);
       const FOLD_KEY = `codrive.columns.v1:${sessionId}`;
       const [folds, setFolds] = useState(() => { try { return JSON.parse(window.localStorage.getItem(FOLD_KEY) || '{}') || {}; } catch { return {}; } });
@@ -1679,6 +1872,38 @@ window.__ModuleLoader__.load({
         } finally { setReviewBusy(''); }
       };
 
+      const saveDictionary = async (next, okText) => {
+        if (dictBusy) return false;
+        setDictBusy(true);
+        try {
+          const data = await call(sessionId, 'set_settings', { userDictionary: next });
+          if (typeof window !== 'undefined' && typeof CustomEvent === 'function') window.dispatchEvent(new CustomEvent('codrive:settings', { detail: data.settings }));
+          setFlash({ tone: 'ok', text: okText });
+          return true;
+        } catch (error) {
+          setFlash({ tone: 'bad', text: (error && error.message) || '用户词典保存失败' });
+          return false;
+        } finally { setDictBusy(false); }
+      };
+      const addDictionaryTerm = async (rawTerm) => {
+        const term = String(rawTerm || '').trim();
+        const maxTerms = view.limits?.dictionaryTerms || view.userDictionaryMax || 100;
+        const maxLen = view.limits?.dictionaryTerm || view.userDictionaryTermMax || 40;
+        if (!term) return;
+        if (term.length > maxLen) { setFlash({ tone: 'warn', text: `词语太长：最多 ${maxLen} 个字符。` }); return; }
+        if (userDictionary.some((word) => word.toLocaleLowerCase() === term.toLocaleLowerCase())) { setFlash({ tone: 'info', text: `“${term}” 已在用户词典中。` }); return; }
+        if (userDictionary.length >= maxTerms) { setFlash({ tone: 'warn', text: `用户词典最多 ${maxTerms} 个词。` }); return; }
+        if (await saveDictionary([...userDictionary, term], `已把“${term}”加入用户词典；下一次模型预审会要求保留它。`)) setDictTerm('');
+      };
+      const decideCorrection = async (review, correctionId, decision) => {
+        if (!review || !correctionId || reviewBusy) return;
+        setReviewBusy(review.id);
+        try {
+          const data = await mutate('intake_review_correction', { id: review.id, correctionId, decision }, `correction:${review.id}`);
+          if (data) setFlash({ tone: decision === 'ignored' ? 'info' : 'ok', text: decision === 'accepted' ? '已接受这条修正；最终发送的文字会按最新选择重新合并，签收时留痕。' : decision === 'ignored' ? '已忽略这条修正；该处恢复原文，处理记录已保留。' : '已把这条修正设回待定。' });
+        } finally { setReviewBusy(''); }
+      };
+
       const claimPrimary = async () => {
         const data = await mutate('claim_primary', {}, 'claim_primary');
         if (data) setFlash({ tone: 'ok', text: '已由你在本页显式指定新的主会话；之前的原话、设计版本与任务记录全部保留。' });
@@ -1707,9 +1932,14 @@ window.__ModuleLoader__.load({
         const ambiguity = review.ambiguity && Array.isArray(review.ambiguity.options) && review.ambiguity.options.length ? review.ambiguity : null;
         const pending = review.status === 'needs_choice';
         const unavailable = review.status === 'unavailable';
+        const awaitingSignoff = !['dismissed', 'superseded', 'applied'].includes(review.status) && !unavailable;
         const decided = review.decision;
         const busyReview = Boolean(reviewBusy) || intakeBusy || submitting;
-        const tag = pending ? '需要你决定' : unavailable ? '模型校订不可用' : (ambiguity && !decided ? '请你确认理解' : '已自动校订');
+        const signoff = review.signoff || null;
+        const signed = Boolean(signoff && signoff.status === 'signed');
+        const closed = signed || ['dismissed', 'superseded'].includes(review.status);
+        const locked = busyReview || closed;
+        const tag = signed ? '已由你签收' : pending ? '待你发送并签收' : unavailable ? '模型校订不可用' : (ambiguity && !decided ? '请你确认理解' : '模型建议 · 待你签收');
         const tone = pending || (ambiguity && !decided) ? 'warn' : (unavailable ? 'bad' : undefined);
         return h('section', {
           key: review.id, className: 'cdv-input-review', 'data-testid': 'input-review', 'data-status': review.status, 'aria-label': '输入校订审核',
@@ -1721,8 +1951,22 @@ window.__ModuleLoader__.load({
           ),
           unavailable && h('div', { className: 'cdv-review-line' }, `${review.error || '模型暂时没有返回。'} 这条消息未受阻断，已按原文继续发送。`),
           corrections.length > 0 && h('div', { className: 'cdv-review-diff' },
-            '已校订：',
-            corrections.slice(0, 8).map((c, i) => h('span', { key: i }, i > 0 ? '；' : '', h('del', null, c.from || '∅'), ' → ', h('ins', null, c.to || '∅'))),
+            h('div', { className: 'cdv-hint' }, '模型建议 · 你可以逐条接受、忽略或暂缓；发送前以你在下方签收的最终稿为准。'),
+            corrections.map((c, i) => h('div', { key: c.id || i, className: 'cdv-correction-item', 'data-decision': c.decision || 'accepted', 'data-testid': `input-review-correction-${i}` },
+              h('div', { className: 'cdv-review-diff' },
+                h('del', null, c.from || '∅'), ' → ', h('ins', null, c.to || '∅'),
+                c.reason && h('span', { className: 'cdv-correction-reason' }, c.reason),
+              ),
+              h('div', { className: 'cdv-correction-actions' },
+                [['accepted', '接受'], ['ignored', '忽略'], ['pending', '暂缓']].map(([value, label]) => h('button', {
+                  key: value, type: 'button', className: 'cdv-btn cdv-btn-ghost cdv-review-small', disabled: locked || !c.id || reviewBusy === review.id,
+                  'data-active': (c.decision || 'accepted') === value ? 'true' : undefined,
+                  'data-testid': `input-review-correction-${i}-${value}`,
+                  onClick: () => decideCorrection(review, c.id, value),
+                }, label)),
+                h('span', { className: 'cdv-hint' }, c.decision === 'ignored' ? '已忽略 · 保留原文' : c.decision === 'pending' ? '暂缓 · 本次不改' : '接受建议'),
+              ),
+            )),
           ),
           corrections.length === 0 && !unavailable && review.corrected && review.corrected !== review.raw && h('div', { className: 'cdv-review-diff' },
             '已校订：', h('del', null, review.raw), ' → ', h('ins', null, review.corrected),
@@ -1730,6 +1974,23 @@ window.__ModuleLoader__.load({
           corrections.length === 0 && !unavailable && review.corrected === review.raw && h('div', { className: 'cdv-review-diff' }, '没有发现需要自动修改的错别字。'),
           (Array.isArray(review.quotes) ? review.quotes.length : 0) > 0 && h('div', { className: 'cdv-review-line', style: { fontSize: '11px', opacity: 0.82 } },
             `已保护 ${review.quotes.length} 段引用/原话：只作背景，不参与指令、约束或任务。`),
+          signoff && h('div', { className: 'cdv-review-line cdv-signoff', 'data-testid': 'input-review-signoff', 'data-status': signoff.status },
+            signoff.status === 'signed'
+              ? `已签收 · ${signoff.choice === 'original' ? '按原文' : signoff.choice === 'edited' ? '按你编辑的稿' : '按修正稿'} · ${fmtTime(signoff.at)}`
+              : signoff.status === 'declined' ? '未签收 · 你选择暂不发送/忽略，这一版不会被认定为你的确认。'
+                : signoff.status === 'superseded' ? '未签收 · 已有更新的一版输入审阅，这条保留供追溯。'
+                  : '待签收 · 这只是模型建议；你发送最终稿前不会算作你的确认。',
+            signed && signoff.text && h('div', { className: 'cdv-signoff-text' }, `你的最终稿：${signoff.text}`),
+            signed && signoff.by && signoff.by.role === 'policy' && h('div', { className: 'cdv-hint' }, '按你此前授权的决策方式自动采用；记录中保留了这次签收的依据。'),
+            Array.isArray(review.signoffHistory) && review.signoffHistory.length > 0 && h('details', { className: 'cdv-signoff-history' },
+              h('summary', null, `签收留痕 ${review.signoffHistory.length} 次`),
+              review.signoffHistory.map((entry, index) => h('div', { key: index },
+                `${fmtTime(entry.at)} · ${entry.action === 'signed' ? '签收' : entry.action === 'declined' ? '暂不发送/忽略' : entry.action === 'superseded' ? '被新版本取代' : entry.action === 'dismissed_notice' ? '已签收后收起提示' : entry.action}`
+                + (entry.choice ? ` · ${entry.choice === 'original' ? '原文' : entry.choice === 'corrected' ? '修正稿' : entry.choice === 'edited' ? '用户编辑稿' : '未签收'}` : '')
+                + (Array.isArray(entry.corrections) && entry.corrections.length ? ` · 当时选择：${entry.corrections.map((c) => c.decision === 'ignored' ? '忽略' : c.decision === 'pending' ? '暂缓' : '接受').join('、')}` : ''),
+              )),
+            ),
+          ),
           ambiguity && !decided && h(React.Fragment, null,
             h('div', { className: 'cdv-review-line' },
               h('b', null, '歧义 · '), ambiguity.question,
@@ -1737,18 +1998,18 @@ window.__ModuleLoader__.load({
             ),
             h('div', { className: 'cdv-review-options' },
               ambiguity.options.map((option, index) => h('button', {
-                key: index, type: 'button', className: 'cdv-review-option', disabled: busyReview,
+              key: index, type: 'button', className: 'cdv-review-option', disabled: locked || busyReview,
                 'data-testid': `input-review-option-${index}`, 'data-recommended': ambiguity.recommended === index ? 'true' : undefined,
                 onClick: () => (pending ? sendReviewChoice(review, review.corrected || review.raw, index) : decideAmbiguity(review, index)),
               }, `${ambiguity.recommended === index ? '推荐 · ' : ''}${option.label}`, option.description && h('span', { className: 'cdv-review-option-desc' }, option.description))),
             ),
           ),
           decided && h('div', { className: 'cdv-review-line' }, `你已选择：${decided.label} · 已作为澄清告知主会话`),
-          pending && h('div', { className: 'cdv-review-actions' },
-            ambiguity && h('span', { className: 'cdv-hint' }, '选一个意思会按模型修正稿发送；若只想原样发送：'),
-            h('button', { type: 'button', className: 'cdv-btn cdv-btn-primary cdv-review-small', disabled: busyReview, 'data-testid': 'input-review-send-corrected', onClick: () => sendReviewChoice(review, review.corrected || review.raw) }, '按修正稿发送'),
+          awaitingSignoff && h('div', { className: 'cdv-review-actions' },
+            ambiguity && pending && h('span', { className: 'cdv-hint' }, '选一个意思会按模型修正稿发送；若只想原样发送：'),
+            h('button', { type: 'button', className: 'cdv-btn cdv-btn-primary cdv-review-small', disabled: busyReview, 'data-testid': 'input-review-send-corrected', onClick: () => sendReviewChoice(review, review.corrected || review.raw) }, review.corrected && review.corrected !== review.raw ? '按修正稿发送并签收' : '按原文发送并签收'),
             review.corrected && review.corrected !== review.raw && h('button', { type: 'button', className: 'cdv-btn cdv-btn-ghost cdv-review-small', disabled: busyReview, 'data-testid': 'input-review-send-original', onClick: () => sendReviewChoice(review, review.raw) }, '按原文发送'),
-            h('span', { className: 'cdv-hint' }, '不选就不会发送；原文仍在输入框。'),
+            h('span', { className: 'cdv-hint' }, '你点发送并签收前不会提交；原文仍在输入框。'),
           ),
         );
       };
@@ -1802,6 +2063,22 @@ window.__ModuleLoader__.load({
         isMain && attentionReviews.length > 0 && h('section',
           { 'aria-label': '输入校订与审核', 'data-testid': 'input-review-list', style: { display: 'flex', flexDirection: 'column', gap: '8px' } },
           attentionReviews.map(renderInputReview),
+          h('div', { className: 'cdv-card cdv-dictionary-card', 'data-testid': 'review-dictionary' },
+            h('div', { className: 'cdv-dictionary-title' }, '用户词典 · 模型不应改动的词'),
+            h('div', { className: 'cdv-hint' }, '适合放人名、项目名、产品名和自造术语。只影响后续模型预审的纠错建议，不会自动替换你的原话，也不同于共驾台的共识条目。最多 '
+              + `${view.userDictionaryMax || 100} 个词，每个不超过 ${view.userDictionaryTermMax || 40} 个字符。`),
+            userDictionary.length > 0 && h('div', { className: 'cdv-dictionary-chips' },
+              userDictionary.map((term) => h('span', { key: term, className: 'cdv-dictionary-chip', 'data-testid': 'review-dictionary-term' }, term,
+                h('button', { type: 'button', className: 'cdv-dictionary-remove', 'aria-label': `从用户词典移除 ${term}`, disabled: dictBusy,
+                  onClick: () => saveDictionary(userDictionary.filter((word) => word !== term), `已从用户词典移除“${term}”。`) }, '×'),
+              )),
+            ),
+            h('form', { className: 'cdv-dictionary-form', onSubmit: (event) => { event.preventDefault(); addDictionaryTerm(dictTerm); } },
+              h('input', { className: 'cdv-input', 'data-testid': 'review-dictionary-input', 'aria-label': '要加入用户词典的词', placeholder: '例如：Ponytail、共驾台、某个项目名', value: dictTerm,
+                maxLength: view.userDictionaryTermMax || 40, disabled: dictBusy, onChange: (event) => setDictTerm(event.target.value) }),
+              h('button', { type: 'submit', className: 'cdv-btn cdv-btn-soft', 'data-testid': 'review-dictionary-add', disabled: dictBusy || !dictTerm.trim() }, dictBusy ? '正在保存…' : '加入词典'),
+            ),
+          ),
         ),
         h(
           'form',
@@ -2382,9 +2659,12 @@ window.__ModuleLoader__.load({
               const data = await call(sessionId, 'intake_prepare', { raw: text });
               const review = data && data.review;
               if (!review) throw new Error('缺少输入校订结果');
-              if (data.needsChoice === true) {
-                // Truly uncertain: keep the original in the composer and let
-                // the human decide in the right sidebar; nothing is submitted.
+              if (data.needsChoice === true || review.status === 'notice') {
+                // Any proposed wording change or ambiguity is only a draft: keep
+                // the human's original in the composer and let the human accept,
+                // edit/ignore individual suggestions and explicitly sign before
+                // anything is submitted. Never turn a model proposal into a
+                // human-confirmed instruction automatically.
                 if (typeof open === 'function') open(sessionId);
                 await refresh();
                 return;
@@ -2499,6 +2779,7 @@ window.__ModuleLoader__.load({
       const [flash, setFlash] = useState(null);
       const [busy, setBusy] = useState('');
       const [overrideText, setOverrideText] = useState('');
+      const [dictionaryTerm, setDictionaryTerm] = useState('');
       const [confirmAuto, setConfirmAuto] = useState(false);
       const dirty = useRef(false);
       const { update, updateBusy, checkUpdate } = useUpdateStatus();
@@ -2607,6 +2888,35 @@ window.__ModuleLoader__.load({
           setBusy('');
         }
       };
+      const saveDictionary = async (next, message) => {
+        if (busy) return;
+        setBusy('dictionary');
+        setFlash(null);
+        try {
+          const data = await call(LAST_SESSION.id || sessionId || '', 'set_settings', { userDictionary: next });
+          setSettings(data.settings);
+          setFlash({ tone: 'ok', text: message });
+          if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
+            window.dispatchEvent(new CustomEvent('codrive:settings', { detail: data.settings }));
+          }
+        } catch (e) {
+          setError((e && e.message) || String(e));
+        } finally {
+          setBusy('');
+        }
+      };
+      const addDictionaryWord = async (rawTerm) => {
+        const word = String(rawTerm || '').trim();
+        const words = settings && Array.isArray(settings.userDictionary) ? settings.userDictionary : [];
+        const maxWords = (settings && settings.userDictionaryMax) || 100;
+        const maxLength = (settings && settings.userDictionaryTermMax) || 40;
+        if (!word) return;
+        if (word.length > maxLength) { setFlash({ tone: 'bad', text: `词语太长：最多 ${maxLength} 个字符。` }); return; }
+        if (words.some((item) => item.toLocaleLowerCase() === word.toLocaleLowerCase())) { setFlash({ tone: 'info', text: `“${word}” 已在用户词典中。` }); return; }
+        if (words.length >= maxWords) { setFlash({ tone: 'bad', text: `用户词典最多 ${maxWords} 个词；请先移除不再需要的词。` }); return; }
+        await saveDictionary([...words, word], `已把“${word}”加入用户词典：只影响后续模型预审的纠错建议，不会自动替换输入。`);
+        setDictionaryTerm('');
+      };
       if (!settings && !error) return h('div', { className: 'cdv-settings', 'data-testid': 'settings-loading' }, '正在读取共驾台设置…');
       const enabled = Boolean(settings && settings.enabled);
       const paused = Boolean(settings && settings.paused);
@@ -2681,6 +2991,22 @@ window.__ModuleLoader__.load({
             busy === 'eventLimit' ? h('span', { className: 'cdv-settings-muted' }, '正在保存…') : null,
           ),
         ),
+        h('div', { className: 'cdv-settings-card', 'data-tone': 'violet', 'data-testid': 'settings-dictionary' },
+          h('div', { className: 'cdv-settings-title' }, '用户词典', h('span', { className: 'cdv-settings-badge', 'data-tone': 'blue' }, `已收录 ${Array.isArray(settings && settings.userDictionary) ? settings.userDictionary.length : 0} 个词`)),
+          h('div', { className: 'cdv-settings-desc' }, '在这里（或右侧栏的输入校订审核卡）维护模型不应误改的词。只影响之后模型预审的纠错建议，不会自动改写原话，也不是共驾台的共享共识。最多 '
+            + `${(settings && settings.userDictionaryMax) || 100} 个词，每个不超过 ${(settings && settings.userDictionaryTermMax) || 40} 个字符。`),
+          Array.isArray(settings && settings.userDictionary) && settings.userDictionary.length > 0 && h('div', { className: 'cdv-dictionary-chips' },
+            settings.userDictionary.map((word) => h('span', { key: word, className: 'cdv-dictionary-chip', 'data-testid': 'settings-dictionary-term' }, word,
+              h('button', { type: 'button', className: 'cdv-dictionary-remove', 'aria-label': `从用户词典移除 ${word}`, disabled: busy === 'dictionary',
+                onClick: () => saveDictionary(settings.userDictionary.filter((item) => item !== word), `已从用户词典移除“${word}”；之后的纠错不再把该词当作应保留的专词。`) }, '×'),
+            )),
+          ),
+          h('form', { className: 'cdv-settings-row', onSubmit: (event) => { event.preventDefault(); addDictionaryWord(dictionaryTerm); } },
+            h('input', { type: 'text', className: 'cdv-settings-input', 'data-testid': 'settings-dictionary-input', 'aria-label': '要加入用户词典的词', placeholder: '例如：Ponytail、共驾台、某个项目名', value: dictionaryTerm,
+              maxLength: (settings && settings.userDictionaryTermMax) || 40, disabled: busy === 'dictionary', onChange: (event) => setDictionaryTerm(event.target.value) }),
+            h('button', { type: 'submit', className: 'cdv-settings-btn', 'data-tone': 'violet', 'data-testid': 'settings-dictionary-add', disabled: busy === 'dictionary' || !dictionaryTerm.trim() }, busy === 'dictionary' ? '正在保存…' : '加入词典'),
+          ),
+        ),
         h('div', { className: 'cdv-settings-card', 'data-tone': updateStatus === 'available' ? 'amber' : 'blue', 'data-testid': 'settings-update', 'data-status': updateStatus },
           h('div', { className: 'cdv-settings-title' }, '插件更新', h('span', { className: 'cdv-settings-badge', 'data-tone': updateTone }, updateBadge)),
           h('div', { className: 'cdv-settings-desc' }, `插件启动后会按设定的间隔在后台自动向 GitHub 仓库检查更新；打开设置页或右侧共驾台也会立即读取最新状态。当前为「${updateIntervalLabel}」；成功结果最多缓存所设间隔。只提示新版本，不会自动下载或安装，也不会上传本地记录。`),
@@ -2710,7 +3036,7 @@ window.__ModuleLoader__.load({
             h('div', { className: 'cdv-settings-row' }, h('span', { className: 'cdv-settings-muted' }, '当前生效'), h('code', { className: 'cdv-workspace-path', 'data-testid': 'settings-effective-workspace' }, workspace.effective)),
             h('div', { className: 'cdv-settings-warning' }, '不建议手动修改：把会话指向另一个文件夹会让不同项目共用同一份简报，或让同一个项目出现两份记录。仅当自动识别的目录确实不代表项目时再覆盖。'),
             h('div', { className: 'cdv-settings-row' }, h('span', { className: 'cdv-settings-muted' }, '更改此会话的工作区文件夹（可选）')),
-            h('input', { type: 'text', className: 'cdv-settings-input', 'aria-label': '会话工作区文件夹', placeholder: '填写项目文件夹的绝对路径，例如 D:\\Projects\\MyApp', value: overrideText, disabled: !enabled || busy === 'workspace', onChange: (event) => { dirty.current = true; setOverrideText(event.target.value); } }),
+            h('input', { type: 'text', className: 'cdv-settings-input', 'data-testid': 'settings-workspace-override', 'aria-label': '会话工作区文件夹', placeholder: '填写项目文件夹的绝对路径，例如 D:\\Projects\\MyApp', value: overrideText, disabled: !enabled || busy === 'workspace', onChange: (event) => { dirty.current = true; setOverrideText(event.target.value); } }),
             h('div', { className: 'cdv-settings-row' },
               h('button', { type: 'button', className: 'cdv-settings-btn', 'data-tone': 'violet', 'data-testid': 'settings-apply-workspace', disabled: !enabled || busy === 'workspace' || !overrideText.trim(), onClick: () => applyOverride(overrideText.trim()) }, '应用到当前会话'),
               h('button', { type: 'button', className: 'cdv-settings-btn', 'data-testid': 'settings-reset-workspace', disabled: !enabled || busy === 'workspace' || !workspace.overridden, onClick: () => applyOverride(null) }, '恢复跟随会话'),

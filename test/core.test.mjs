@@ -597,3 +597,122 @@ test('kind metadata served to the UI is the single authority and explains what b
   assert.match(clientSource, /kindMeta\(kind\)\.notFor/);
   assert.match(clientSource, /cdv-chip-auto/);
 });
+
+test('consensus evidence: parser drafts keep provenance and await human confirmation; edits and scopes are visible', () => {
+  const { wsA, store } = setup();
+  const HUMAN = { role: 'human', name: '用户' };
+  const PARSER = { role: 'agent', name: '请求解析器', sessionId: 'sess-a' };
+  const quote = '以后所有成员都先备份，本次我就先改这里';
+  const added = store.addEntry(wsA, 'constraint', '所有成员先备份', '来自请求', PARSER, {
+    autoParsed: true, sourceUtteranceId: 'u-7', scope: 'shared',
+    provenance: { parser: '显式解析器', quote, utteranceId: 'u-7', reviewId: 'ir-demo' },
+  });
+  let entry = added.entry;
+  assert.equal(entry.scope, 'shared');
+  assert.equal(entry.provenance.origin, 'parser');
+  assert.equal(entry.provenance.parser, '显式解析器');
+  assert.equal(entry.provenance.quote, quote);
+  assert.equal(entry.provenance.reviewId, 'ir-demo');
+  assert.equal(entry.confirmation.status, 'unconfirmed');
+  assert.equal(entry.editState, 'original');
+  assert.throws(() => store.confirmEntry(wsA, entry.id, PARSER), (e) => e.code === 'HUMAN_ONLY');
+  let confirmed = store.confirmEntry(wsA, entry.id, HUMAN);
+  assert.equal(confirmed.changed, true);
+  assert.equal(confirmed.entry.confirmation.status, 'confirmed');
+  assert.equal(confirmed.entry.provenance.origin, 'parser', 'confirming never relabels the original parser as author');
+  assert.deepEqual(confirmed.entry.confirmationTrace.map((x) => x.action), ['confirmed']);
+  assert.equal(store.confirmEntry(wsA, entry.id, HUMAN).changed, false, 'double confirmation does not invent a new decision');
+  assert.throws(() => store.updateEntry(wsA, entry.id, { text: '改写已确认内容' }, PARSER), (e) => e.code === 'HUMAN_PROTECTED');
+  const edited = store.updateEntry(wsA, entry.id, { text: '所有成员先备份，再改动', rationale: '用户改写' }, HUMAN);
+  assert.equal(edited.entry.editState, 'human_edited');
+  assert.equal(edited.entry.confirmation.status, 'confirmed');
+  assert.match(edited.entry.confirmationTrace.at(-1).action, /edited/);
+  assert.equal(edited.entry.revisions.at(-1).previous.text, '所有成员先备份');
+  assert.equal(edited.entry.revisions.at(-1).by.role, 'human');
+  // Turn-only wording defaults to turn; the same text can instead be shared.
+  const turn = store.addEntry(wsA, 'constraint', '仅本轮先不要提交', '', PARSER, { autoParsed: true }).entry;
+  assert.equal(turn.scope, 'turn');
+  const shared = store.addEntry(wsA, 'constraint', '所有成员都要提交前测试', '', HUMAN).entry;
+  assert.equal(shared.scope, 'shared');
+  assert.match(renderBrief(store.load(wsA)), /来源引文|以后所有成员都先备份/);
+  const view = store.view(wsA);
+  assert.equal(view.scopes.turn.label, '本次');
+  assert.equal(view.scopes.session.label, '本会话');
+  assert.equal(view.scopes.shared.label, '共享库');
+  assert.equal(view.provenanceOrigins.parser, '自动提取');
+  assert.ok(view.limits.sourceQuote > 0);
+  assert.ok(view.limits.parserName > 0);
+});
+
+test('goals: automatic goals are confirmed by the user without losing their parser origin', () => {
+  const { wsA, store } = setup();
+  const HUMAN = { role: 'human', name: '我' };
+  const PARSER = { role: 'agent', name: '请求解析器' };
+  store.setGoal(wsA, '自动提取的目标草稿', PARSER, { autoParsed: true, scope: 'session', sourceUtteranceId: 'u-3' });
+  let state = store.load(wsA);
+  assert.equal(state.goal.confirmation.status, 'unconfirmed');
+  assert.equal(state.goal.provenance.origin, 'parser');
+  assert.equal(state.goal.scope, 'session');
+  assert.throws(() => store.confirmGoal(wsA, PARSER), (e) => e.code === 'HUMAN_ONLY');
+  const result = store.confirmGoal(wsA, HUMAN);
+  assert.equal(result.changed, true);
+  assert.equal(result.goal.confirmation.status, 'confirmed');
+  assert.equal(result.goal.confirmation.by.role, 'human');
+  assert.equal(result.goal.provenance.origin, 'parser');
+  assert.equal(result.goal.by.role, 'agent');
+  assert.equal(result.goal.confirmationTrace.length, 1);
+  assert.equal(store.confirmGoal(wsA, HUMAN).changed, false);
+  state = store.load(wsA);
+  assert.equal(state.goal.confirmation.status, 'confirmed');
+  assert.throws(() => store.setGoal(wsA, 'agent 想覆盖', PARSER), (e) => e.code === 'HUMAN_PROTECTED');
+});
+
+test('decisions: structured rationale is persisted and supersession keeps an invalidated, auditable chain', () => {
+  const { wsA, store } = setup();
+  const HUMAN = { role: 'human', name: '用户' };
+  const AGENT = AGENT_A;
+  const old = store.addEntry(wsA, 'decision', '运行数据用 JSON 文件保存', '初版', AGENT, {
+    scope: 'shared', decision: {
+      background: '单人本地使用，尚无并发写入。',
+      alternatives: ['SQLite', 'PostgreSQL'],
+      cost: '大量事件时不方便查询。',
+      boundary: '仅适用于低写入量。',
+    },
+  }).entry;
+  assert.deepEqual(old.decision.alternatives, ['SQLite', 'PostgreSQL']);
+  assert.equal(old.decision.background, '单人本地使用，尚无并发写入。');
+  assert.equal(old.decision.cost, '大量事件时不方便查询。');
+  assert.equal(old.decision.boundary, '仅适用于低写入量。');
+  assert.equal(old.confirmation.status, 'unconfirmed');
+  store.confirmEntry(wsA, old.id, HUMAN);
+  const next = store.addEntry(wsA, 'decision', '改为事件账本加索引', '量级改变', AGENT, {
+    scope: 'shared', decision: { background: '事件写入变多。', alternatives: ['保留旧版'], boundary: '仅适用于本工作区。' },
+  }).entry;
+  assert.throws(() => store.supersedeDecision(wsA, old.id, next.id, AGENT, '技术债'), (e) => e.code === 'HUMAN_PROTECTED');
+  assert.equal(store.load(wsA).entries.find((e) => e.id === old.id).status, 'active', 'a refused supersession changes nothing');
+  const result = store.supersedeDecision(wsA, old.id, next.id, HUMAN, '写入量已超出旧决策的边界');
+  assert.equal(result.entry.status, 'superseded');
+  assert.equal(result.entry.supersededBy, next.id);
+  assert.equal(result.entry.supersededReason, '写入量已超出旧决策的边界');
+  assert.deepEqual(result.replacement.decision.supersedes, [old.id]);
+  assert.equal(result.replacement.confirmation.status, 'confirmed', 'the user superseding with a replacement confirms it');
+  assert.equal(result.replacement.confirmationTrace.at(-1).via, 'supersede');
+  const latest = store.load(wsA);
+  assert.equal(latest.entries.find((e) => e.id === old.id).status, 'superseded', 'old decision is retained in history, not erased');
+  const brief = renderBrief(latest);
+  assert.match(brief, /改为事件账本加索引/);
+  assert.match(brief, /【已定决策】1 条/);
+  assert.match(brief, /【已失效的决策】1 条/);
+  assert.match(brief, /运行数据用 JSON 文件保存 → 已被 e-2 取代/);
+  assert.throws(() => store.supersedeDecision(wsA, old.id, next.id, HUMAN), (e) => e.code === 'RETIRED');
+});
+
+test('scope vocabulary stays aligned with the parser and internal kinds carry definitions', () => {
+  const { wsA, store } = setup();
+  const view = store.view(wsA);
+  assert.deepEqual(Object.keys(view.scopes), ['turn', 'session', 'shared']);
+  assert.deepEqual(Object.keys(view.provenanceOrigins), ['human', 'parser', 'agent', 'policy']);
+  assert.deepEqual(Object.keys(view.confirmationStates), ['unconfirmed', 'confirmed', 'policy', 'ignored']);
+  assert.ok(view.limits.supersedeReason > 0);
+  assert.ok(view.limits.decisionAlternatives > 0);
+});

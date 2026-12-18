@@ -12,6 +12,7 @@ import {
   LIMITS,
   REQUEST_PARSER,
   RISKS,
+  SCOPES,
   createStore,
   renderAnswerMessage,
   renderBrief,
@@ -783,6 +784,9 @@ function settingsPayload(ctx, prefs, store, sessionId) {
     eventLimits: [...EVENT_LIMITS],
     updateCheckMinutes: raw.updateCheckMinutes,
     updateCheckOptions: UPDATE_CHECK_OPTIONS.map((option) => ({ ...option })),
+    userDictionary: raw.userDictionary.slice(),
+    userDictionaryMax: 100,
+    userDictionaryTermMax: 40,
     paused: isSessionPaused(ctx, sessionId),
     updatedAt: raw.updatedAt || null,
     workspace: report,
@@ -790,13 +794,14 @@ function settingsPayload(ctx, prefs, store, sessionId) {
   };
 }
 
-async function modelReviewFor(ctx, raw, sessionId) {
+async function modelReviewFor(ctx, raw, sessionId, dictionary = []) {
   try {
     const review = await requestInputReview({
       llm: service(ctx, 'llm'),
       selection: service(ctx, 'agentDefaultModel')?.currentSelection?.(),
       raw,
       sessionId: sessionId || 'codrive-input-review',
+      dictionary,
     });
     return { review };
   } catch (error) {
@@ -831,12 +836,20 @@ async function rpc(ctx, prefs, store, journal, method, body, onUpdateIntervalCha
     if (body.enabled !== undefined && typeof body.enabled !== 'boolean') throw new CoDriveError('INVALID_FIELD', 'enabled 必须是布尔值');
     if (body.eventLimit !== undefined && !EVENT_LIMITS.includes(Number(body.eventLimit))) throw new CoDriveError('INVALID_FIELD', `最近动态条数只能从 ${EVENT_LIMITS.join(' / ')} 中选择`);
     if (body.updateCheckMinutes !== undefined && !UPDATE_CHECK_MINUTES.includes(Number(body.updateCheckMinutes))) throw new CoDriveError('INVALID_FIELD', `自动检查更新间隔只能从 ${UPDATE_CHECK_MINUTES.join(' / ')} 分钟中选择`);
-    if (body.enabled === undefined && body.eventLimit === undefined && body.updateCheckMinutes === undefined) throw new CoDriveError('INVALID_FIELD', 'enabled、eventLimit 或 updateCheckMinutes 至少提供一个');
+    if (body.userDictionary !== undefined && !Array.isArray(body.userDictionary)) throw new CoDriveError('INVALID_FIELD', '用户词典必须是词语列表');
+    if (body.enabled === undefined && body.eventLimit === undefined && body.updateCheckMinutes === undefined && body.userDictionary === undefined) throw new CoDriveError('INVALID_FIELD', 'enabled、eventLimit、updateCheckMinutes 或 userDictionary 至少提供一个');
     if (body.enabled !== undefined) prefs.setEnabled(body.enabled);
     if (body.eventLimit !== undefined) prefs.setEventLimit(Number(body.eventLimit));
     if (body.updateCheckMinutes !== undefined) {
       prefs.setUpdateCheckMinutes(Number(body.updateCheckMinutes));
       if (typeof onUpdateIntervalChange === 'function') onUpdateIntervalChange(Number(body.updateCheckMinutes));
+    }
+    if (body.userDictionary !== undefined) {
+      try {
+        prefs.setUserDictionary(body.userDictionary);
+      } catch {
+        throw new CoDriveError('INVALID_FIELD', '每个词典词语需为 1–40 个字符、最多 100 个，且不能重复');
+      }
     }
     return { settings: settingsPayload(ctx, prefs, store, body.sessionId) };
   }
@@ -864,6 +877,7 @@ async function rpc(ctx, prefs, store, journal, method, body, onUpdateIntervalCha
       state: {
         ...state, laneQueue: laneQueueFor(ctx, state),
         eventLimit: prefs.eventLimit,
+        userDictionary: prefs.userDictionary.slice(),
         inputReviews: reviews ? reviews.list(workspace) : [],
         // The untruncated append-only journal is the sole source for what the
         // human actually said and for design versions shown to the user.
@@ -882,6 +896,23 @@ async function rpc(ctx, prefs, store, journal, method, body, onUpdateIntervalCha
       return persisted();
     case 'cost_summary':
       return { cost: costSummary(body.sessionId) };
+    case 'confirm_entry': {
+      const id = typeof body.id === 'string' ? body.id.trim() : '';
+      const result = store.confirmEntry(workspace, id, HUMAN);
+      return { ...persisted(), confirmed: result.changed, entryId: result.entry.id };
+    }
+    case 'confirm_goal': {
+      const result = store.confirmGoal(workspace, HUMAN);
+      return { ...persisted(), confirmed: result.changed };
+    }
+    case 'supersede_decision': {
+      const id = typeof body.id === 'string' ? body.id.trim() : '';
+      const replacementId = typeof body.replacementId === 'string' ? body.replacementId.trim() : '';
+      if (!replacementId) throw new CoDriveError('INVALID_FIELD', '请选择取代它的新决策');
+      if (body.reason !== undefined && typeof body.reason !== 'string') throw new CoDriveError('INVALID_FIELD', '取代原因必须是文本');
+      const result = store.supersedeDecision(workspace, id, replacementId, HUMAN, body.reason || '');
+      return { ...persisted(), superseded: result.entry.id, replacementId: result.replacement.id };
+    }
     case 'claim_primary':
       return { ...persisted(), claimed: true };
     case 'set_session_paused': {
@@ -918,7 +949,7 @@ async function rpc(ctx, prefs, store, journal, method, body, onUpdateIntervalCha
       return { ...persisted(), restored: restored.spec.id, stale };
     }
     case 'set_goal': {
-      store.setGoal(workspace, body.text, HUMAN);
+      store.setGoal(workspace, body.text, HUMAN, body.scope === undefined ? {} : { scope: body.scope });
       return persisted();
     }
     case 'clear_goal': {
@@ -926,13 +957,18 @@ async function rpc(ctx, prefs, store, journal, method, body, onUpdateIntervalCha
       return persisted();
     }
     case 'add_entry': {
-      store.addEntry(workspace, body.kind, body.text, body.rationale, HUMAN);
+      store.addEntry(workspace, body.kind, body.text, body.rationale, HUMAN, {
+        ...(body.scope === undefined ? {} : { scope: body.scope }),
+        ...(body.decision === undefined ? {} : { decision: body.decision }),
+      });
       return persisted();
     }
     case 'update_entry': {
       const patch = {};
       if (body.text !== undefined) patch.text = body.text;
       if (body.rationale !== undefined) patch.rationale = body.rationale;
+      if (body.scope !== undefined) patch.scope = body.scope;
+      if (body.decision !== undefined) patch.decision = body.decision;
       store.updateEntry(workspace, body.id, patch, HUMAN);
       return persisted();
     }
@@ -988,7 +1024,7 @@ async function rpc(ctx, prefs, store, journal, method, body, onUpdateIntervalCha
       if (typeof body.text !== 'string' || !body.text.trim() || body.text.length > LIMITS.utterance) throw new CoDriveError('INVALID_FIELD', '原话不能为空且不能超过输入上限');
       if (body.useModel === true) {
         const original = body.text.trim();
-        const { review } = await modelReviewFor(ctx, original, body.sessionId);
+        const { review } = await modelReviewFor(ctx, original, body.sessionId, prefs.userDictionary);
         const parsed = analyzeRequest(review.corrected);
         return {
           intake: {
@@ -1014,7 +1050,7 @@ async function rpc(ctx, prefs, store, journal, method, body, onUpdateIntervalCha
     case 'intake_prepare': {
       if (typeof body.raw !== 'string' || !body.raw.trim() || body.raw.length > LIMITS.utterance) throw new CoDriveError('INVALID_FIELD', '原话不能为空且不能超过输入上限');
       const original = body.raw.trim();
-      const { review } = await modelReviewFor(ctx, original, body.sessionId);
+      const { review } = await modelReviewFor(ctx, original, body.sessionId, prefs.userDictionary);
       const parsed = analyzeRequest(review.corrected);
       const stored = reviews
         ? reviews.add(workspace, { ...review, sessionId: body.sessionId, quotes: parsed.quotes })
@@ -1051,11 +1087,20 @@ async function rpc(ctx, prefs, store, journal, method, body, onUpdateIntervalCha
       reviews.update(workspace, id, { status: 'resolved', decision: { option: index, label: option.label, at: new Date().toISOString() } });
       return { ...persisted(), delivered: true, decision: { option: index, label: option.label } };
     }
+    case 'intake_review_correction': {
+      if (!reviews) throw new CoDriveError('NOT_FOUND', '找不到这条输入审核记录');
+      const id = typeof body.id === 'string' ? body.id.trim() : '';
+      const correctionId = typeof body.correctionId === 'string' ? body.correctionId.trim() : '';
+      const decision = typeof body.decision === 'string' ? body.decision : '';
+      if (!['accepted', 'ignored', 'pending'].includes(decision)) throw new CoDriveError('INVALID_FIELD', '逐条修订决定无效');
+      const result = reviews.decideCorrection(workspace, id, correctionId, decision, HUMAN);
+      return { ...persisted(), review: result.review, changed: result.changed };
+    }
     case 'intake_review_dismiss': {
       const id = typeof body.id === 'string' ? body.id.trim() : '';
       const item = reviews && id ? reviews.get(workspace, id) : null;
       if (!item) throw new CoDriveError('NOT_FOUND', '找不到这条输入审核记录');
-      reviews.update(workspace, id, { status: 'dismissed', dismissedAt: new Date().toISOString() });
+      reviews.dismiss(workspace, id, HUMAN);
       return persisted();
     }
     case 'intake_record': {
@@ -1085,16 +1130,27 @@ async function rpc(ctx, prefs, store, journal, method, body, onUpdateIntervalCha
       // parser draft overwrite a goal the human already owns.
       const confirmed = body.confirmed === true;
       const { utterance } = journal.addUtterance(workspace, original, { role: 'human', name: '用户', sessionId: body.sessionId });
-      const autoMeta = { autoParsed: true, sourceUtteranceId: utterance.id };
+      const reviewId = typeof body.reviewId === 'string' ? body.reviewId.trim() : '';
+      // Evidence follows the content, even when the human later adopts a
+      // parser draft: origin stays parser, while confirmation becomes human.
+      const provenance = {
+        origin: 'parser',
+        parser: REQUEST_PARSER.name,
+        quote: original.slice(0, LIMITS.sourceQuote),
+        utteranceId: utterance.id,
+        ...(reviewId ? { reviewId } : {}),
+      };
+      const sourceMeta = { sourceUtteranceId: utterance.id, provenance };
+      const autoMeta = { ...sourceMeta, autoParsed: true };
       if (goal) {
         const currentGoal = store.load(workspace).goal;
         const ownedByHuman = currentGoal && (currentGoal.by?.role === 'human' || currentGoal.protectedByHuman === true);
-        if (confirmed) store.setGoal(workspace, goal, HUMAN);
+        if (confirmed) store.setGoal(workspace, goal, HUMAN, sourceMeta);
         else if (!ownedByHuman) store.setGoal(workspace, goal, REQUEST_PARSER, autoMeta);
       }
       if (confirmed) {
-        for (const text of constraints) store.addEntry(workspace, 'constraint', text, `来自 ${utterance.id} 用户确认的解析`, HUMAN);
-        for (const text of tasks) store.addEntry(workspace, 'note', `请求任务：${text}`, `来自 ${utterance.id} 用户确认的解析`, HUMAN);
+        for (const text of constraints) store.addEntry(workspace, 'constraint', text, `来自 ${utterance.id} 用户确认的解析`, HUMAN, sourceMeta);
+        for (const text of tasks) store.addEntry(workspace, 'note', `请求任务：${text}`, `来自 ${utterance.id} 用户确认的解析`, HUMAN, sourceMeta);
       } else {
         for (const text of constraints) store.addEntry(workspace, 'constraint', text, autoParseRationale(utterance.id), REQUEST_PARSER, autoMeta);
         for (const text of tasks) store.addEntry(workspace, 'note', `请求任务：${text}`, autoParseRationale(utterance.id), REQUEST_PARSER, autoMeta);
@@ -1102,10 +1158,7 @@ async function rpc(ctx, prefs, store, journal, method, body, onUpdateIntervalCha
       try { store.addUtterance(workspace, original, { role: 'human', name: '用户', sessionId: body.sessionId }); } catch (error) { logWarn(ctx, '[codrive] mirror utterance:', errText(error)); }
       if (reviews && typeof body.reviewId === 'string' && body.reviewId) {
         const existing = reviews.get(workspace, body.reviewId);
-        if (existing) {
-          const nextStatus = ['clean', 'notice', 'needs_choice', 'preview'].includes(existing.status) ? 'applied' : existing.status;
-          reviews.update(workspace, body.reviewId, { status: nextStatus, appliedAt: new Date().toISOString(), appliedText: corrected });
-        }
+        if (existing) reviews.sign(workspace, body.reviewId, { text: corrected, rawBy: HUMAN });
       }
       return {
         ...persisted(),
@@ -1130,9 +1183,13 @@ async function rpc(ctx, prefs, store, journal, method, body, onUpdateIntervalCha
       if (!agent) throw new CoDriveError('SESSION_NOT_LIVE', '当前会话不在线');
       const original = body.raw.trim();
       const { utterance, state: afterRaw } = journal.addUtterance(workspace, original, { role: 'human', name: '用户', sessionId: body.sessionId });
-      if (goal) store.setGoal(workspace, goal, HUMAN);
-      for (const text of constraints) store.addEntry(workspace, 'constraint', text, `来自 ${utterance.id} 用户确认的解析`, HUMAN);
-      for (const text of tasks) store.addEntry(workspace, 'note', `请求任务：${text}`, `来自 ${utterance.id} 用户确认的解析`, HUMAN);
+      const confirmProvenance = {
+        origin: 'parser', parser: REQUEST_PARSER.name, quote: original.slice(0, LIMITS.sourceQuote), utteranceId: utterance.id,
+      };
+      const confirmMeta = { sourceUtteranceId: utterance.id, provenance: confirmProvenance };
+      if (goal) store.setGoal(workspace, goal, HUMAN, confirmMeta);
+      for (const text of constraints) store.addEntry(workspace, 'constraint', text, `来自 ${utterance.id} 用户确认的解析`, HUMAN, confirmMeta);
+      for (const text of tasks) store.addEntry(workspace, 'note', `请求任务：${text}`, `来自 ${utterance.id} 用户确认的解析`, HUMAN, confirmMeta);
       try { store.addUtterance(workspace, original, { role: 'human', name: '用户', sessionId: body.sessionId }); } catch (error) { logWarn(ctx, '[codrive] mirror utterance:', errText(error)); }
       const core = store.load(workspace);
       const draft = [goal && `目标：${goal}`, constraints.length && `硬约束：\n${constraints.map((s) => `- ${s}`).join('\n')}`, tasks.length && `待办任务：\n${tasks.map((s) => `- ${s}`).join('\n')}`].filter(Boolean).join('\n');
@@ -1247,11 +1304,24 @@ function makeHandler(ctx, prefs, store, journal, updates, onUpdateIntervalChange
 const briefParameters = {
   type: 'object',
   properties: {
-    action: { type: 'string', enum: ['read', 'set_goal', 'add', 'update', 'retire'] },
+    action: { type: 'string', enum: ['read', 'set_goal', 'add', 'update', 'retire', 'supersede'] },
     kind: { type: 'string', enum: Object.keys(KINDS) },
     id: { type: 'string' },
     text: { type: 'string' },
     rationale: { type: 'string' },
+    scope: { type: 'string', enum: Object.keys(SCOPES) },
+    decision: {
+      type: 'object',
+      properties: {
+        background: { type: 'string' },
+        cost: { type: 'string' },
+        boundary: { type: 'string' },
+        alternatives: { type: 'array', items: { type: 'string' }, maxItems: LIMITS.decisionAlternatives },
+      },
+      additionalProperties: false,
+    },
+    replacementId: { type: 'string' },
+    reason: { type: 'string' },
     include_retired: { type: 'boolean' },
   },
   required: ['action'],
@@ -1296,7 +1366,7 @@ const textOutput = {
 
 const BRIEF_DESCRIPTION =
   '共驾台共享简报：同工作区人与 Agent 共读，自动隔离。开工或接手前先 action=read 读取目标、约束、决策、契约、产物、问题与任务（include_retired=true 含已移除）。' +
-  'set_goal 设目标（text）；add 新增（kind：constraint 硬约束不可绕过 / decision 已定决策避免重复讨论 / contract 接口字段约定 / artifact 关键产物 / note 备注；text 正文、rationale 理由）；update 修订（id+text/rationale）；retire 移除 id（可恢复，不物理删除）。' +
+  'set_goal 设目标（text可选scope：turn本次/session本会话/shared共享库）；add 新增（kind：constraint 硬约束不可绕过 / decision 已定决策避免重复讨论 / contract 接口字段约定 / artifact 关键产物 / note 备注；text 正文、rationale 理由、scope可选）；update 修订（id+text/rationale/scope/decision）；retire 移除 id（可恢复，不物理删除）；supersede 挂失效链（id 旧决策+replacementId 新决策+reason）。decision 仅已定决策可填背景 background、备选方案 alternatives、代价 cost、适用边界 boundary；来源、确认态与编辑态由系统留痕，agent 新写的条目只是未确认稿。' +
   '影响协作的变化及时记入并立即同步界面；写具体、可核对、简洁，勿写密码令牌。不得绕过硬约束或代替用户推翻已定决策，需变动用 codrive_ask；用户手写目标/条目受保护，agent 改写会被拒绝，应保留原文并提问。';
 
 const ASK_DESCRIPTION =
@@ -1612,17 +1682,22 @@ export function apply(ctx, config = {}) {
             return out;
           }
           case 'set_goal': {
-            const state = store.setGoal(workspace, args.text, by);
+            const state = store.setGoal(workspace, args.text, by, args.scope ? { scope: args.scope } : {});
             return `已设定共驾台目标（v${state.version}）：${state.goal.text}\n同一工作区的所有成员与用户已可见。目标由用户手写后，agent 不能直接覆盖，只能提出建议。`;
           }
           case 'add': {
-            const { state, entry } = store.addEntry(workspace, args.kind, args.text, args.rationale, by);
+            const extra = {};
+            if (args.scope !== undefined) extra.scope = args.scope;
+            if (args.decision !== undefined) extra.decision = args.decision;
+            const { state, entry } = store.addEntry(workspace, args.kind, args.text, args.rationale, by, extra);
             return `已记录${KINDS[entry.kind].label} [${entry.id}]（共驾台 v${state.version}）。同一工作区的所有成员与用户已可见；后续用 id ${entry.id} 引用、修订或移除。`;
           }
           case 'update': {
             const patch = {};
             if (args.text !== undefined) patch.text = args.text;
             if (args.rationale !== undefined) patch.rationale = args.rationale;
+            if (args.scope !== undefined) patch.scope = args.scope;
+            if (args.decision !== undefined) patch.decision = args.decision;
             const { state, entry } = store.updateEntry(workspace, args.id, patch, by);
             return `已修订 [${entry.id}]（共驾台 v${state.version}）：${entry.text}`;
           }
@@ -1630,8 +1705,13 @@ export function apply(ctx, config = {}) {
             const { state, entry } = store.retireEntry(workspace, args.id, by);
             return `已移除 [${entry.id}]（共驾台 v${state.version}）。它不再生效，也不会再进入简报；历史仍保留。`;
           }
+          case 'supersede': {
+            if (typeof args.replacementId !== 'string' || !args.replacementId.trim()) return 'codrive_brief 失败：supersede 需要 replacementId（取代旧决策的新决策 id）';
+            const { state, entry, replacement } = store.supersedeDecision(workspace, args.id, args.replacementId, by, args.reason || '');
+            return `已记录失效链 [${entry.id}] → [${replacement.id}]（共驾台 v${state.version}）。旧决策不再生效；新决策与失效痕迹已实时同步。`;
+          }
           default:
-            return `codrive_brief 失败：action 必须是 read / set_goal / add / update / retire`;
+            return `codrive_brief 失败：action 必须是 read / set_goal / add / update / retire / supersede`;
         }
       } catch (error) {
         if (error instanceof CoDriveError) return `codrive_brief 失败：${error.message}`;

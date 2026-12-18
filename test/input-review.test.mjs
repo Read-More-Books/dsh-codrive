@@ -4,9 +4,11 @@ import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
+  applyReviewDecisions,
   buildInputReviewPrompt,
   createInputReviews,
   normalizeInputReview,
+  protectReviewDictionary,
   requestInputReview,
 } from '../lib/input-review.js';
 
@@ -133,4 +135,91 @@ test('input review ledger: workspace isolated, atomic, supersedes old informatio
   assert.equal(ledger.list(a).length, 4);
   assert.equal(ledger.list(b).length, 0);
   assert.equal(createInputReviews({ root }).list(a).length, 4, 'survives reload');
+});
+
+test('input review: only accepted per-hunk edits are applied, and decisions cannot change after sign-off', () => {
+  const root = mkdtempSync(join(tmpdir(), 'codrive-input-decisions-'));
+  let clock = 0;
+  const ledger = createInputReviews({ root, now: () => new Date(Date.UTC(2026, 11, 18, 12, 0, clock++)) });
+  const ws = { key: 'alpha', path: '/alpha' };
+  const raw = '请把 tailscale 和 ponatail 改好';
+  const reply = JSON.stringify({
+    corrected: '请把 Tailscale 和 Ponytail 改好',
+    corrections: [
+      { from: 'tailscale', to: 'Tailscale', reason: '产品名大小写' },
+      { from: 'ponatail', to: 'Ponytail', reason: '产品名拼写' },
+    ],
+    ambiguity: null, confidence: 'high', needsChoice: false, summary: '校正产品名',
+  });
+  let review = normalizeInputReview(raw, reply);
+  assert.ok(review.corrections.length >= 3);
+  // Split the character-level model diff into two independently decidable edits
+  // to exercise reject/accept/pending without relying on a specific diff size.
+  review = { ...review, corrections: review.corrections.map((c, i) => ({ ...c, id: `c-${i + 1}`,
+    decision: i === 0 ? 'ignored' : (i === 1 ? 'pending' : 'accepted') })) };
+  assert.equal(applyReviewDecisions(raw, review.corrections.map((c) => ({ ...c, decision: 'ignored' }))), raw);
+  assert.equal(applyReviewDecisions(raw, review.corrections.map((c) => ({ ...c, decision: 'pending' }))), raw, 'pending must not alter the draft');
+  review.decisions = [];
+  const item = ledger.add(ws, review);
+  assert.ok(item.corrections[0].id);
+  let result = ledger.decideCorrection(ws, item.id, item.corrections[0].id, 'accepted');
+  assert.equal(result.changed, true);
+  assert.equal(result.review.corrections[0].decision, 'accepted');
+  assert.equal(result.review.correctionTrail.at(-1).before, 'ignored');
+  assert.equal(result.review.correctionTrail.at(-1).by.role, 'human');
+  result = ledger.decideCorrection(ws, item.id, item.corrections[1].id, 'ignored');
+  assert.equal(result.review.corrections[1].decision, 'ignored');
+  // Nothing remains pending: all hunks are now accepted and the draft is complete.
+  assert.equal(result.review.corrected, '请把 Tailscale 和 ponytail 改好', 'an ignored hunk stays at its original spelling');
+  const signed = ledger.sign(ws, item.id, { text: result.review.corrected, rawBy: { name: '我' } });
+  assert.equal(signed.status, 'applied');
+  assert.equal(signed.signoff.status, 'signed');
+  assert.equal(signed.signoff.by.role, 'human');
+  assert.equal(signed.signoff.text, result.review.corrected);
+  assert.deepEqual(signed.signoffHistory.at(-1).corrections.map((c) => c.decision), signed.corrections.map((_, i) => i === 1 ? 'ignored' : 'accepted'));
+  assert.throws(() => ledger.decideCorrection(ws, item.id, signed.corrections[0].id, 'pending'), (e) => e.code === 'REVIEW_CLOSED');
+  assert.equal(ledger.get(ws, item.id).signoff.text, result.review.corrected, 'signed text survives reload');
+});
+
+test('input review: choosing an interpretation label is not sign-off; signing closes the resolved notice', () => {
+  const root = mkdtempSync(join(tmpdir(), 'codrive-input-ambiguity-sign-'));
+  const ledger = createInputReviews({ root });
+  const ws = { key: 'alpha', path: '/alpha' };
+  const item = ledger.add(ws, {
+    raw: '把那个按钮改一下', corrected: '把那个按钮改一下', corrections: [], needsChoice: false,
+    ambiguity: { question: '“那个”指什么？', options: [{ label: '按钮文字' }, { label: '按钮颜色' }], recommended: null },
+    decision: { label: '按钮文字' }, confidence: 'medium', status: 'resolved',
+  });
+  assert.equal(item.status, 'resolved');
+  assert.equal(item.signoff.status, 'pending');
+  assert.equal(item.signoffHistory.length, 0);
+  const signed = ledger.sign(ws, item.id, { rawBy: { name: '我' } });
+  assert.equal(signed.status, 'applied');
+  assert.equal(signed.signoff.status, 'signed');
+  assert.equal(signed.signoff.choice, 'original');
+  assert.equal(signed.signoff.by.role, 'human');
+  assert.equal(ledger.get(ws, item.id).status, 'applied', 'a signed clarification draft is closed');
+});
+
+test('input review: user dictionary deterministically protects terms from model edits', async () => {
+  const raw = '请把 Ponytail 和 tailscale 配置好';
+  const reply = JSON.stringify({
+    corrected: '请把 Ponytale 和 Tailscale 配置好',
+    corrections: [
+      { from: 'Ponytail', to: 'Ponytale', reason: '猜测用户拼写' },
+      { from: 'tailscale', to: 'Tailscale', reason: '产品名大小写' },
+    ],
+    ambiguity: null, confidence: 'high', needsChoice: false, summary: '尝试校订',
+  });
+  let prompt = '';
+  const review = await requestInputReview({ raw, dictionary: ['Ponytail'], callModel: async (text) => { prompt += text; return reply; } });
+  assert.match(prompt, /用户词典（必须原样保留/);
+  assert.match(prompt, /Ponytail/);
+  assert.equal(review.corrected, '请把 Ponytail 和 Tailscale 配置好');
+  assert.ok(review.corrections.length >= 1);
+  assert.equal(review.corrected, '请把 Ponytail 和 Tailscale 配置好');
+  assert.ok(review.corrections.length < normalizeInputReview(raw, reply).corrections.length, 'protected-term hunks are removed, other hunks remain');
+  const protectedAgain = protectReviewDictionary(raw, normalizeInputReview(raw, reply), ['Ponytail']);
+  assert.equal(protectedAgain.corrected, '请把 Ponytail 和 Tailscale 配置好');
+  assert.equal(protectReviewDictionary(raw, normalizeInputReview(raw, reply), ['不存在的词']).corrected, '请把 Ponytale 和 Tailscale 配置好');
 });
