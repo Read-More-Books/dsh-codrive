@@ -667,6 +667,9 @@ window.__ModuleLoader__.load({
 .cdv-intake-quote{margin:5px 0 0;padding:5px 8px;border-left:2px solid rgba(139,92,246,.6);white-space:pre-wrap;word-break:break-word;font-size:12px;line-height:1.55;color:var(--dsw-alias-label-secondary,#cbd5e1);max-height:160px;overflow:auto;}
 .cdv-intake .cdv-compose-actions{justify-content:flex-end;margin-top:4px;}
 .cdv-input-review{margin:0;border:1px solid rgba(96,165,250,.42);border-left:4px solid #60a5fa;border-radius:12px;padding:11px 12px;background:rgba(59,130,246,.075);display:flex;flex-direction:column;gap:7px;}
+.cdv-review-jump{display:flex;align-items:center;gap:7px;width:calc(100% - 32px);margin:10px 16px 0;padding:8px 10px;border:1px solid rgba(251,191,36,.52);border-radius:10px;background:rgba(245,158,11,.12);color:inherit;font:inherit;font-size:12px;font-weight:600;line-height:1.5;cursor:pointer;text-align:left;}
+.cdv-review-jump:hover{background:rgba(245,158,11,.2);}
+.cdv-review-jump:focus-visible{outline:2px solid #fbbf24;outline-offset:2px;}
 .cdv-input-review[data-status="needs_choice"]{border-color:rgba(251,191,36,.5);border-left-color:#fbbf24;background:rgba(245,158,11,.08);}
 .cdv-input-review[data-status="unavailable"]{border-color:rgba(248,113,113,.45);border-left-color:#f87171;background:rgba(239,68,68,.07);}
 .cdv-input-review-title{display:flex;align-items:center;gap:7px;flex-wrap:wrap;font-size:12.5px;font-weight:650;}
@@ -680,6 +683,7 @@ window.__ModuleLoader__.load({
 .cdv-review-option{text-align:left;border:1px solid rgba(148,163,184,.34);background:rgba(148,163,184,.08);color:inherit;border-radius:8px;padding:6px 9px;cursor:pointer;font:inherit;font-size:12px;line-height:1.55;}
 .cdv-review-option:hover:not(:disabled){border-color:#60a5fa;background:rgba(96,165,250,.12);}
 .cdv-review-option[data-recommended="true"]{border-color:rgba(96,165,250,.65);}
+.cdv-review-option[data-selected="true"]{border-color:#60a5fa;background:rgba(96,165,250,.2);box-shadow:inset 3px 0 0 #60a5fa;}
 .cdv-review-option:disabled{opacity:.55;cursor:default;}
 .cdv-review-option-desc{display:block;font-size:11px;opacity:.78;margin-top:2px;}
 .cdv-review-actions{display:flex;flex-wrap:wrap;gap:6px;align-items:center;}
@@ -1685,13 +1689,11 @@ window.__ModuleLoader__.load({
     function reviewNeedsAttention(review) {
       if (!review || !review.id) return false;
       if (['dismissed', 'superseded', 'clean', 'preview'].includes(review.status)) return false;
-      if (['needs_choice', 'unavailable', 'notice', 'resolved'].includes(review.status)) return true;
-      if (review.status === 'applied') {
-        if (review.ambiguity && !review.decision) return true;
-        const corrected = typeof review.corrected === 'string' && review.corrected !== review.raw;
-        return corrected || (Array.isArray(review.corrections) && review.corrections.length > 0);
-      }
-      return false;
+      // A signed review is closed, even when the server keeps the final status
+      // `resolved` after a late ambiguity choice. Counting it again here made
+      // the yellow composer badge stick forever after sign-off.
+      if (review.signoff && review.signoff.status === 'signed') return false;
+      return ['needs_choice', 'unavailable', 'notice', 'resolved'].includes(review.status);
     }
 
     function FlowTab({ view, sessionId, busy, mutate, flash, setFlash, draft, setDraft, refresh, compact, onCompact }) {
@@ -1701,6 +1703,10 @@ window.__ModuleLoader__.load({
       const setIntake = (next) => { setIntakeState(next); saveDraft(sessionId, { intake: next }); };
       const [intakeBusy, setIntakeBusy] = useState(false);
       const [reviewBusy, setReviewBusy] = useState('');
+      // A medium-confidence ambiguity is still only a draft. Remember which
+      // reading the human picked locally until they explicitly send and sign;
+      // choosing a reading must not deliver a clarification ahead of the message.
+      const [reviewSelections, setReviewSelections] = useState({});
       const [dictBusy, setDictBusy] = useState(false);
       const [dictTerm, setDictTermState] = useState(() => getDraft(sessionId).dictTerm || '');
       const setDictTerm = (value) => { setDictTermState(value); saveDraft(sessionId, { dictTerm: value }); };
@@ -1872,6 +1878,15 @@ window.__ModuleLoader__.load({
         } finally { setReviewBusy(''); }
       };
 
+      const acknowledgeReview = async (review) => {
+        if (!review || reviewBusy) return;
+        setReviewBusy(review.id);
+        try {
+          const data = await mutate('intake_review_signoff', { id: review.id }, 'intake_review');
+          if (data) setFlash({ tone: 'ok', text: '已按当前最终稿签收；没有重新发送消息。' });
+        } finally { setReviewBusy(''); }
+      };
+
       const saveDictionary = async (next, okText) => {
         if (dictBusy) return false;
         setDictBusy(true);
@@ -1934,13 +1949,17 @@ window.__ModuleLoader__.load({
         const unavailable = review.status === 'unavailable';
         const awaitingSignoff = !['dismissed', 'superseded', 'applied'].includes(review.status) && !unavailable;
         const decided = review.decision;
+        const localChoice = Number.isInteger(reviewSelections[review.id]) ? reviewSelections[review.id] : null;
+        const chosenIndex = decided && Number.isInteger(decided.option) ? decided.option : localChoice;
+        const chosenOption = ambiguity && Number.isInteger(chosenIndex) ? ambiguity.options[chosenIndex] : null;
+        const sentBeforeSignoff = review.status === 'resolved' && awaitingSignoff;
         const busyReview = Boolean(reviewBusy) || intakeBusy || submitting;
         const signoff = review.signoff || null;
         const signed = Boolean(signoff && signoff.status === 'signed');
         const closed = signed || ['dismissed', 'superseded'].includes(review.status);
         const locked = busyReview || closed;
-        const tag = signed ? '已由你签收' : pending ? '待你发送并签收' : unavailable ? '模型校订不可用' : (ambiguity && !decided ? '请你确认理解' : '模型建议 · 待你签收');
-        const tone = pending || (ambiguity && !decided) ? 'warn' : (unavailable ? 'bad' : undefined);
+        const tag = signed ? '已由你签收' : pending ? '待你发送并签收' : unavailable ? '模型校订不可用' : (ambiguity && !decided && !localChoice && chosenOption == null ? '请你确认理解' : '模型建议 · 待你签收');
+        const tone = pending || (ambiguity && !decided && chosenOption == null) ? 'warn' : (unavailable ? 'bad' : undefined);
         return h('section', {
           key: review.id, className: 'cdv-input-review', 'data-testid': 'input-review', 'data-status': review.status, 'aria-label': '输入校订审核',
         },
@@ -1991,7 +2010,7 @@ window.__ModuleLoader__.load({
               )),
             ),
           ),
-          ambiguity && !decided && h(React.Fragment, null,
+          ambiguity && !decided && !closed && h(React.Fragment, null,
             h('div', { className: 'cdv-review-line' },
               h('b', null, '歧义 · '), ambiguity.question,
               ambiguity.detail && h('div', { style: { opacity: 0.82, marginTop: '2px' } }, ambiguity.detail),
@@ -2000,15 +2019,33 @@ window.__ModuleLoader__.load({
               ambiguity.options.map((option, index) => h('button', {
               key: index, type: 'button', className: 'cdv-review-option', disabled: locked || busyReview,
                 'data-testid': `input-review-option-${index}`, 'data-recommended': ambiguity.recommended === index ? 'true' : undefined,
-                onClick: () => (pending ? sendReviewChoice(review, review.corrected || review.raw, index) : decideAmbiguity(review, index)),
+                'data-selected': localChoice === index ? 'true' : undefined, 'aria-pressed': localChoice === index ? 'true' : undefined,
+                onClick: () => {
+                  if (pending) {
+                    sendReviewChoice(review, review.corrected || review.raw, index);
+                  } else if (review.status === 'notice') {
+                    setReviewSelections((prev) => ({ ...prev, [review.id]: index }));
+                    setFlash({ tone: 'info', text: `已选择「${ambiguity.options[index].label}」，还没有发送；请点击下方发送按钮并签收。` });
+                  } else {
+                    decideAmbiguity(review, index);
+                  }
+                },
               }, `${ambiguity.recommended === index ? '推荐 · ' : ''}${option.label}`, option.description && h('span', { className: 'cdv-review-option-desc' }, option.description))),
             ),
           ),
-          decided && h('div', { className: 'cdv-review-line' }, `你已选择：${decided.label} · 已作为澄清告知主会话`),
-          awaitingSignoff && h('div', { className: 'cdv-review-actions' },
-            ambiguity && pending && h('span', { className: 'cdv-hint' }, '选一个意思会按模型修正稿发送；若只想原样发送：'),
-            h('button', { type: 'button', className: 'cdv-btn cdv-btn-primary cdv-review-small', disabled: busyReview, 'data-testid': 'input-review-send-corrected', onClick: () => sendReviewChoice(review, review.corrected || review.raw) }, review.corrected && review.corrected !== review.raw ? '按修正稿发送并签收' : '按原文发送并签收'),
-            review.corrected && review.corrected !== review.raw && h('button', { type: 'button', className: 'cdv-btn cdv-btn-ghost cdv-review-small', disabled: busyReview, 'data-testid': 'input-review-send-original', onClick: () => sendReviewChoice(review, review.raw) }, '按原文发送'),
+          chosenOption && h('div', { className: 'cdv-review-line', 'data-testid': 'input-review-chosen' }, decided
+            ? `你已选择：${chosenOption.label} · 已作为澄清告知主会话`
+            : `已选理解：${chosenOption.label} · 尚未发送；请点击下方按钮发送并签收`),
+          awaitingSignoff && sentBeforeSignoff && h('div', { className: 'cdv-review-actions', 'data-testid': 'input-review-ack-area' },
+            h('button', { type: 'button', className: 'cdv-btn cdv-btn-primary cdv-review-small', disabled: busyReview, 'data-testid': 'input-review-acknowledge', onClick: () => acknowledgeReview(review) }, '确认最终稿并签收（不重发）'),
+            h('span', { className: 'cdv-hint' }, '如果这条消息已经用原生发送按钮发出，点左侧仅签收，避免重发。'),
+            h('button', { type: 'button', className: 'cdv-btn cdv-btn-ghost cdv-review-small', disabled: busyReview, 'data-testid': 'input-review-send-corrected', onClick: () => sendReviewChoice(review, review.corrected || review.raw, chosenIndex) }, '尚未发送？按最终稿发送并签收'),
+          ),
+          awaitingSignoff && !sentBeforeSignoff && h('div', { className: 'cdv-review-actions' },
+            ambiguity && pending && h('span', { className: 'cdv-hint' }, '选一个意思会按当前修正稿发送并签收。'),
+            ambiguity && !pending && !chosenOption && h('span', { className: 'cdv-hint' }, '有歧义时请先选一个理解；也可直接发送原稿或修正稿并签收。'),
+            h('button', { type: 'button', className: 'cdv-btn cdv-btn-primary cdv-review-small', disabled: busyReview, 'data-testid': 'input-review-send-corrected', onClick: () => sendReviewChoice(review, review.corrected || review.raw, chosenIndex == null ? undefined : chosenIndex) }, chosenOption ? `按「${chosenOption.label}」发送并签收` : review.corrected && review.corrected !== review.raw ? '按修正稿发送并签收' : '按原文发送并签收'),
+            review.corrected && review.corrected !== review.raw && h('button', { type: 'button', className: 'cdv-btn cdv-btn-ghost cdv-review-small', disabled: busyReview, 'data-testid': 'input-review-send-original', onClick: () => sendReviewChoice(review, review.raw) }, '按原文发送并签收'),
             h('span', { className: 'cdv-hint' }, '你点发送并签收前不会提交；原文仍在输入框。'),
           ),
         );
@@ -2403,6 +2440,7 @@ window.__ModuleLoader__.load({
       const { view, error, refresh, busy, mutate, flash, setFlash } = useCodriveData(sessionId, visible, 4000);
       const updateNotice = useUpdateStatus();
       const [tab, setTab] = useState(() => readTab(sessionId));
+      const [attentionFocus, setAttentionFocus] = useState(0);
       const [compact, setCompactState] = useState(() => readStoredFlag(COMPACT_KEY));
       const setCompact = (next) => {
         setCompactState(next);
@@ -2463,6 +2501,7 @@ window.__ModuleLoader__.load({
       const label = view ? workspaceTrail(view.workspace) : '';
       const identity = view?.identity || { role: 'main', isPrimary: true };
       const isMain = identity.role === 'main';
+      const inputReviewCount = view && isMain ? (Array.isArray(view.inputReviews) ? view.inputReviews : []).filter(reviewNeedsAttention).length : 0;
       const readOnlyText = identity.role === 'worker'
         ? '这是执行子会话：它只处理自己的任务切片，不能查看总需求、改设计文档或替用户拍板。请回到本工作区的唯一主会话继续。'
         : '这个工作区已有唯一主会话。本页只读展示当前版本，避免多个顶层对话同时替用户拍板；需要由你接管时，可在下方显式切换。';
@@ -2488,6 +2527,26 @@ window.__ModuleLoader__.load({
           setFlash({ tone: 'bad', text: (e && e.message) || String(e) });
         } finally { setQuickBusy(false); }
       };
+      const focusInputReviews = () => {
+        switchTab('flow');
+        setAttentionFocus((count) => count + 1);
+      };
+      useEffect(() => {
+        const onFocusAttention = (event) => {
+          const detail = event && event.detail;
+          if (!sessionId || (detail && detail.sessionId && detail.sessionId !== sessionId)) return;
+          if (detail && detail.tab === 'inbox') switchTab('inbox');
+          else focusInputReviews();
+        };
+        window.addEventListener('codrive:focus-attention', onFocusAttention);
+        return () => window.removeEventListener('codrive:focus-attention', onFocusAttention);
+      }, [sessionId]);
+      useEffect(() => {
+        if (!attentionFocus || !visible || tab !== 'flow' || typeof document === 'undefined') return;
+        const panel = document.getElementById(`${idBase}-tabpanel`);
+        const target = panel && panel.querySelector('[data-testid="input-review-list"]');
+        if (target && typeof target.scrollIntoView === 'function') target.scrollIntoView({ block: 'nearest' });
+      }, [attentionFocus, visible, tab, idBase]);
       if (view && view.enabled === false) {
         return h(React.Fragment, null,
           h('style', null, CSS),
@@ -2544,7 +2603,7 @@ window.__ModuleLoader__.load({
         h(
           'div',
           { className: 'cdv-tabs', role: 'tablist', 'aria-label': '共驾台视图' },
-          h('button', { ref: tabRefs.flow, id: `${idBase}-tab-flow`, type: 'button', role: 'tab', 'aria-selected': tab === 'flow', 'aria-controls': `${idBase}-tabpanel`, tabIndex: tab === 'flow' ? 0 : -1, className: 'cdv-tab', 'data-active': tab === 'flow' ? 'true' : undefined, 'data-testid': 'tab-flow', onClick: () => switchTab('flow'), onKeyDown: onTabKeyDown }, '协作台'),
+          h('button', { ref: tabRefs.flow, id: `${idBase}-tab-flow`, type: 'button', role: 'tab', 'aria-selected': tab === 'flow', 'aria-controls': `${idBase}-tabpanel`, tabIndex: tab === 'flow' ? 0 : -1, className: 'cdv-tab', 'data-active': tab === 'flow' ? 'true' : undefined, 'data-testid': 'tab-flow', onClick: () => switchTab('flow'), onKeyDown: onTabKeyDown }, '协作台', inputReviewCount > 0 && h('span', { className: 'cdv-tab-count', 'data-testid': 'tab-flow-count', 'aria-label': `${inputReviewCount} 条输入校订待处理` }, inputReviewCount > 99 ? '99+' : inputReviewCount)),
           h('button', { ref: tabRefs.design, id: `${idBase}-tab-design`, type: 'button', role: 'tab', 'aria-selected': tab === 'design', 'aria-controls': `${idBase}-tabpanel`, tabIndex: tab === 'design' ? 0 : -1, className: 'cdv-tab', 'data-active': tab === 'design' ? 'true' : undefined, 'data-testid': 'tab-design', onClick: () => switchTab('design'), onKeyDown: onTabKeyDown }, '活设计', view && view.design && view.design.currentId ? h('span', { className: 'cdv-hint', style: { marginLeft: '4px' } }, view.design.currentId.replace('spec-', '')) : null),
           h('button', { ref: tabRefs.brief, id: `${idBase}-tab-brief`, type: 'button', role: 'tab', 'aria-selected': tab === 'brief', 'aria-controls': `${idBase}-tabpanel`, tabIndex: tab === 'brief' ? 0 : -1, className: 'cdv-tab', 'data-active': tab === 'brief' ? 'true' : undefined, onClick: () => switchTab('brief'), onKeyDown: onTabKeyDown }, '共享简报'),
           h(
@@ -2554,6 +2613,10 @@ window.__ModuleLoader__.load({
             openCount > 0 && h('span', { className: 'cdv-tab-count' }, openCount),
           ),
         ),
+        view && isMain && inputReviewCount > 0 && tab !== 'flow' && h('button', {
+          type: 'button', className: 'cdv-review-jump', 'data-testid': 'input-review-jump', onClick: focusInputReviews,
+          title: '有输入校订需要你选择、发送或签收；点击打开协作台并定位到审核卡',
+        }, h(Icon, { name: 'alert', size: 13 }), h('span', null, `输入校订待处理 · ${inputReviewCount} 条`), h('span', { style: { marginLeft: 'auto' } }, '去协作台处理 →')),
         view && !isMain && h(
           'div',
           { className: 'cdv-banner cdv-banner-warn', role: 'status', 'data-testid': 'primary-readonly', style: { margin: '10px 18px 0' } },
@@ -2724,7 +2787,9 @@ window.__ModuleLoader__.load({
       }, [sessionId, globalEnabled, isMain, paused, toggleBusy, mutate]);
       if (!sessionId || !view) return null;
       const openCount = view.questions.filter((q) => q.status === 'open').length;
-      const inputReviewCount = (Array.isArray(view.inputReviews) ? view.inputReviews : []).filter(reviewNeedsAttention).length;
+      // Only the primary session can act on input reviews. A worker or a
+      // read-only sibling must not see a yellow number it has no card to clear.
+      const inputReviewCount = isMain ? (Array.isArray(view.inputReviews) ? view.inputReviews : []).filter(reviewNeedsAttention).length : 0;
       const attentionCount = openCount + inputReviewCount;
       const toggle = async () => {
         if (toggleBusy) return;
@@ -2759,10 +2824,15 @@ window.__ModuleLoader__.load({
         h('div', { className: 'cdv-entry-group', 'data-state': 'on' },
           h(
             'button',
-            { ref: buttonRef, type: 'button', className: 'cdv-entry-btn', title, 'aria-label': title, 'data-testid': 'codrive-entry', onClick: () => { if (typeof open === 'function') open(sessionId); } },
+            { ref: buttonRef, type: 'button', className: 'cdv-entry-btn', title, 'aria-label': title, 'data-testid': 'codrive-entry', 'data-open-count': String(openCount), 'data-input-review-count': String(inputReviewCount), onClick: () => {
+              if (attentionCount > 0 && typeof window !== 'undefined' && typeof CustomEvent === 'function') {
+                window.dispatchEvent(new CustomEvent('codrive:focus-attention', { detail: { sessionId, tab: inputReviewCount > 0 ? 'flow' : 'inbox' } }));
+              }
+              if (typeof open === 'function') open(sessionId);
+            } },
             h(Wheel, { size: 13 }),
             h('span', null, '共驾台'),
-            attentionCount > 0 && h('span', { className: 'cdv-badge', 'aria-label': `${attentionCount} 项待处理` }, attentionCount > 99 ? '99+' : attentionCount),
+            attentionCount > 0 && h('span', { className: 'cdv-badge', 'data-testid': 'codrive-attention-badge', 'aria-label': `${attentionCount} 项待处理` }, attentionCount > 99 ? '99+' : attentionCount),
           ),
           quick,
         ),

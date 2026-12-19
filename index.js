@@ -1096,6 +1096,18 @@ async function rpc(ctx, prefs, store, journal, method, body, onUpdateIntervalCha
       const result = reviews.decideCorrection(workspace, id, correctionId, decision, HUMAN);
       return { ...persisted(), review: result.review, changed: result.changed };
     }
+    case 'intake_review_signoff': {
+      // A resolved review is an already-sent message whose interpretation the
+      // human chose. Signing its final text acknowledges that history without
+      // submitting the same message a second time. Held drafts (notice /
+      // needs_choice) must still go through intake_record + native submit.
+      const id = typeof body.id === 'string' ? body.id.trim() : '';
+      const item = reviews && id ? reviews.get(workspace, id) : null;
+      if (!item) throw new CoDriveError('NOT_FOUND', '找不到这条输入审核记录');
+      if (item.status !== 'resolved') throw new CoDriveError('INVALID_FIELD', '只有已发送并选择了歧义理解的记录才能仅签收；未发送的稿子请按最终稿发送并签收');
+      const signed = reviews.sign(workspace, id, { text: item.corrected || item.raw, rawBy: HUMAN });
+      return { ...persisted(), review: signed, resent: false };
+    }
     case 'intake_review_dismiss': {
       const id = typeof body.id === 'string' ? body.id.trim() : '';
       const item = reviews && id ? reviews.get(workspace, id) : null;

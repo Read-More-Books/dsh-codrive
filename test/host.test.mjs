@@ -1082,6 +1082,56 @@ test('intake_prepare: low confidence holds without submitting; medium-confidence
   assert.match(JSON.stringify(h.deliveries), /按钮文字/);
 });
 
+test('intake_review_signoff closes a resolved legacy review without resending its message', async () => {
+  const h = harness();
+  const route = h.routes[0];
+  const raw = '把那个按钮改亮一点';
+  const corrected = '把那个主按钮改亮一点';
+  fakeModel(h, [JSON.stringify({
+    corrected, corrections: [{ from: '按钮', to: '主按钮', kind: '指代', reason: '补充指代' }],
+    ambiguity: { question: '指哪个按钮？', detail: '两种按钮位置不同', options: [{ label: '主按钮' }, { label: '次按钮' }], recommended: 0 },
+    confidence: 'medium', needsChoice: false, summary: '仍待确认哪个按钮',
+  })]);
+  let res = await post(route, 'intake_prepare', { sessionId: 'sess-a', raw });
+  assert.equal(res.status, 200);
+  const id = res.json.review.id;
+  assert.equal(res.json.review.status, 'notice');
+  assert.equal(res.json.review.signoff.status, 'pending');
+  // Simulate a legacy record left `resolved` by the old one-click clarification
+  // path: the user has not signed, and the original may already have been sent
+  // through the native composer.
+  res = await post(route, 'intake_review_decide', { sessionId: 'sess-a', id, option: 1 });
+  assert.equal(res.status, 200);
+  assert.equal(res.json.delivered, true);
+  const before = res.json.state.inputReviews.find((r) => r.id === id);
+  assert.equal(before.status, 'resolved');
+  assert.equal(before.signoff.status, 'pending');
+  const deliveriesBefore = h.deliveries.length;
+  const utterancesBefore = JSON.stringify(res.json.state.utterances);
+  res = await post(route, 'intake_review_signoff', { sessionId: 'sess-a', id });
+  assert.equal(res.status, 200);
+  assert.equal(res.json.resent, false);
+  const signed = res.json.state.inputReviews.find((r) => r.id === id);
+  assert.equal(signed.status, 'applied');
+  assert.equal(signed.signoff.status, 'signed');
+  assert.equal(signed.signoff.choice, 'corrected');
+  assert.equal(signed.signoff.text, corrected);
+  assert.equal(signed.signoff.by.role, 'human');
+  assert.equal(signed.decision.label, '次按钮', 'the recorded interpretation choice survives the acknowledgement');
+  assert.equal(h.deliveries.length, deliveriesBefore, 'acknowledging does not send another clarification');
+  assert.equal(JSON.stringify(res.json.state.utterances), utterancesBefore, 'acknowledging does not add another human utterance');
+
+  const other = harness();
+  fakeModel(other, [JSON.stringify({
+    corrected: raw, corrections: [], ambiguity: { question: '指哪个？', detail: '', options: [{ label: '主按钮' }, { label: '次按钮' }], recommended: null },
+    confidence: 'low', needsChoice: true, summary: '待选择',
+  })]);
+  res = await post(other.routes[0], 'intake_prepare', { sessionId: 'sess-a', raw });
+  res = await post(other.routes[0], 'intake_review_signoff', { sessionId: 'sess-a', id: res.json.review.id });
+  assert.equal(res.status, 400);
+  assert.match(res.json.error || JSON.stringify(res.json), /未发送|仅签收/);
+});
+
 test('intake_prepare degrades to the raw message when no model is available', async () => {
   const h = harness();
   const raw = '这句话没有错字，但是当前没有模型服务';
