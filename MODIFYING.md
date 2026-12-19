@@ -1,7 +1,7 @@
-# dsh-codrive 修改地图（v0.22.0）
+# dsh-codrive 修改地图（v0.22.2）
 
-> 基线：2026-12-19，`package.json` 0.22.0，Node v26.15.0。行号为当前源码的 1-based 行号；改动后请搜索符号名并同步本表。**先读下方「0.22.0」小节**：它说明任务进度状态机、`codrive_progress` 工具、人工核对及客户端超时/重试恢复。0.21.1 及更早小节是历史基线地图，文内旧行号已随插入变化，改动旧功能时优先 grep 符号。`docs/ARCHITECTURE.md` 只适合看总体边界；`README.md` 面向使用者。
-> 本文件对应当前基线的任务进度与重试恢复（0.22.0），并保留可信来源 / 逐条审阅 / 用户词典 / 决策失效链 / 签收留痕（0.21.0）、审阅入口修复（0.21.1）、模型输入预审 / 自动校订 / 歧义决断（0.20.0）、0.19.0 自动更新、0.18.0 按需上下文 / 缓存优化、0.17 引用审核与解析器归因、0.16 历史误写重评和原生任务条热修。
+> 基线：2026-12-19，`package.json` 0.22.2，Node v26.15.0。行号为当前源码的 1-based 行号；改动后请搜索符号名并同步本表。**先读下方「0.22.2」小节**：它说明迟到模型预审的撤回边界；上一节 0.22.1 说明工作区长期目标的写入边界、旧自动目标清理和客户端作用域文案。任务进度与重试恢复见 0.22.0；0.21.1 及更早小节是历史基线地图，文内旧行号已随插入变化，改动旧功能时优先 grep 符号。`docs/ARCHITECTURE.md` 只适合看总体边界；`README.md` 面向使用者。
+> 本文件对应当前基线的慢预审修复（0.22.2），并保留工作区目标含义修正（0.22.1）、任务进度与重试恢复（0.22.0）、可信来源 / 逐条审阅 / 用户词典 / 决策失效链 / 签收留痕（0.21.0）、审阅入口修复（0.21.1）、模型输入预审 / 自动校订 / 歧义决断（0.20.0）、0.19.0 自动更新、0.18.0 按需上下文 / 缓存优化、0.17 引用审核与解析器归因、0.16 历史误写重评和原生任务条热修。
 
 ## 1. 一分钟定位
 
@@ -22,7 +22,7 @@
 | 测试 | `test/*.test.mjs`、`scripts/ui-smoke.mjs` |
 | 本机 DSH 原生 todo 进度条清理 | `tools/hotfix-dsh-todo-turn-end.mjs`（见 §8） |
 
-行数（v0.22.0，以 `wc -l` 实测）：`index.js` 2032、`client.js` 3337、`lib/core.js` 1798、`lib/progress.js` 355、`lib/journal.js` 330、`lib/coordinator.js` 186、`lib/queue.js` 148、`lib/update.js` 236、`lib/intake.js` 282、`lib/input-review.js` 527、`lib/prefs.js` 105、`lib/translate.js` 46、`scripts/ui-smoke.mjs` 1021；`test/progress.test.mjs` 166、`test/input-review.test.mjs` 225、`test/host.test.mjs` 1222、`test/core.test.mjs` 750。0.22.0 新增 `lib/progress.js` 与 `test/progress.test.mjs`，改动 `index.js`、`lib/core.js`、`client.js`、`scripts/ui-smoke.mjs`、`test/host.test.mjs`、`test/core.test.mjs`、`package.json`、`README.md`、本文件。0.21.1 的旧行号已偏移，保留作历史线索。
+行数（v0.22.2，以 `wc -l` 实测）：`index.js` 2038、`client.js` 3387、`lib/core.js` 1799、`lib/progress.js` 355、`lib/journal.js` 330、`lib/coordinator.js` 186、`lib/queue.js` 148、`lib/update.js` 236、`lib/intake.js` 282、`lib/input-review.js` 545、`lib/prefs.js` 105、`lib/translate.js` 46、`scripts/ui-smoke.mjs` 1122；`test/progress.test.mjs` 166、`test/input-review.test.mjs` 225、`test/host.test.mjs` 1307、`test/core.test.mjs` 757。0.22.2 改动 `client.js`、`index.js`、`lib/input-review.js`、`test/host.test.mjs`、`scripts/ui-smoke.mjs`、`package.json`、`README.md`、本文件。0.22.1 的旧行号已偏移，保留作历史线索。
 
 ## 2. 运行形态与数据流
 
@@ -69,7 +69,21 @@
 
 `rpc` 分支（`index.js`）：`state` 881、`cost_summary` 883、`claim_primary` 885、`set_session_paused` 887、`translate` 892、`set_workspace_override` 901、`restore_spec` 915、`set_goal` 920、`clear_goal` 924、`add_entry` 928、`update_entry` 932、`retire_entry` 939、`restore_entry` 943、`answer` 947、`retry_delivery` 957、`set_policy` 975、**`intake_analyze` 987、`intake_prepare` 1014、`intake_review_decide` 1039、`intake_review_dismiss` 1054**、`intake_record` 1061、`intake_confirm` 1118、`utterance` 1144、`lane_pause` 1159、`lane_resume` 1164、`lane_veto` 1169。加 RPC 时改 `rpc` 的 switch，校验用 `CoDriveError('INVALID_FIELD', …)`，考虑是否进 `:59-60` 白名单并测门控；改返回形状时同步 client 与宿主契约测试。`rpc` 的 `persisted()`（`:859-879`）在 state 里附加 `inputReviews: reviews ? reviews.list(workspace) : []`（`:867`）。
 
-### 0.22.0 任务进度、人工核对与重试恢复（当前修改入口）
+### 0.22.2 慢预审：迟到结果只能撤回自己的提案（当前修改入口）
+
+- **竞争条件**：`EntryButton`（`client.js:2797`）在原生 `Enter` keydown 捕获阶段阻止宿主发送，先调 `intake_prepare`，拿到校订结果才可能 `toNative` + `actions.submit()`。旧实现没有记录这份提案属于哪一次输入；等待模型期间用户继续打字或点 DSH 原生发送后，迟到的 `toNative` 会覆盖新草稿，`actions.submit()` 还会把已经发送过的旧稿再发一次。原生发送当前走 `window.__ui.nativeInputs.get(...).actions.submit()`，测试模拟见 `scripts/ui-boot.js` 的 `inputRow().actions.submit`，不要绕过真实原生入口只测插件草稿。
+- **客户端所有权校验**：`EntryButton` 的 `attemptRef` 保存 `{text, originalDraft, draftRev, manualObserved, ownSubmit}`，`nativeDraft/nativePhase/nativeDraftRev` 来自宿主的 `useInput`；非插件发起的 `phase` 变化先记 `manualObserved`。`userTookOver()` 在每次可能改变原生输入或发送之前检查：人工已发送、草稿内容或修订号变化、不在 plain/idle、或者 attempt 已被新预审取代时，立刻放弃旧提案。成功响应走 `withdraw`，模型异常也先检查同一条件下再回退，不得无条件原文提交。`finally` 只清理仍属于当前 attempt 的 `preparing` 状态；不要清掉后来那次预审的忙态。要改这段时先读 `client.js:2797-2965`，不要改变 `ownSubmit` 与撤回路径的区别。
+- **宿主只撤回、不重发**：`index.js:1124` 的 `case 'intake_review_withdraw'` 调 `lib/input-review.js:503` 的 `withdraw(workspace,id,reason)`；它仅允许未签收、未决的 `pending` 记录转为 `superseded`，签收人强制记成 system（不可伪造人类），写入 `signoffHistory` 的 `withdrawn` 动作与原因。已 applied/signed（含用户已选择、补签）或 dismissed/declined 的记录绝不能被撤回。该 RPC 只更新审核账本，不调用 `store.addRaw`、不排聊天投递、不触碰原生提交；不要把它接进原生提交链路。
+- **验收**：`test/host.test.mjs:1163` 锁定撤回只作用于未签收提案、重复撤回幂等、人工决定不可逆；`scripts/ui-smoke.mjs:902-993` 在真实 React DOM 里用可门控的模拟模型依次锁定两条路径：等待预审时原生发送（原稿恰一次、迟到稿只作废、不清空新字），以及等待期间继续编辑（新草稿不被恢复、无补发、原话与审批数不增）。`npm test` **95 pass / 0 fail**，`npm run check`、`DSH_REACT_LIB=… npm run ui-smoke` 均通过。发布后需让运行中的 DSH 重新加载插件，用户刷新会话后新代码才生效。
+
+### 0.22.1 工作区目标写入边界、旧目标清理与作用域文案（上一修改入口）
+
+- **长期目标不是每条消息的摘要**：`index.js:1383` 的 `BRIEF_DESCRIPTION` 与 `:1750` 的 `set_goal` 返回文案约定：只有用户明确要求的工作区长期方向才调用 `codrive_brief set_goal`，不能从普通任务、问题或抱怨自动提取并覆盖。工具返回后由界面刷新展示。`lib/core.js:563-567` 的迁移会清除所有 `autoParsed === true` 且非人工拥有、`confirmation.status !== 'confirmed'` 的持久化目标；`:652` 追加含数量的迁移事件。旧版 human 标记但按原话、同刻自动条目与旧解析器输出命中误写证据的目标在 `:555` 直接清空；迁移不解改原话或约束/任务账本，幂等，可重复加载。
+- **不再自动写目标**：`index.js:1162-1166` 的 `intake_record` 仍用 `autoMeta = { ...sourceMeta, autoParsed: true }` 给自动约束/任务留未确认来源，但 `store.setGoal(...HUMAN)` 只在 `confirmed` 为真时执行。要修自动目标写入先读 `lib/core.js` 的 `load` 迁移、`store.setGoal` / `clearGoal` 和 `test/core.test.mjs:500-560`；不要通过让普通消息写目标来塞进本轮任务，本轮步骤用 `codrive_progress`。
+- **界面说明随作用域变化**：`client.js:1014-1019` 的目标标题 `goal-title` 显示 本次目标 / 本会话目标 / 工作区长期目标，`goal-help` 解释只有工作区长期目标是同工作区跨会话共享且不随每条消息更新，并引导本轮步骤看「任务进度」。`:1030-1077` 的 aria-label、保存/清除按钮、编辑 placeholder 与空态统一使用工作区长期目标语义；旧自动草案确认入口保留兼容。改作用域/目标界面时同步 `test/host.test.mjs:886` 的工作区目标行为测试，并保持 `client.js` 的 API 刷新流程。
+- **验证**：`test/core.test.mjs` 锁定旧误写目标清空、未确认/人工编辑目标保留、旧确认流程兼容和幂等迁移；`test/host.test.mjs:886` 锁定普通消息/抱怨不覆盖已有工作区目标、空态不被普通消息写入、只有明确确认才落目标。`npm test` **94 pass / 0 fail**、`npm run check`、真实 React DOM `npm run ui-smoke` 均通过。
+
+### 0.22.0 任务进度、人工核对与重试恢复（上一修改入口）
 
 - **新增状态机 `lib/progress.js`（355 行）**：`PROGRESS_STATUSES:5` 是唯一状态表（`pending` 待处理 / `in_progress` 进行中 / `needs_review` 待核对 / `blocked` 阻塞 / `verified` 已验证），`PROGRESS_LIMITS:13` 是长度限制（title 160、stepTitle 200、detail 1200、evidence 1600、note 800、steps 30、history 80）。`normalizeProgress:62` 读时清洗旧数据；`progressCounts:127`、`progressLine:138`、`renderProgress:338` 仅做统计/文本渲染。`applyProgress:196` 只接受 `by.role==='agent'`，actions 为 `plan / start / update / complete / reopen / cancel`：`complete` 必须带 `evidence` 且一律只到 `needs_review`；`update.status` 枚举不含 `verified`，显式写也报 `HUMAN_ONLY`；已 `verified` 的步骤助手不能继续改。`reviewProgress:314` 只接受 `by.role==='human'`，verdict 仅 `verified`（要求当前 `needs_review`）或 `reopen`（要求 `needs_review` / `verified`）；`reopen` 清空证据与核对信息并回到 `in_progress`。不要放宽这两个 role 门槛，也不要在工具里提供 verified 入口。
 - **核心接线 `lib/core.js`（1798 行）**：导入 `lib/progress.js` 的 `normalizeProgress / applyProgressPlan / reviewProgressPlan / PROGRESS_STATUSES`（顶部约 8-17 行）；初始状态 `progress:null:408`，`publicState` 下发 `progress` 与 `progressStatuses:592-593`，旧状态读时在 `load` 校验/归一化（约 620 行）。`store.updateProgress(workspace,input,rawBy):1474` 只接 agent；`store.reviewProgress(...):1489` 只接 human；两者不直接写文件，用 `commit` 追加事件 `progress` / `progress_reviewed`。改状态字段或限制时同步 `test/progress.test.mjs` 与导入处的导出名。

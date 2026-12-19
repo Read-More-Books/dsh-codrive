@@ -49,19 +49,36 @@
   var nativeInputs = new Map();
   function inputRow(sessionId) {
     if (!nativeInputs.has(sessionId)) {
-      nativeInputs.set(sessionId, { state: { draft: '', phase: 'idle', queue: [] }, listeners: new Set(), actions: null });
+      nativeInputs.set(sessionId, { state: { draft: '', draftRev: 0, phase: 'plain', queue: [] }, listeners: new Set(), actions: null });
     }
     var row = nativeInputs.get(sessionId);
+    function publish(patch) {
+      row.state = Object.assign({}, row.state, patch);
+      row.listeners.forEach(function (listener) { try { listener(); } catch (e) {} });
+      if (window.__ui.nativeElement && window.__ui.entrySession === sessionId) window.__ui.nativeElement.textContent = row.state.draft;
+    }
     if (!row.actions) row.actions = {
       setDraft: function (text) {
         var next = typeof text === 'string' ? text : '';
         if (row.state.draft === next) return;
-        row.state = Object.assign({}, row.state, { draft: next });
-        row.listeners.forEach(function (listener) { try { listener(); } catch (e) {} });
-        if (window.__ui.nativeElement && window.__ui.entrySession === sessionId) window.__ui.nativeElement.textContent = next;
+        publish({ draft: next, draftRev: (row.state.draftRev || 0) + 1 });
       },
       persistDraft: function () {},
-      submit: function () { openedCalls.push({ submitted: sessionId, text: row.state.draft }); },
+      submit: function () {
+        if (row.state.phase !== 'plain' && row.state.phase !== 'idle') return;
+        var text = row.state.draft;
+        if (!text || !text.trim()) return;
+        // Mirror the host contract: accepted native submission locks the
+        // composer, then clears the draft and bumps draftRev. Keep the send
+        // state visible for a tick so a slow model reply cannot mistake this
+        // accepted message for an unchanged composer.
+        openedCalls.push({ submitted: sessionId, text: text });
+        publish({ phase: 'sending' });
+        setTimeout(function () {
+          if (row.state.phase !== 'sending') return;
+          publish({ draft: '', draftRev: (row.state.draftRev || 0) + 1, phase: 'plain' });
+        }, 0);
+      },
     };
     return row;
   }
@@ -158,9 +175,7 @@
     get nativeInputs() { return nativeInputs; },
     setNativeDraft: function (sessionId, text) {
       var row = inputRow(sessionId);
-      row.state = Object.assign({}, row.state, { draft: text });
-      row.listeners.forEach(function (listener) { try { listener(); } catch (e) {} });
-      if (this.nativeElement && this.entrySession === sessionId) this.nativeElement.textContent = text;
+      row.actions.setDraft(text);
     },
     get settingsRegistration() { return registrations.get('settings.section:dsh-codrive'); },
     mountEntry: function (sessionId) {

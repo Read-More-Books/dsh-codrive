@@ -1121,6 +1121,14 @@ async function rpc(ctx, prefs, store, journal, method, body, onUpdateIntervalCha
       reviews.dismiss(workspace, id, HUMAN);
       return persisted();
     }
+    case 'intake_review_withdraw': {
+      // 输入框在校订期间继续变化／原生入口已发送时，客户端只撤回自己的
+      // 未签收草稿；不能覆盖人工已签收、忽略或已推进的决定。
+      const id = typeof body.id === 'string' ? body.id.trim() : '';
+      if (!reviews || !id) return { ...persisted(), changed: false };
+      const result = reviews.withdraw(workspace, id, body.reason);
+      return { ...persisted(), changed: result.changed, review: result.review };
+    }
     case 'intake_record': {
       // Called after the native composer accepted the human's message (raw or
       // model-corrected). It records the preflight result and refreshes the
@@ -1160,12 +1168,10 @@ async function rpc(ctx, prefs, store, journal, method, body, onUpdateIntervalCha
       };
       const sourceMeta = { sourceUtteranceId: utterance.id, provenance };
       const autoMeta = { ...sourceMeta, autoParsed: true };
-      if (goal) {
-        const currentGoal = store.load(workspace).goal;
-        const ownedByHuman = currentGoal && (currentGoal.by?.role === 'human' || currentGoal.protectedByHuman === true);
-        if (confirmed) store.setGoal(workspace, goal, HUMAN, sourceMeta);
-        else if (!ownedByHuman) store.setGoal(workspace, goal, REQUEST_PARSER, autoMeta);
-      }
+      // The shared goal is a long-lived workspace direction, not a summary of
+      // this utterance. An unconfirmed parser guess is never allowed to set or
+      // replace it; only an explicit human confirmation may write it here.
+      if (goal && confirmed) store.setGoal(workspace, goal, HUMAN, sourceMeta);
       if (confirmed) {
         for (const text of constraints) store.addEntry(workspace, 'constraint', text, `来自 ${utterance.id} 用户确认的解析`, HUMAN, sourceMeta);
         for (const text of tasks) store.addEntry(workspace, 'note', `请求任务：${text}`, `来自 ${utterance.id} 用户确认的解析`, HUMAN, sourceMeta);
@@ -1384,7 +1390,7 @@ const textOutput = {
 
 const BRIEF_DESCRIPTION =
   '共驾台共享简报：同工作区人与 Agent 共读，自动隔离。开工或接手前先 action=read 读取目标、约束、决策、契约、产物、问题与任务（include_retired=true 含已移除）。' +
-  'set_goal 设目标（text可选scope：turn本次/session本会话/shared共享库）；add 新增（kind：constraint 硬约束不可绕过 / decision 已定决策避免重复讨论 / contract 接口字段约定 / artifact 关键产物 / note 备注；text 正文、rationale 理由、scope可选）；update 修订（id+text/rationale/scope/decision）；retire 移除 id（可恢复，不物理删除）；supersede 挂失效链（id 旧决策+replacementId 新决策+reason）。decision 仅已定决策可填背景 background、备选方案 alternatives、代价 cost、适用边界 boundary；来源、确认态与编辑态由系统留痕，agent 新写的条目只是未确认稿。' +
+  'set_goal 只用于用户明确要求设定/更新工作区长期目标（text，可选scope：turn本次/session本会话/shared共享库；不要从普通任务、问题或临时请求自动提取并覆盖目标）。add 新增（kind：constraint 硬约束不可绕过 / decision 已定决策避免重复讨论 / contract 接口字段约定 / artifact 关键产物 / note 备注；text 正文、rationale 理由、scope可选）；update 修订（id+text/rationale/scope/decision）；retire 移除 id（可恢复，不物理删除）；supersede 挂失效链（id 旧决策+replacementId 新决策+reason）。decision 仅已定决策可填背景 background、备选方案 alternatives、代价 cost、适用边界 boundary；来源、确认态与编辑态由系统留痕，agent 新写的条目只是未确认稿。' +
   '影响协作的变化及时记入并立即同步界面；写具体、可核对、简洁，勿写密码令牌。不得绕过硬约束或代替用户推翻已定决策，需变动用 codrive_ask；用户手写目标/条目受保护，agent 改写会被拒绝，应保留原文并提问。';
 
 const ASK_DESCRIPTION =
@@ -1749,7 +1755,7 @@ export function apply(ctx, config = {}) {
           }
           case 'set_goal': {
             const state = store.setGoal(workspace, args.text, by, args.scope ? { scope: args.scope } : {});
-            return `已设定共驾台目标（v${state.version}）：${state.goal.text}\n同一工作区的所有成员与用户已可见。目标由用户手写后，agent 不能直接覆盖，只能提出建议。`;
+            return `已设定工作区目标（v${state.version}）：${state.goal.text}\n同一工作区所有成员可见；这是跨会话的长期方向，不是当前提问的摘要。目标由用户手写后，agent 不能直接覆盖，只能提出建议。`;
           }
           case 'add': {
             const extra = {};

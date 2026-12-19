@@ -511,13 +511,13 @@ test('0.16 automatic drafts are re-evaluated: quoted rules retire, misattributed
   assert.equal(byId(editedValid.id).status, 'active');
   assert.equal(migrated.version, before + 1);
   assert.equal(migrated.events.at(-1).type, 'entry_migrated');
-  assert.match(migrated.events.at(-1).text, /历史自动解析已按新规则重评：撤回 2 条自动误判，清除 1 个旧版自动误写的目标（原话仍保留）；原话完整保留/);
+  assert.match(migrated.events.at(-1).text, /历史自动解析已按新规则重评：撤回 2 条自动误判，清除 1 个未经用户确认的自动目标（原话仍保留）；原话完整保留/);
   assert.equal(JSON.stringify(migrated.utterances), rawBefore, 'raw utterances stay byte-for-byte untouched');
   assert.equal(createStore({ root: join(base, 'state') }).load(wsA).version, before + 1, 'migration is idempotent');
   assert.equal(renderDigest(migrated).includes('ponatail'), false);
 });
 
-test('an old auto-written goal is corrected to the new parser text and relabelled as a draft, never as human', () => {
+test('old auto-written or unconfirmed parser goals are cleared instead of being shown as the workspace goal', () => {
   const { wsA, base, store } = setup();
   const HUMAN = { role: 'human', name: '用户' };
   const PARSER = { role: 'agent', name: '请求解析器' };
@@ -534,17 +534,24 @@ test('an old auto-written goal is corrected to the new parser text and relabelle
   for (const entry of old.entries) if (entry.autoParsed) entry.at = '2026-12-16T11:23:21.646Z';
   writeFileSync(file, JSON.stringify(old), 'utf8');
   const migrated = createStore({ root: join(base, 'state') }).load(wsA);
-  assert.equal(migrated.goal.text, '这个插件用于优化体验');
-  assert.equal(migrated.goal.by.role, 'agent');
-  assert.equal(migrated.goal.by.name, PARSER.name);
-  assert.equal(migrated.goal.autoParsed, true);
-  assert.equal(migrated.goal.sourceUtteranceId, u.id);
-  assert.equal(migrated.goal.protectedByHuman, undefined);
+  assert.equal(migrated.goal, null, 'the legacy parser guess is not turned into another automatic goal');
   assert.equal(migrated.version, old.version + 1);
-  assert.match(migrated.events.at(-1).text, /更正 1 个旧版自动写入但误归用户的目标为解析器草案/);
+  assert.match(migrated.events.at(-1).text, /清除 1 个未经用户确认的自动目标（原话仍保留）/);
   assert.equal(migrated.entries.find((entry) => entry.id === constraint.id).status, 'active');
   assert.equal(migrated.entries.find((entry) => entry.id === task.id).status, 'active');
   assert.equal(createStore({ root: join(base, 'state') }).load(wsA).version, old.version + 1);
+
+  // 0.21/0.22 stopped calling the goal human-owned but still persisted the
+  // unconfirmed parser draft. That is a proposal about one message, not a goal.
+  const { wsA: wsB, base: otherBase, store: otherStore } = setup();
+  otherStore.addEntry(wsB, 'note', '请求任务：检查按钮为什么点不动', '自动提取（未经用户确认）· 来自 u-9 的本地解析', PARSER, { autoParsed: true, sourceUtteranceId: 'u-9' });
+  const current = otherStore.setGoal(wsB, '本次先检查按钮为什么点不动', PARSER, { autoParsed: true, scope: 'turn', sourceUtteranceId: 'u-9' });
+  assert.equal(current.goal.autoParsed, true);
+  const reloaded = createStore({ root: join(otherBase, 'state') }).load(wsB);
+  assert.equal(reloaded.goal, null);
+  assert.equal(reloaded.entries.filter((entry) => entry.kind === 'constraint' || entry.kind === 'note').length, 1, 'parser task drafts remain available');
+  assert.match(reloaded.events.at(-1).text, /清除 1 个未经用户确认的自动目标（原话仍保留）/);
+  assert.equal(createStore({ root: join(otherBase, 'state') }).load(wsB).goal, null, 'cleanup is idempotent');
 });
 
 test('a genuine human goal written near automatic drafts is never mistaken for the old auto-written goal', () => {
@@ -676,27 +683,27 @@ test('legacy agent edits and protected human edits migrate without a helper Refe
   assert.equal(createStore({ root: join(base, 'state') }).load(wsA).version, migrated.version, 'migration is idempotent');
 });
 
-test('goals: automatic goals are confirmed by the user without losing their parser origin', () => {
+test('goals: an agent-written suggestion may become a protected goal when the user explicitly confirms it', () => {
   const { wsA, store } = setup();
   const HUMAN = { role: 'human', name: '我' };
-  const PARSER = { role: 'agent', name: '请求解析器' };
-  store.setGoal(wsA, '自动提取的目标草稿', PARSER, { autoParsed: true, scope: 'session', sourceUtteranceId: 'u-3' });
+  const AGENT = { role: 'agent', name: '执行助手' };
+  store.setGoal(wsA, '结合 0.22.0 的反馈完善共驾台', AGENT, { scope: 'shared', sourceUtteranceId: 'u-3' });
   let state = store.load(wsA);
   assert.equal(state.goal.confirmation.status, 'unconfirmed');
-  assert.equal(state.goal.provenance.origin, 'parser');
-  assert.equal(state.goal.scope, 'session');
-  assert.throws(() => store.confirmGoal(wsA, PARSER), (e) => e.code === 'HUMAN_ONLY');
+  assert.equal(state.goal.provenance.origin, 'agent');
+  assert.equal(state.goal.scope, 'shared');
+  assert.throws(() => store.confirmGoal(wsA, AGENT), (e) => e.code === 'HUMAN_ONLY');
   const result = store.confirmGoal(wsA, HUMAN);
   assert.equal(result.changed, true);
   assert.equal(result.goal.confirmation.status, 'confirmed');
   assert.equal(result.goal.confirmation.by.role, 'human');
-  assert.equal(result.goal.provenance.origin, 'parser');
+  assert.equal(result.goal.provenance.origin, 'agent');
   assert.equal(result.goal.by.role, 'agent');
   assert.equal(result.goal.confirmationTrace.length, 1);
   assert.equal(store.confirmGoal(wsA, HUMAN).changed, false);
   state = store.load(wsA);
   assert.equal(state.goal.confirmation.status, 'confirmed');
-  assert.throws(() => store.setGoal(wsA, 'agent 想覆盖', PARSER), (e) => e.code === 'HUMAN_PROTECTED');
+  assert.throws(() => store.setGoal(wsA, 'agent 想覆盖', AGENT), (e) => e.code === 'HUMAN_PROTECTED');
 });
 
 test('decisions: structured rationale is persisted and supersession keeps an invalidated, auditable chain', () => {

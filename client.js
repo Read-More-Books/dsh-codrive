@@ -310,6 +310,7 @@ window.__ModuleLoader__.load({
 .cdv-eyebrow{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:12px;font-weight:600;color:var(--dsw-alias-label-tertiary,#8a94a3);letter-spacing:.03em;margin-bottom:6px;}
 .cdv-eyebrow-count{font-weight:500;font-family:system-ui,sans-serif;letter-spacing:0;font-size:12px;}
 .cdv-goal{border-left:3px solid var(--dsw-alias-brand-primary,#2563eb);padding:12px 13px 11px 14px;}
+.cdv-goal-help{font-size:12px;line-height:1.55;color:var(--dsw-alias-label-tertiary,#8a94a3);margin:-1px 0 8px;}
 .cdv-goal-text{font-size:14px;line-height:1.6;white-space:pre-wrap;word-break:break-word;font-weight:500;}
 .cdv-goal-empty{font-size:13px;color:var(--dsw-alias-label-tertiary,#8a94a3);}
 .cdv-row{display:flex;align-items:center;gap:8px;flex-wrap:wrap;}
@@ -622,6 +623,7 @@ window.__ModuleLoader__.load({
 .cdv-settings-badge[data-tone="gray"]{color:#64748b;background:rgba(148,163,184,.18);}
 .cdv-settings-muted{font-size:12px;color:var(--dsw-alias-label-tertiary,#7b8794);}
 .cdv-entry-group{display:inline-flex;align-items:center;gap:4px;vertical-align:middle;}
+.cdv-entry-preparing{display:inline-flex;align-items:center;height:24px;padding:0 7px;border-radius:999px;background:rgba(59,130,246,.12);color:var(--dsw-alias-label-secondary,#93c5fd);font:500 11px/1 system-ui,-apple-system,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;white-space:nowrap;}
 .cdv-quick-btn{padding:0 9px;min-width:0;}
 .cdv-quick-btn[data-state="on"]{color:#fca5a5;border-color:rgba(248,113,113,.38);background:rgba(248,113,113,.08);}
 .cdv-quick-btn[data-state="on"]:hover{color:#fff;background:rgba(220,38,38,.34);border-color:rgba(248,113,113,.65);}
@@ -1010,9 +1012,12 @@ window.__ModuleLoader__.load({
         h(
           'div',
           { className: 'cdv-eyebrow' },
-          h('span', null, '目标'),
+          h('span', { 'data-testid': 'goal-title' }, view.goal?.scope === 'turn' ? '本次目标' : view.goal?.scope === 'session' ? '本会话目标' : '工作区长期目标'),
           view.goal && !editingGoal && h('button', { type: 'button', className: 'cdv-linkbtn', onClick: startGoal }, h(Icon, { name: 'edit', size: 12 }), '编辑'),
         ),
+        h('div', { className: 'cdv-goal-help', 'data-testid': 'goal-help' }, view.goal?.scope === 'turn' || view.goal?.scope === 'session'
+          ? '只适用于本次/本会话；它不是工作区长期方向。查看本轮步骤请看「任务进度」。'
+          : '同工作区跨会话共享的长期方向，不随每条消息更新。本轮任务和步骤请看「任务进度」。'),
         editingGoal
           ? h(
               'div',
@@ -1022,8 +1027,8 @@ window.__ModuleLoader__.load({
                 value: goalDraft,
                 autoFocus: true,
                 maxLength: limits.goal || 600,
-                placeholder: '大家要一起完成什么？写成一句话。',
-                'aria-label': '共享目标',
+                placeholder: '大家要长期一起完成什么？一句话写清。',
+                'aria-label': '工作区目标',
                 onChange: (e) => changeGoal(e.target.value),
                 onKeyDown: (e) => {
                   if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
@@ -1035,13 +1040,13 @@ window.__ModuleLoader__.load({
               h(
                 'div',
                 { className: 'cdv-row' },
-                h('button', { type: 'button', className: 'cdv-btn cdv-btn-primary', disabled: !!busy || !goalDraft.trim() || !goalDirty, onClick: saveGoal }, busy === 'set_goal' ? '保存中…' : '保存目标'),
+                h('button', { type: 'button', className: 'cdv-btn cdv-btn-primary', disabled: !!busy || !goalDraft.trim() || !goalDirty, onClick: saveGoal }, busy === 'set_goal' ? '保存中…' : '保存工作区目标'),
                 h('button', { type: 'button', className: 'cdv-btn cdv-btn-ghost', disabled: !!busy, onClick: discardGoal }, '放弃修改'),
                 view.goal &&
                   h(
                     'button',
                     { type: 'button', className: `cdv-btn ${confirmClearGoal ? 'cdv-btn-danger-soft' : 'cdv-linkbtn'}`, style: { marginLeft: 'auto' }, disabled: !!busy, onClick: clearGoal, title: '清除后共享目标为空' },
-                    busy === 'clear_goal' ? '清除中…' : confirmClearGoal ? '再点一次确认清除' : '清除目标',
+                    busy === 'clear_goal' ? '清除中…' : confirmClearGoal ? '再点一次确认清除' : '清除工作区目标',
                   ),
               ),
               h('div', { className: 'cdv-hint cdv-draft-note' }, h(Icon, { name: 'check', size: 11 }), '草稿会自动保留，关闭面板不会丢失。'),
@@ -1069,8 +1074,8 @@ window.__ModuleLoader__.load({
             : h(
                 React.Fragment,
                 null,
-                h('div', { className: 'cdv-goal-empty' }, '还没有共享目标。写下来，所有成员和每次新回合都会看到。'),
-                h('div', { className: 'cdv-row', style: { marginTop: 8 } }, h('button', { type: 'button', className: 'cdv-btn cdv-btn-primary', onClick: startGoal }, '设定目标')),
+                h('div', { className: 'cdv-goal-empty' }, '尚未设定工作区长期目标。它应是同工作区跨会话共享的长期方向，不是当前这一问；本轮任务见「任务进度」。'),
+                h('div', { className: 'cdv-row', style: { marginTop: 8 } }, h('button', { type: 'button', className: 'cdv-btn cdv-btn-primary', onClick: startGoal }, '设定工作区目标')),
               ),
       );
 
@@ -2792,8 +2797,13 @@ window.__ModuleLoader__.load({
     function EntryButton({ sessionId, open, useInput, inputActions }) {
       const { view, error, busy, mutate, refresh } = useCodriveData(sessionId, Boolean(sessionId), 5000);
       const nativeDraft = typeof useInput === 'function' ? useInput((state) => (state && typeof state.draft === 'string' ? state.draft : '')) : '';
+      const nativePhase = typeof useInput === 'function' ? useInput((state) => (state && typeof state.phase === 'string' ? state.phase : 'plain')) : 'plain';
+      const nativeDraftRev = typeof useInput === 'function' ? useInput((state) => (state && typeof state.draftRev === 'number' ? state.draftRev : 0)) : 0;
+      const nativeIdle = nativePhase === 'plain' || nativePhase === 'idle';
       const buttonRef = useRef(null);
       const preparingRef = useRef(false);
+      const attemptRef = useRef(null);
+      const [preparing, setPreparing] = useState(false);
       const [toggleBusy, setToggleBusy] = useState(false);
       const [entryRetrying, setEntryRetrying] = useState(false);
       const globalEnabled = Boolean(view && view.enabled === true);
@@ -2802,8 +2812,11 @@ window.__ModuleLoader__.load({
       // Pausing here is /not/ the same as writing settings.enabled=false.
       const enabled = globalEnabled && !paused;
       const isMain = Boolean(view && view.identity && view.identity.role === 'main');
-      const latest = useRef({ enabled, isMain, nativeDraft, busy });
-      latest.current = { enabled, isMain, nativeDraft, busy };
+      // 原生输入框也可能在共驾台校订期间自行发送（点击原生发送键、外部快捷键等）。
+      // 记住这次发送的迹象；迟到的模型结果只可作废，绝不能覆盖新输入或补发第二次。
+      if (attemptRef.current && !attemptRef.current.ownSubmit && !nativeIdle) attemptRef.current.manualObserved = true;
+      const latest = useRef({ enabled, isMain, nativeDraft, nativePhase, nativeDraftRev, busy });
+      latest.current = { enabled, isMain, nativeDraft, nativePhase, nativeDraftRev, busy };
       useEffect(() => {
         if (!sessionId) return undefined;
         LAST_SESSION.id = sessionId;
@@ -2821,7 +2834,7 @@ window.__ModuleLoader__.load({
         if (!sessionId || !enabled || !isMain) return undefined;
         const onKeyDown = (event) => {
           const now = latest.current;
-          if (!now.enabled || !now.isMain || now.busy === 'utterance' || preparingRef.current) return;
+          if (!now.enabled || !now.isMain || now.busy === 'utterance' || preparingRef.current || !(now.nativePhase === 'plain' || now.nativePhase === 'idle')) return;
           if (event.key !== 'Enter' || event.shiftKey || event.altKey || event.isComposing) return;
           const target = event.target;
           if (!target || typeof target.closest !== 'function' || target.closest('.cdv-page,.cdv-settings')) return;
@@ -2834,15 +2847,41 @@ window.__ModuleLoader__.load({
             if (root.querySelector && root.querySelector('[contenteditable="true"]')) { composer = root; break; }
           }
           if (!composer || !composer.contains(target)) return;
-          const text = typeof now.nativeDraft === 'string' ? now.nativeDraft.trim() : '';
+          const originalDraft = typeof now.nativeDraft === 'string' ? now.nativeDraft : '';
+          const text = originalDraft.trim();
           if (!text) return;
           event.preventDefault();
           event.stopImmediatePropagation();
           preparingRef.current = true;
+          setPreparing(true);
+          const attempt = { text, originalDraft, draftRev: now.nativeDraftRev, manualObserved: false, ownSubmit: false };
+          attemptRef.current = attempt;
           (async () => {
+            // True once the user changed the composer, switched the host input
+            // to a send state, or another native event superseded this
+            // preflight. It must be checked immediately before every side effect.
+            const userTookOver = () => {
+              const current = latest.current;
+              return attempt.manualObserved || !(current.nativePhase === 'plain' || current.nativePhase === 'idle')
+                || current.nativeDraft !== originalDraft || current.nativeDraftRev !== attempt.draftRev;
+            };
+            const withdraw = async (reviewId) => {
+              if (!reviewId) return;
+              try {
+                await call(sessionId, 'intake_review_withdraw', { id: reviewId, reason: '等待预审时，原输入已被修改或由原生入口发送；这份未经确认的审校稿作废。' });
+                await refresh();
+              } catch (error) {
+                console.error('[codrive] 作废过期输入校订记录失败', error);
+              }
+            };
             try {
               const data = await call(sessionId, 'intake_prepare', { raw: text });
               const review = data && data.review;
+              if (attemptRef.current !== attempt) return;
+              if (userTookOver()) {
+                await withdraw(review && review.id);
+                return;
+              }
               if (!review) throw new Error('缺少输入校订结果');
               if (data.needsChoice === true || review.status === 'notice') {
                 // Any proposed wording change or ambiguity is only a draft: keep
@@ -2865,6 +2904,7 @@ window.__ModuleLoader__.load({
               // The model only preflights the words. DSH still owns the actual
               // user message: put the corrected text into the native composer
               // and invoke its submit action once. No routing envelope is sent.
+              attempt.ownSubmit = true;
               toNative(sessionId, correctedText);
               actions.submit();
               try { toNative(sessionId, ''); } catch { /* DSH already cleared it */ }
@@ -2876,6 +2916,11 @@ window.__ModuleLoader__.load({
               await refresh();
             } catch (error) {
               console.error('[codrive] 模型输入校订失败，回退为原文提交', error);
+              if (attemptRef.current !== attempt) return;
+              // If the user already sent or edited while the model was slow,
+              // catching the model error must not trigger a second native
+              // submit or clobber the current draft.
+              if (attempt.ownSubmit || userTookOver()) return;
               try {
                 const row = syncFor(sessionId);
                 const actions = row.actions || inputActions;
@@ -2888,7 +2933,11 @@ window.__ModuleLoader__.load({
                 console.error('[codrive] 原文回退提交失败', fallbackError);
               }
             } finally {
-              preparingRef.current = false;
+              if (attemptRef.current === attempt) {
+                attemptRef.current = null;
+                preparingRef.current = false;
+                setPreparing(false);
+              }
             }
           })();
         };
@@ -2978,6 +3027,7 @@ window.__ModuleLoader__.load({
             h('span', null, '共驾台'),
             attentionCount > 0 && h('span', { className: 'cdv-badge', 'data-testid': 'codrive-attention-badge', 'aria-label': `${attentionCount} 项待处理` }, attentionCount > 99 ? '99+' : attentionCount),
           ),
+          preparing && h('span', { className: 'cdv-entry-preparing', role: 'status', 'data-testid': 'codrive-entry-preparing', title: '正在校订你刚按下的输入；继续编辑或直接点原生发送即可，共驾台不会覆盖或重复发送。' }, '审校中…'),
           quick,
         ),
       );

@@ -517,6 +517,7 @@ try {
   await waitFor('design version history can be folded independently', () => evaluate(`document.querySelector('[data-testid="design-section-versions"]').childElementCount===0 && document.querySelector('[data-testid="design-section-requirements"]').childElementCount>0`));
   await evaluate(`T.click('共享简报', T.panel())`);
   await waitFor('brief exposes separate folds for goal, each consensus kind, add and activity', () => evaluate(`['goal','kind-decision','kind-constraint','add','activity'].every((id)=>!!document.querySelector('[data-testid="brief-fold-'+id+'"]'))`));
+  await waitFor('workspace goal is visibly distinguished from the current task and steps', () => evaluate(`document.querySelector('[data-testid="goal-title"]').textContent === '工作区长期目标' && document.querySelector('[data-testid="goal-help"]').textContent.includes('不随每条消息更新') && document.querySelector('[data-testid="goal-help"]').textContent.includes('任务进度')`));
   await evaluate(`document.querySelector('[data-testid="brief-fold-kind-decision"]').click()`);
   await waitFor('folding decided items leaves constraints, add box and activity visible', () => evaluate(`(() => { const off=document.querySelector('[data-testid="brief-section-kind-decision"]'); const con=document.querySelector('[data-testid="brief-section-kind-constraint"]'); const add=document.querySelector('[data-testid="brief-section-add"]'); const act=document.querySelector('[data-testid="brief-section-activity"]'); return document.querySelector('[data-testid="brief-fold-kind-decision"]').dataset.folded==='true' && off.childElementCount===0 && con.textContent.includes('不要改动其他项目目录') && add.childElementCount>0 && act.textContent.includes('最近动态'); })()`));
   await evaluate(`document.querySelector('[data-testid="brief-fold-add"]').click()`);
@@ -660,9 +661,16 @@ try {
       assert.match(input.system, /输入校订助手/);
       modelSystems.push(String(input.system || '') + '\n' + (input.messages || []).flatMap((m) => Array.isArray(m.content) ? m.content.map((c) => c.text || '') : [String(m.content || '')]).join('\n'));
       modelCalls += 1;
-      const reply = modelQueue.shift();
-      if (!reply) throw new Error('unexpected model review call');
+      const next = modelQueue.shift();
+      if (!next) throw new Error('unexpected model review call');
+      // A regression may hold the model reply behind a gate. The real provider
+      // is a network request, so the human can hit the native Send button
+      // before the review arrives.
+      const reply = typeof next === 'string' ? next : next.reply;
+      const gate = typeof next === 'string' ? null : next.gate;
+      if (typeof reply !== 'string') throw new Error('model review fixture is missing reply text');
       return (async function* () {
+        if (gate) await gate;
         yield { type: 'reasoning-delta', text: '不应被当作校订稿' };
         const half = Math.ceil(reply.length / 2);
         yield { type: 'text-delta', text: reply.slice(0, half) };
@@ -889,6 +897,99 @@ try {
       && r.decision.label === '外观设置' && prompts.length === promptsBeforeAck && (await submittedTexts()).length === submitsBeforeAck
       && s.journal.rawCount === beforeLegacy.journal.rawCount
       && await evaluate(`!document.querySelector('[data-testid="input-review"]') && document.querySelector('[data-testid="codrive-entry"]').dataset.inputReviewCount === '0' && !document.querySelector('[data-testid="tab-flow-count"]')`);
+  });
+
+  // v0.22.2: the model can be slower than the human. Pressing Enter starts a
+  // preflight, then the human can click DSH's own Send button (or edit) before
+  // the reply arrives. A late reply must not resend the original or overwrite
+  // the new/cleared composer. Its unsigned proposal is withdrawn, not signed.
+  const rawWhileReviewing = '请把首页标题的颜色在检查一下';
+  const correctedWhileReviewing = '请把首页标题的颜色再检查一下';
+  let releaseSlowReview;
+  const slowReviewGate = new Promise((resolve) => { releaseSlowReview = resolve; });
+  modelQueue.push({
+    reply: JSON.stringify({
+      corrected: correctedWhileReviewing, corrections: [{ from: '在检查', to: '再检查', kind: '在/再', reason: '表示重复检查用「再」' }],
+      ambiguity: null, confidence: 'high', needsChoice: false, summary: '把「在」改成「再」',
+    }),
+    gate: slowReviewGate,
+  });
+  const beforeSlowReview = await apiState();
+  const submitsBeforeSlowReview = (await submittedTexts()).length;
+  const callsBeforeSlowReview = modelCalls;
+  await pressNativeEnter(rawWhileReviewing);
+  await waitFor('a pending model preflight stays visibly in progress and does not block the native composer', async () => {
+    return modelCalls === callsBeforeSlowReview + 1
+      && await evaluate(`(() => { const native = window.__ui.nativeInputs.get('sess-ui').state; const hint = document.querySelector('[data-testid="codrive-entry-preparing"]'); return native.draft === ${JSON.stringify(rawWhileReviewing)} && native.phase === 'plain' && !!hint && hint.textContent === '审校中…' && !document.querySelector('[data-testid="input-review"]'); })()`);
+  });
+  // Bypass the keyboard shortcut exactly as the host's own pointer/external
+  // submit action can. This is the real Send button's path, not our side panel.
+  await evaluate(`window.__ui.nativeInputs.get('sess-ui').actions.submit()`);
+  await waitFor('native Send during a pending review sends the original exactly once and clears only the native draft', async () => {
+    const s = await apiState();
+    return (await submittedTexts()).length === submitsBeforeSlowReview + 1
+      && (await submittedTexts()).at(-1) === rawWhileReviewing
+      && s.journal.rawCount === beforeSlowReview.journal.rawCount
+      && s.utterances.at(-1).text !== rawWhileReviewing
+      && await evaluate(`window.__ui.nativeInputs.get('sess-ui').state.draft === '' && window.__ui.nativeInputs.get('sess-ui').state.phase === 'plain'`);
+  });
+  // Now the model reply finally arrives. The host has already sent, so the
+  // only allowed outcome is to withdraw this unsigned review. No second send,
+  // no new utterance, no draft resurrection, and no "please sign" attention.
+  releaseSlowReview();
+  await waitFor('a late preflight reply is withdrawn and never resends or overwrites a native send', async () => {
+    const s = await apiState();
+    const r = s.inputReviews.find((item) => item.raw === rawWhileReviewing);
+    return !!r && r.status === 'superseded' && r.signoff.status === 'superseded'
+      && r.signoff.choice === 'superseded' && r.signoff.by && r.signoff.by.role === 'system'
+      && r.signoff.text === null && r.signoffHistory.some((item) => item.action === 'withdrawn' && item.by?.role === 'system' && item.reason.includes('原生入口'))
+      && (await submittedTexts()).length === submitsBeforeSlowReview + 1
+      && s.journal.rawCount === beforeSlowReview.journal.rawCount
+      && await evaluate(`window.__ui.nativeInputs.get('sess-ui').state.draft === '' && window.__ui.nativeInputs.get('sess-ui').state.phase === 'plain' && !document.querySelector('[data-testid="input-review"]') && !document.querySelector('[data-testid="codrive-entry-preparing"]') && document.querySelector('[data-testid="codrive-entry"]').dataset.inputReviewCount === '0' && !document.querySelector('[data-testid="tab-flow-count"]')`);
+  });
+
+  // v0.22.2: typing on while the preflight is pending must also win. When the
+  // delayed reply arrives it may only retire its own unsigned proposal; the
+  // newer human draft, the journal, and the submitted-message count stay put.
+  const rawWhileEditing = '请把页面标题在检查一下';
+  const correctedWhileEditing = '请把页面标题再检查一下';
+  const editedDuringReview = '先别发旧稿，继续写我刚补充的这一句。';
+  let releaseEditReview;
+  const editReviewGate = new Promise((resolve) => { releaseEditReview = resolve; });
+  modelQueue.push({
+    reply: JSON.stringify({
+      corrected: correctedWhileEditing, corrections: [{ from: '在检查', to: '再检查', kind: '在/再', reason: '表示重复检查用「再」' }],
+      ambiguity: null, confidence: 'high', needsChoice: false, summary: '把「在」改成「再」',
+    }),
+    gate: editReviewGate,
+  });
+  const beforeEditReview = await apiState();
+  const submitsBeforeEditReview = (await submittedTexts()).length;
+  const callsBeforeEditReview = modelCalls;
+  await pressNativeEnter(rawWhileEditing);
+  await waitFor('a pending preflight leaves room for the human to keep typing', async () => {
+    return modelCalls === callsBeforeEditReview + 1
+      && await evaluate(`window.__ui.nativeInputs.get('sess-ui').state.draft === ${JSON.stringify(rawWhileEditing)} && !!document.querySelector('[data-testid="codrive-entry-preparing"]')`);
+  });
+  await evaluate(`window.__ui.setNativeDraft('sess-ui', ${JSON.stringify(editedDuringReview)})`);
+  await waitFor('the newer human draft reaches the composer and the plugin before the reply arrives', () => evaluate(`window.__ui.nativeInputs.get('sess-ui').state.draft === ${JSON.stringify(editedDuringReview)} && document.querySelector('[data-testid="utterance-input"]').value === ${JSON.stringify(editedDuringReview)}`));
+  releaseEditReview();
+  await waitFor('a late preflight reply never restores over a newer human draft and retires only its unsigned proposal', async () => {
+    const s = await apiState();
+    const r = s.inputReviews.find((item) => item.raw === rawWhileEditing);
+    return !!r && r.status === 'superseded' && r.signoff.status === 'superseded'
+      && r.signoff.by && r.signoff.by.role === 'system'
+      && r.signoff.text === null && r.signoffHistory.some((item) => item.action === 'withdrawn' && item.by?.role === 'system' && item.reason.includes('修改'))
+      && (await submittedTexts()).length === submitsBeforeEditReview
+      && s.journal.rawCount === beforeEditReview.journal.rawCount
+      && await evaluate(`window.__ui.nativeInputs.get('sess-ui').state.draft === ${JSON.stringify(editedDuringReview)} && window.__ui.nativeInputs.get('sess-ui').state.phase === 'plain' && !document.querySelector('[data-testid="input-review"]') && !document.querySelector('[data-testid="codrive-entry-preparing"]') && document.querySelector('[data-testid="codrive-entry"]').dataset.inputReviewCount === '0' && !document.querySelector('[data-testid="tab-flow-count"]')`);
+  });
+  // Leave the composer clean for the remaining native-facing checks.
+  await evaluate(`window.__ui.setNativeDraft('sess-ui', '')`);
+  await waitFor('clearing the edited draft does not submit or create an utterance', async () => {
+    const s = await apiState();
+    return s.journal.rawCount === beforeEditReview.journal.rawCount && (await submittedTexts()).length === submitsBeforeEditReview
+      && await evaluate(`window.__ui.nativeInputs.get('sess-ui').state.draft === ''`);
   });
 
   // v0.22: a real progress plan is written by the main agent tool, then the

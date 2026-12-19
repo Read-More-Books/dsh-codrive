@@ -148,7 +148,7 @@ test('main prompt is a tiny cache-stable pointer; full brief and design stay ava
 
   const marker = '实时状态长文标记-7c91';
   const longGoal = `${marker}：${'目标细节'.repeat(120)}`;
-  assert.match(await brief.execute({ action: 'set_goal', text: longGoal }, h.execFor('sess-a')), /已设定共驾台目标/);
+  assert.match(await brief.execute({ action: 'set_goal', text: longGoal }, h.execFor('sess-a')), /已设定工作区目标/);
   assert.match(await brief.execute({ action: 'add', kind: 'decision', text: `${marker}：选定按需读取` }, h.execFor('sess-a')), /已记录已定决策/);
   assert.match(await spec.execute({ action: 'save', title: '缓存优化', goals: ['保持功能'], requirements: [{ text: `${marker}：设计也要可查` }] }, h.execFor('sess-a')), /已保存活设计/);
   const after = prompt();
@@ -169,7 +169,7 @@ test('only the bound main sees the brief; workers and other top-level sessions a
   const brief = h.tools.get('codrive_brief');
   const ask = h.tools.get('codrive_ask');
   let out = await brief.execute({ action: 'set_goal', text: '甲的机密交付目标' }, h.execFor('sess-a'));
-  assert.match(out, /已设定共驾台目标/);
+  assert.match(out, /已设定工作区目标/);
   out = await brief.execute({ action: 'add', kind: 'constraint', text: '只改甲目录', rationale: '写域隔离' }, h.execFor('sess-a'));
   assert.match(out, /已记录硬约束 \[e-1\]/);
   out = await ask.execute(
@@ -783,7 +783,7 @@ test('saving a new interval re-arms the live background scheduler instead of kee
   for (const dispose of h.effects) dispose();
 });
 
-test('intake_record attributes auto-extracted entries to the parser, never to the protected human author', async () => {
+test('intake_record keeps parser tasks as unconfirmed drafts and never turns an ordinary message into the workspace goal', async () => {
   const h = harness();
   const route = h.routes[0];
   const brief = h.tools.get('codrive_brief');
@@ -805,12 +805,7 @@ test('intake_record attributes auto-extracted entries to the parser, never to th
   assert.equal(auto.autoParsed, true);
   assert.equal(auto.sourceUtteranceId, res.json.utteranceId);
   assert.match(auto.rationale, /^自动提取（未经用户确认）/);
-  assert.equal(state.goal.text, raw, 'the goal still shows the user goal verbatim');
-  assert.equal(state.goal.by.role, 'agent', 'an automatic goal is a parser draft, not a human-authored goal');
-  assert.equal(state.goal.by.name, '请求解析器');
-  assert.equal(state.goal.autoParsed, true);
-  assert.equal(state.goal.sourceUtteranceId, res.json.utteranceId);
-  assert.equal(state.goal.protectedByHuman, undefined);
+  assert.equal(state.goal, null, 'a one-off request does not become the shared long-lived goal');
   assert.deepEqual(state.kinds.constraint, {
     label: '硬约束',
     hint: '不能越过的边界：范围、预算、兼容性、验收口径…',
@@ -840,6 +835,7 @@ test('intake_record attributes auto-extracted entries to the parser, never to th
   assert.equal(parsedRule.by.name, '请求解析器');
   assert.equal(parsedRule.protectedByHuman, undefined);
   assert.equal(parsedRule.autoParsed, true);
+  assert.equal(state.goal, null, 'later messages do not create or overwrite a goal either');
 
   // Human-written entries and explicitly confirmed drafts keep human ownership.
   res = await post(route, 'add_entry', { sessionId: 'sess-a', kind: 'constraint', text: '只改 alpha 目录' });
@@ -885,6 +881,38 @@ test('intake_record never turns a quoted instruction into a rule and never overw
   assert.equal(confirmed.by.role, 'human');
   assert.match(confirmed.rationale, /用户确认的解析/);
   assert.equal(confirmed.autoParsed, undefined);
+});
+
+test('ordinary messages cannot replace an existing workspace goal; a complaint stays a task draft', async () => {
+  const h = harness();
+  const route = h.routes[0];
+  const brief = h.tools.get('codrive_brief');
+  let res;
+  const made = await brief.execute({ action: 'set_goal', text: '让共驾台长期清晰、可靠、可修改', scope: 'shared' }, h.execFor('sess-a'));
+  assert.match(made, /已设定工作区目标.*跨会话的长期方向/s);
+  res = await post(route, 'state', { sessionId: 'sess-a' });
+  const original = res.json.state.goal;
+  assert.equal(original.text, '让共驾台长期清晰、可靠、可修改');
+  assert.equal(original.by.role, 'agent');
+
+  for (const raw of ['我也不知道你这里是想显示什么', '另外，我看侧边栏的“目标”好像并没有更新，我不知道这里是总目标还是本次问答的目标。']) {
+    res = await post(route, 'intake_record', { sessionId: 'sess-a', raw });
+    assert.equal(res.status, 200);
+    assert.equal(res.json.state.goal.text, original.text, 'an ordinary message or complaint never overwrites the goal');
+    assert.equal(res.json.state.goal.at, original.at);
+    assert.equal(res.json.intake.goal.length > 0, true, 'the parser may still show a local suggestion in the review form');
+  }
+
+  // Clearing is explicit, and only an explicit confirmed draft may set a goal.
+  res = await post(route, 'clear_goal', { sessionId: 'sess-a' });
+  assert.equal(res.json.state.goal, null);
+  res = await post(route, 'intake_record', { sessionId: 'sess-a', raw: '这个功能好像坏了，能看看吗' });
+  assert.equal(res.json.state.goal, null);
+  res = await post(route, 'intake_record', { sessionId: 'sess-a', raw: '把共驾台做成可靠的协作层', goal: '把共驾台做成可靠的协作层', confirmed: true });
+  assert.equal(res.status, 200);
+  assert.equal(res.json.state.goal.text, '把共驾台做成可靠的协作层');
+  assert.equal(res.json.state.goal.by.role, 'human');
+  assert.equal(res.json.state.goal.confirmation.status, 'confirmed');
 });
 
 test('host dictionary persists, rejects duplicates, and protects terms through the real preflight path', async () => {
@@ -955,15 +983,11 @@ test('host correction RPC applies decisions one by one and sign-off closes furth
 test('host goal and decision RPCs preserve human protection and expose confirmation and invalidation', async () => {
   const h = harness();
   const route = h.routes[0];
-  let res = await post(route, 'intake_record', { sessionId: 'sess-a', raw: '设计一个导出工具，方便团队以后复用。' });
+  let res = await post(route, 'set_goal', { sessionId: 'sess-a', text: '设计一个导出工具，方便团队以后复用' });
   assert.equal(res.status, 200);
-  assert.equal(res.json.state.goal.confirmation.status, 'unconfirmed');
-  res = await post(route, 'confirm_goal', { sessionId: 'sess-a' });
-  assert.equal(res.status, 200);
-  assert.equal(res.json.confirmed, true);
   assert.equal(res.json.state.goal.confirmation.status, 'confirmed');
-  assert.equal(res.json.state.goal.by.name, '请求解析器');
-  assert.equal(res.json.state.goal.provenance.origin, 'parser');
+  assert.equal(res.json.state.goal.by.role, 'human');
+  assert.equal(res.json.state.goal.provenance.origin, 'human');
   const overwrite = await h.tools.get('codrive_brief').execute({ action: 'set_goal', text: 'agent 想覆盖' }, h.execFor('sess-a'));
   assert.match(overwrite, /不能直接覆盖|用户手写|失败/);
   res = await post(route, 'state', { sessionId: 'sess-a' });
@@ -1032,8 +1056,7 @@ test('intake_prepare + intake_record: confident typo correction is applied and i
 
   res = await post(route, 'intake_record', { sessionId: 'sess-a', raw, corrected, reviewId: res.json.review.id });
   assert.equal(res.status, 200);
-  assert.equal(res.json.state.goal.text, corrected.replace(/。$/, ''));
-  assert.equal(res.json.state.goal.by.role, 'agent');
+  assert.equal(res.json.state.goal, null, 'an ordinary preflight send does not silently set the shared goal');
   assert.equal(res.json.state.inputReviews[0].status, 'applied');
   assert.equal(res.json.state.inputReviews[0].appliedText, corrected);
   assert.equal(res.json.state.entries.some((e) => /的在检查/.test(e.text)), false);
@@ -1135,6 +1158,68 @@ test('intake_review_signoff closes a resolved legacy review without resending it
   res = await post(other.routes[0], 'intake_review_signoff', { sessionId: 'sess-a', id: res.json.review.id });
   assert.equal(res.status, 400);
   assert.match(res.json.error || JSON.stringify(res.json), /未发送|仅签收/);
+});
+
+test('intake_review_withdraw retracts only the unsigned proposal and never reverses a human decision', async () => {
+  const h = harness();
+  const route = h.routes[0];
+  const raw = '请把首页标题的颜色在检查一下';
+  const reply = (corrected) => JSON.stringify({
+    corrected, corrections: [{ from: '在检查', to: '再检查', kind: '在/再', reason: '表示再次检查用「再」' }],
+    ambiguity: null, confidence: 'high', needsChoice: false, summary: '校订错字',
+  });
+  fakeModel(h, [reply('请把首页标题的颜色再检查一下'), reply(raw), reply(raw)]);
+
+  // A late model response belongs to nobody until the human signs it. A native
+  // send/edit during the wait can retract it; the actor is always the system,
+  // even if the request tries to claim another author.
+  let res = await post(route, 'intake_prepare', { sessionId: 'sess-a', raw });
+  const pendingId = res.json.review.id;
+  assert.equal(res.json.review.status, 'notice');
+  assert.equal(res.json.review.signoff.status, 'pending');
+  res = await post(route, 'intake_review_withdraw', { sessionId: 'sess-a', id: pendingId, reason: '等待预审时原生发送', by: { role: 'human', name: '伪造' } });
+  assert.equal(res.status, 200);
+  assert.equal(res.json.changed, true);
+  const withdrawn = res.json.state.inputReviews.find((r) => r.id === pendingId);
+  assert.equal(withdrawn.status, 'superseded');
+  assert.equal(withdrawn.signoff.status, 'superseded');
+  assert.equal(withdrawn.signoff.choice, 'superseded');
+  assert.equal(withdrawn.signoff.text, null);
+  assert.equal(withdrawn.signoff.by.role, 'system');
+  const trail = withdrawn.signoffHistory.filter((item) => item.action === 'withdrawn');
+  assert.equal(trail.length, 1);
+  assert.equal(trail[0].by.role, 'system');
+  assert.match(trail[0].reason, /原生发送/);
+  res = await post(route, 'intake_review_withdraw', { sessionId: 'sess-a', id: pendingId, reason: '重复迟到' });
+  assert.equal(res.json.changed, false);
+  assert.equal(res.json.state.inputReviews.find((r) => r.id === pendingId).signoffHistory.filter((item) => item.action === 'withdrawn').length, 1);
+
+  // Once the human signs, the proposal is their applied text. A later late
+  // response cannot withdraw it or rewrite its signoff. The same rule protects
+  // an explicit ignore/dismiss and leaves unrelated review records untouched.
+  res = await post(route, 'intake_prepare', { sessionId: 'sess-a', raw });
+  const signedId = res.json.review.id;
+  res = await post(route, 'intake_record', { sessionId: 'sess-a', raw, corrected: '请把首页标题的颜色再检查一下', reviewId: signedId });
+  assert.equal(res.status, 200);
+  res = await post(route, 'intake_review_withdraw', { sessionId: 'sess-a', id: signedId, reason: '迟到响应无权覆盖签收' });
+  assert.equal(res.json.changed, false);
+  let review = res.json.state.inputReviews.find((r) => r.id === signedId);
+  assert.equal(review.status, 'applied');
+  assert.equal(review.signoff.status, 'signed');
+  assert.equal(review.signoff.text, '请把首页标题的颜色再检查一下');
+  assert.equal(review.signoff.by.role, 'human');
+  assert.equal(res.json.state.inputReviews.find((r) => r.id === pendingId).status, 'superseded');
+
+  res = await post(route, 'intake_prepare', { sessionId: 'sess-a', raw });
+  const dismissedId = res.json.review.id;
+  res = await post(route, 'intake_review_dismiss', { sessionId: 'sess-a', id: dismissedId });
+  assert.equal(res.status, 200);
+  res = await post(route, 'intake_review_withdraw', { sessionId: 'sess-a', id: dismissedId, reason: '迟到响应无权覆盖忽略' });
+  assert.equal(res.json.changed, false);
+  review = res.json.state.inputReviews.find((r) => r.id === dismissedId);
+  assert.equal(review.status, 'dismissed');
+  assert.equal(review.signoff.status, 'declined');
+  assert.equal(review.signoff.by.role, 'human');
 });
 
 test('intake_prepare degrades to the raw message when no model is available', async () => {
