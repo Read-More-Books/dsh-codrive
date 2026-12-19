@@ -38,6 +38,7 @@ import {
   searchHistory,
 } from './lib/journal.js';
 import { createPrefs, EVENT_LIMITS } from './lib/prefs.js';
+import { renderProgress, progressLine } from './lib/progress.js';
 import { translateText } from './lib/translate.js';
 import {
   createUpdateChecker, createUpdateScheduler, UPDATE_CHECK_MINUTES, UPDATE_CHECK_OPTIONS,
@@ -233,6 +234,7 @@ function renderMainContext(workspace, c, core) {
     `【共驾台 · 唯一主会话｜工作区 ${workspace.path}｜修订 ${core.version}.${c.version}】`,
     '开工或接手前先读最新状态：codrive_brief action=read（目标/共识/问题/任务/原话）；需要设计时 codrive_spec action=read。',
     '你是本工作区唯一总协调者，完整原话与全局状态由你处理；执行子会话只拿自己的切片。流程：原话→codrive_spec save→codrive_dispatch→回执→实际检查后 codrive_verify。',
+    '关键任务可先用 codrive_progress action=plan 建立步骤，推进中用 start / update / complete 如实报告；complete 必须附实际证据，只会到「待核对」，写入「已验证」只能由用户在右侧栏核对。每轮回复用一句话报当前进度。',
     '用户手写的目标与条目受保护；细节以工具返回与工具说明为准。',
   ].join('\n');
 }
@@ -896,6 +898,10 @@ async function rpc(ctx, prefs, store, journal, method, body, onUpdateIntervalCha
       return persisted();
     case 'cost_summary':
       return { cost: costSummary(body.sessionId) };
+    case 'progress_review': {
+      const result = store.reviewProgress(workspace, { stepId: body.stepId, verdict: body.verdict, note: body.note }, HUMAN);
+      return { ...persisted(), progressResult: { changed: result.changed, message: result.message } };
+    }
     case 'confirm_entry': {
       const id = typeof body.id === 'string' ? body.id.trim() : '';
       const result = store.confirmEntry(workspace, id, HUMAN);
@@ -1487,6 +1493,29 @@ const verifyParameters = {
   additionalProperties: false,
 };
 
+const progressParameters = {
+  type: 'object',
+  properties: {
+    action: { type: 'string', enum: ['plan', 'status', 'start', 'update', 'complete', 'reopen', 'cancel'] },
+    title: { type: 'string', description: 'action=plan 时的任务标题，或 action=update 时的新步骤标题' },
+    note: { type: 'string', description: '计划说明、更新说明或取消原因；核对说明由用户侧栏输入' },
+    reset: { type: 'boolean', description: '已有进行中的计划时，确实要另起清单传 true' },
+    steps: {
+      type: 'array', maxItems: 30,
+      items: {
+        type: 'object',
+        properties: { id: { type: 'string' }, title: { type: 'string' }, detail: { type: 'string' } },
+        required: ['title'], additionalProperties: false,
+      },
+    },
+    stepId: { type: 'string' }, detail: { type: 'string' },
+    evidence: { type: 'string', description: 'complete 必填：实际做过的检查、命令输出摘要或产物依据；不能空口报完成' },
+    status: { type: 'string', enum: ['pending', 'in_progress', 'needs_review', 'blocked'], description: 'action=update 时的目标状态；verified 只能由用户在右侧栏核对' },
+    blockedReason: { type: 'string' }, reason: { type: 'string' },
+  },
+  required: ['action'], additionalProperties: false,
+};
+
 export function apply(ctx, config = {}) {
   const configRoot = typeof config?.stateDir === 'string' && config.stateDir.trim() ? config.stateDir : undefined;
   const store = createStore({
@@ -1663,6 +1692,31 @@ export function apply(ctx, config = {}) {
         return `已记录 ${lane.id} 验收退回。可用 codrive_dispatch update 将具体缺陷发给原执行者返工，或在修正后通过原名话要求主会话重新分派；被退回的交付不能算完成。`;
       } catch (error) {
         return `codrive_verify 失败：${error instanceof CoDriveError ? error.message : '内部错误'}`;
+      }
+    },
+  });
+
+  ctx.tools.register({
+    name: 'codrive_progress',
+    description: '共驾台任务进度（仅唯一主会话）：在关键任务中用简洁可核对的步骤如实报告进度。action=plan 建立清单（title+steps），status 查看，start 开始，update 修改说明/证据/状态，complete 自报完成（必须带 evidence，只会进入「待核对」），reopen 重开，cancel 取消。你不能把步骤标为 verified；只有用户在右侧栏核对通过后才能标为已验证。不要伪造完成或已验证，不要省略实际阻塞。返回包含对话内的一句话进度与进度卡。',
+    parameters: progressParameters,
+    output: textOutput,
+    async execute(rawArgs, exec) {
+      if (!prefs.enabled) return DISABLED_TEXT;
+      if (!agentUsable(ctx, exec?.agent)) return PAUSED_TEXT;
+      const args = rawArgs && typeof rawArgs === 'object' ? rawArgs : {};
+      try {
+        const workspace = workspaceForAgent(ctx, exec?.agent);
+        if (!workspace) return 'codrive_progress 失败：无法确定当前工作区。';
+        const ident = identifyIn(ctx, store, journal, workspace, exec?.agent?.id, { bind: true });
+        if (ident.role !== 'main') return 'codrive_progress：只有唯一主会话可以报告工作区级进度；执行子会话请在自己的任务结果中报告。';
+        if (args.action === 'status') return renderProgress(store.load(workspace).progress);
+        const result = store.updateProgress(workspace, args, actorOf(exec));
+        return `${result.message}\n\n${renderProgress(result.progress)}`;
+      } catch (error) {
+        if (error instanceof CoDriveError) return `codrive_progress 失败：${error.message}`;
+        logWarn(ctx, '[codrive] codrive_progress 内部错误:', errText(error));
+        return 'codrive_progress 失败：共驾台内部错误。';
       }
     },
   });

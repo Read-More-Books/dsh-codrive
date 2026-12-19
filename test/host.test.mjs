@@ -75,7 +75,7 @@ test('host registers the co-drive tools, one lightweight prompt pointer and one 
   const h = harness();
   assert.equal(name, 'dsh-codrive');
   assert.deepEqual(inject, ['tools', 'systemPrompt', 'webServer']);
-  assert.deepEqual([...h.tools.keys()].sort(), ['codrive_ask', 'codrive_brief', 'codrive_dispatch', 'codrive_history', 'codrive_lane', 'codrive_spec', 'codrive_verify']);
+  assert.deepEqual([...h.tools.keys()].sort(), ['codrive_ask', 'codrive_brief', 'codrive_dispatch', 'codrive_history', 'codrive_lane', 'codrive_progress', 'codrive_spec', 'codrive_verify']);
   assert.equal(h.prompts.length, 1);
   assert.equal(h.prompts[0].name, 'codrive:brief-digest');
   assert.equal(h.prompts[0].interpolate, false);
@@ -88,7 +88,7 @@ test('host registers the co-drive tools, one lightweight prompt pointer and one 
 
 test('tool schemas stay compact while keeping every public action, field and bound', () => {
   const h = harness();
-  const expectedNames = ['codrive_ask', 'codrive_brief', 'codrive_dispatch', 'codrive_history', 'codrive_lane', 'codrive_spec', 'codrive_verify'];
+  const expectedNames = ['codrive_ask', 'codrive_brief', 'codrive_dispatch', 'codrive_history', 'codrive_lane', 'codrive_progress', 'codrive_spec', 'codrive_verify'];
   assert.deepEqual([...h.tools.keys()].sort(), expectedNames);
   const expectedKeys = {
     codrive_brief: ['action', 'kind', 'id', 'text', 'rationale', 'scope', 'decision', 'replacementId', 'reason', 'include_retired'],
@@ -97,6 +97,7 @@ test('tool schemas stay compact while keeping every public action, field and bou
     codrive_dispatch: ['utteranceId', 'action', 'targetLaneId', 'title', 'brief', 'priority', 'dependsOn', 'specVersion', 'requirementIds', 'acceptance', 'text', 'detail'],
     codrive_lane: ['action', 'reason', 'summary', 'verified', 'open', 'next'],
     codrive_history: ['query', 'type', 'id', 'laneId', 'limit'],
+    codrive_progress: ['action', 'title', 'note', 'reset', 'steps', 'stepId', 'detail', 'evidence', 'status', 'blockedReason', 'reason'],
     codrive_verify: ['laneId', 'verdict', 'summary', 'evidence'],
   };
   for (const [name, keys] of Object.entries(expectedKeys)) {
@@ -112,6 +113,8 @@ test('tool schemas stay compact while keeping every public action, field and bou
   assert.deepEqual(h.tools.get('codrive_dispatch').parameters.properties.action.enum, ['create', 'update', 'veto', 'priority', 'clarify']);
   assert.deepEqual(h.tools.get('codrive_lane').parameters.properties.action.enum, ['list', 'park', 'checkpoint', 'relay']);
   assert.deepEqual(h.tools.get('codrive_history').parameters.properties.type.enum, ['all', 'raw', 'spec', 'receipt', 'verification']);
+  assert.deepEqual(h.tools.get('codrive_progress').parameters.properties.action.enum, ['plan', 'status', 'start', 'update', 'complete', 'reopen', 'cancel']);
+  assert.deepEqual(h.tools.get('codrive_progress').parameters.properties.status.enum, ['pending', 'in_progress', 'needs_review', 'blocked']);
   assert.deepEqual(h.tools.get('codrive_verify').parameters.properties.verdict.enum, ['accepted', 'rejected']);
   // The fields, types, enums and bounds above are the interface. Descriptions are
   // the only part we compress; keep the historical schema baseline visible so a
@@ -120,7 +123,9 @@ test('tool schemas stay compact while keeping every public action, field and bou
     const { description = '', parameters } = h.tools.get(name);
     return sum + (description.length + JSON.stringify(parameters).length);
   }, 0);
-  assert.ok(schemaChars < 9374 * 0.7, `tool schemas grew back to ${schemaChars} chars (v0.17 baseline 9374)`);
+  // v0.22 adds the codrive_progress action surface; keep the fixed per-turn
+  // schema bytes bounded (7584 measured) instead of silently drifting upward.
+  assert.ok(schemaChars < 7800, `tool schemas grew back to ${schemaChars} chars (v0.17 baseline 9374; v0.22 budget 7800)`);
   assert.ok(h.tools.get('codrive_spec').parameters.properties.requirements.items.properties.status.enum.includes('removed'));
   assert.equal(h.tools.get('codrive_ask').parameters.properties.options.minItems, 2);
   assert.equal(h.tools.get('codrive_ask').parameters.properties.options.maxItems, 8);
@@ -1144,4 +1149,74 @@ test('intake_prepare degrades to the raw message when no model is available', as
   assert.match(res.json.review.error, /模型校订失败|没有可用|未选择/);
   assert.equal(res.json.state.inputReviews.length, 1);
   assert.equal(h.warnings.some((w) => /模型输入校订不可用/.test(w)), true);
+});
+
+test('codrive_progress: main agents report evidence; only the sidebar RPC can have the user verify or reopen', async () => {
+  const h = harness();
+  const route = h.routes[0];
+  const state = await post(route, 'state', { sessionId: 'sess-a' });
+  assert.equal(state.status, 200);
+  assert.equal(state.json.state.identity.role, 'main');
+  let res = await post(route, 'state', { sessionId: 'sess-a-worker' });
+  assert.equal(res.json.state.identity.role, 'readonly');
+
+  const progress = h.tools.get('codrive_progress');
+  let out = await progress.execute({ action: 'plan', title: '发布任务进度面板', steps: [{ title: '实现' }, { id: 'tests', title: '测试' }] }, h.execFor('sess-a-worker'));
+  assert.match(out, /只有唯一主会话/);
+  out = await progress.execute({ action: 'plan', title: '发布任务进度面板', steps: [{ title: '实现' }, { id: 'tests', title: '测试' }] }, h.execFor('sess-a'));
+  assert.match(out, /已建立任务进度/);
+  assert.match(out, /待处理/);
+  let st = (await post(route, 'state', { sessionId: 'sess-a' })).json.state;
+  assert.equal(st.progress.title, '发布任务进度面板');
+  assert.deepEqual(st.progress.steps.map((s) => s.id), ['p1', 'tests']);
+  assert.equal(st.progress.steps[0].status, 'pending');
+  assert.equal(st.progressStatuses.verified.label, '已验证');
+
+  out = await progress.execute({ action: 'start', stepId: 'p1' }, h.execFor('sess-a-worker'));
+  assert.match(out, /只有唯一主会话/);
+  out = await progress.execute({ action: 'start', stepId: 'p1' }, h.execFor('sess-a'));
+  assert.match(out, /进行中/);
+  out = await progress.execute({ action: 'complete', stepId: 'p1' }, h.execFor('sess-a'));
+  assert.match(out, /必须填写 evidence/);
+  out = await progress.execute({ action: 'complete', stepId: 'p1', evidence: 'npm test 实际全过' }, h.execFor('sess-a'));
+  assert.match(out, /待核对/);
+  assert.match(out, /自报证据：npm test 实际全过/);
+  out = await progress.execute({ action: 'update', stepId: 'p1', status: 'verified' }, h.execFor('sess-a'));
+  assert.match(out, /不能把步骤标为已验证|由用户在右侧栏确认/);
+  st = (await post(route, 'state', { sessionId: 'sess-a' })).json.state;
+  assert.equal(st.progress.steps[0].status, 'needs_review');
+  assert.equal(st.progress.steps[0].verifiedBy, undefined);
+
+  res = await post(route, 'progress_review', { sessionId: 'sess-a-worker', stepId: 'p1', verdict: 'verified', by: { role: 'human', name: '伪造用户' } });
+  assert.equal(res.status, 400);
+  assert.equal(res.json.code, 'NOT_PRIMARY');
+  res = await post(route, 'progress_review', { sessionId: 'sess-a', stepId: 'p1', verdict: 'verified', note: '我点了核对通过' });
+  assert.equal(res.status, 200);
+  assert.equal(res.json.progressResult.changed, true);
+  assert.match(res.json.progressResult.message, /用户核对/);
+  assert.equal(res.json.state.progress.steps[0].status, 'verified');
+  assert.equal(res.json.state.progress.steps[0].verifiedBy.role, 'human');
+  assert.equal(res.json.state.progress.steps[0].evidence, 'npm test 实际全过');
+  assert.equal(res.json.state.progress.history.at(-1).by.role, 'human');
+  assert.equal(res.json.state.progress.history.at(-1).type, 'step_verified');
+  assert.equal(res.json.state.progress.history.at(-1).to, 'verified');
+
+  out = await progress.execute({ action: 'update', stepId: 'p1', title: '助手改写已经验证的步骤' }, h.execFor('sess-a'));
+  assert.match(out, /用户核对通过|用户退回重开/);
+  st = (await post(route, 'state', { sessionId: 'sess-a' })).json.state;
+  assert.equal(st.progress.steps[0].title, '实现');
+  assert.equal(st.progress.steps[0].status, 'verified');
+  res = await post(route, 'progress_review', { sessionId: 'sess-a', stepId: 'p1', verdict: 'reopen', note: '还要重测边界' });
+  assert.equal(res.status, 200);
+  assert.equal(res.json.state.progress.steps[0].status, 'in_progress');
+  assert.equal(res.json.state.progress.steps[0].verifiedAt, undefined);
+  assert.equal(res.json.state.progress.steps[0].evidence, '');
+  assert.equal(res.json.state.progress.steps[0].verificationNote, undefined);
+  assert.equal(res.json.state.progress.history.at(-1).by.role, 'human');
+  assert.equal(res.json.state.progress.history.at(-1).from, 'verified');
+  assert.equal(res.json.state.progress.history.at(-1).to, 'in_progress');
+  out = await progress.execute({ action: 'complete', stepId: 'p1', evidence: '补测后通过' }, h.execFor('sess-a'));
+  assert.match(out, /待核对/);
+  out = await progress.execute({ action: 'status' }, h.execFor('sess-a'));
+  assert.match(out, /补测后通过/);
 });

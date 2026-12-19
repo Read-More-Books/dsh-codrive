@@ -1,8 +1,8 @@
 {
   "name": "dsh-codrive",
-  "version": "0.21.1",
+  "version": "0.22.0",
   "private": true,
-  "description": "共驾台：嵌入 DeepSeek Harness 原生右侧栏与设置页的人机共驾层——可随时启停、输入草稿实时同步、一句话交付、语义配色、可解释任务队列、验收式交接与按会话文件夹隔离的共享共识。v0.20 新增模型输入预审：原生回车或侧栏确认前用当前对话模型校订错别字、保留明确引用并识别歧义；高置信度错字直接纠正并保留侧栏校订记录，方案/决策歧义先按推荐稿继续、侧栏请用户决断，低置信度才拦住请用户选择；模型不可用时安全降级为本地解析。v0.19 的侧栏与设置页自动更新双处提醒、六档自动检查间隔，以及 v0.18 的缓存友好按需上下文和 v0.17 的引用审核均保留。",
+  "description": "共驾台：嵌入 DeepSeek Harness 原生右侧栏与设置页的人机共驾层——可随时启停、输入草稿实时同步、一句话交付、语义配色、可解释任务队列、验收式交接与按会话文件夹隔离的共享共识。v0.22 新增任务进度面板：助手用 codrive_progress 如实报告步骤并附证据，完成只进待核对，只有用户能在右侧栏核对为已验证或退回重开；查询超时与刷新失败提供可操作重试，首次连接失败也保留入口。v0.21 的共识来源与确认态、逐条纠错与用户词典、决策失效链和审阅签收，v0.20 的模型输入预审与自动校订，以及自动更新和缓存友好按需上下文均保留。",
   "type": "module",
   "license": "MIT",
   "engines": {
@@ -26,7 +26,7 @@
   ],
   "scripts": {
     "test": "node --test test/*.test.mjs",
-    "check": "node --check index.js && node --check lib/core.js && node --check lib/coordinator.js && node --check lib/queue.js && node --check lib/prefs.js && node --check lib/journal.js && node --check lib/translate.js && node --check lib/intake.js && node --check lib/update.js && node --check lib/input-review.js && node --check client.js && node --check scripts/ui-smoke.mjs && node --check scripts/ui-boot.js",
+    "check": "node --check index.js && node --check lib/core.js && node --check lib/progress.js && node --check lib/coordinator.js && node --check lib/queue.js && node --check lib/prefs.js && node --check lib/journal.js && node --check lib/translate.js && node --check lib/intake.js && node --check lib/update.js && node --check lib/input-review.js && node --check client.js && node --check scripts/ui-smoke.mjs && node --check scripts/ui-boot.js",
     "ui-smoke": "node scripts/ui-smoke.mjs"
   },
   "dsh": {

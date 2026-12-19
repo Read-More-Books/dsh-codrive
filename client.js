@@ -90,17 +90,26 @@ window.__ModuleLoader__.load({
     }
 
     // ───────────────────────────── API ─────────────────────────────
+    // Every RPC is bounded: a stopped/restarting host must turn into an
+    // actionable error, never a retry button that waits forever.
+    const CDV_CALL_TIMEOUT_MS = 15000;
     async function call(sessionId, method, payload) {
       const url = new URL(`codrive/api/${method}`, document.baseURI).href;
+      const controller = typeof AbortController === 'function' ? new AbortController() : null;
+      const timer = controller ? setTimeout(() => controller.abort(), CDV_CALL_TIMEOUT_MS) : null;
       let response;
       try {
         response = await fetch(url, {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({ ...(payload || {}), sessionId }),
+          ...(controller ? { signal: controller.signal } : {}),
         });
-      } catch {
+      } catch (error) {
+        if (controller && controller.signal.aborted) throw new Error('共驾台服务响应超时，请点击「重试」');
         throw new Error('无法连接共驾台服务，请确认插件已加载');
+      } finally {
+        if (timer) clearTimeout(timer);
       }
       let data = null;
       try {
@@ -720,6 +729,24 @@ window.__ModuleLoader__.load({
 .cdv-dictionary-form .cdv-input{flex:1;min-width:150px;min-height:30px;box-sizing:border-box;border:1px solid rgba(148,163,184,.36);border-radius:8px;padding:5px 8px;background:rgba(148,163,184,.08);color:var(--dsw-alias-label-primary,#e5edf8);font:inherit;font-size:12px;}
 .cdv-dictionary-form .cdv-input:focus{outline:1px solid #60a5fa;border-color:#60a5fa;}
 .cdv-settings-row .cdv-dictionary-chips{margin:2px 0;}
+.cdv-progress-card{display:flex;flex-direction:column;gap:8px;}
+.cdv-progress-head{display:flex;align-items:center;gap:7px;flex-wrap:wrap;font-size:13px;font-weight:650;}
+.cdv-progress-meta{font-size:11.5px;line-height:1.6;color:var(--dsw-alias-label-secondary,#9fb0c7);}
+.cdv-progress-counts{display:flex;flex-wrap:wrap;gap:5px;}
+.cdv-progress-count{font-size:11px;line-height:1.6;padding:1px 7px;border-radius:999px;border:1px solid rgba(148,163,184,.28);}
+.cdv-progress-step{padding:9px 10px;border-radius:10px;border:1px solid rgba(148,163,184,.25);border-left-width:3px;background:rgba(148,163,184,.05);display:flex;flex-direction:column;gap:4px;}
+.cdv-progress-step[data-status="verified"]{border-left-color:#22c55e;}
+.cdv-progress-step[data-status="needs_review"]{border-left-color:#fbbf24;background:rgba(245,158,11,.07);}
+.cdv-progress-step[data-status="blocked"]{border-left-color:#f87171;}
+.cdv-progress-step[data-status="in_progress"]{border-left-color:#60a5fa;}
+.cdv-progress-title{display:flex;align-items:center;gap:6px;flex-wrap:wrap;font-weight:600;font-size:12.5px;line-height:1.55;}
+.cdv-progress-status{font-size:11px;line-height:1.6;border-radius:999px;padding:1px 7px;background:rgba(148,163,184,.15);}
+.cdv-progress-status[data-status="verified"]{color:#86efac;background:rgba(34,197,94,.16);}
+.cdv-progress-status[data-status="needs_review"]{color:#fcd34d;background:rgba(245,158,11,.18);}
+.cdv-progress-status[data-status="blocked"]{color:#fca5a5;background:rgba(239,68,68,.16);}
+.cdv-progress-status[data-status="in_progress"]{color:#93c5fd;background:rgba(59,130,246,.16);}
+.cdv-progress-actions{display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin-top:3px;}
+.cdv-progress-note{font-size:11.5px;line-height:1.65;color:var(--dsw-alias-label-secondary,#9fb0c7);white-space:pre-wrap;overflow-wrap:anywhere;}
 
 `;
 
@@ -2433,6 +2460,90 @@ window.__ModuleLoader__.load({
       }, folds[id] ? null : children);
     }
 
+    // Task progress is reported by the assistant, but "verified" is a human
+    // act. This tab is the only surface that submits progress_review; a
+    // read-only session sees the same facts without actionable buttons.
+    function ProgressTab({ view, sessionId, busy, mutate, setFlash, readOnly }) {
+      const progress = view?.progress || null;
+      const statuses = view?.progressStatuses || {};
+      const [notes, setNotes] = useState({});
+      useEffect(() => { setNotes({}); }, [sessionId]);
+      const steps = progress && Array.isArray(progress.steps) ? progress.steps : [];
+      const counts = { pending: 0, in_progress: 0, needs_review: 0, verified: 0, blocked: 0 };
+      for (const step of steps) if (Object.prototype.hasOwnProperty.call(counts, step.status)) counts[step.status] += 1;
+      const labelOf = (status) => (statuses[status] && statuses[status].label) || status;
+      const activePlan = Boolean(progress && progress.status === 'active');
+      const allVerified = steps.length > 0 && counts.verified === steps.length;
+      const review = async (step, verdict) => {
+        if (!activePlan || readOnly || busy) return;
+        const done = await mutate('progress_review', { stepId: step.id, verdict, note: notes[step.id] || '' }, `progress:${step.id}:${verdict}`);
+        if (!done) return;
+        setNotes((prev) => ({ ...prev, [step.id]: '' }));
+        const message = done.progressResult && done.progressResult.message;
+        setFlash({ tone: 'ok', text: message || (verdict === 'verified' ? '已核对通过，步骤记为已验证。' : '已退回并重新打开。') });
+      };
+      return h(
+        'div',
+        { className: 'cdv-progress-card cdv-card', 'data-testid': 'progress-card', 'data-plan-status': progress ? progress.status : 'none' },
+        h('div', { className: 'cdv-progress-head' },
+          h(Icon, { name: 'check', size: 14 }),
+          h('span', null, '任务进度'),
+          progress && h('span', { className: 'cdv-progress-status', 'data-status': progress.status === 'cancelled' ? 'blocked' : (allVerified ? 'verified' : 'in_progress') },
+            progress.status === 'cancelled' ? '已取消' : (allVerified ? '全部已验证' : '推进中')),
+        ),
+        !progress && h('div', { className: 'cdv-progress-meta', 'data-testid': 'progress-empty' },
+          '还没有进度清单。关键任务可让助手先用 codrive_progress 建立步骤；助手只能报告推进或自报待核对，只有你能在这里核对通过。'),
+        progress && h(React.Fragment, null,
+          h('div', { className: 'cdv-progress-title' }, h('span', null, progress.title)),
+          progress.note && h('div', { className: 'cdv-progress-meta' }, progress.note),
+          h('div', { className: 'cdv-progress-meta' },
+            `共 ${steps.length} 步 · ${counts.verified} 步已由你核对`
+            + (counts.needs_review ? ` · ${counts.needs_review} 步待你核对` : '')
+            + (counts.blocked ? ` · ${counts.blocked} 步阻塞` : '')),
+          h('div', { className: 'cdv-progress-counts' },
+            ['verified', 'needs_review', 'in_progress', 'blocked', 'pending'].map((status) =>
+              h('span', { key: status, className: 'cdv-progress-count', 'data-testid': `progress-count-${status}` }, `${labelOf(status)} ${counts[status]}`)),
+          ),
+          h('div', { className: 'cdv-progress-meta' }, '助手自报完成只会到「待核对」；核对通过才记为「已验证」。已验证的步骤只能由你退回重开。'),
+          h('div', { style: { display: 'flex', flexDirection: 'column', gap: '7px' } },
+            steps.map((step, index) => {
+              const mayReview = activePlan && !readOnly;
+              return h('div', { key: step.id, className: 'cdv-progress-step', 'data-testid': `progress-step-${step.id}`, 'data-status': step.status },
+                h('div', { className: 'cdv-progress-title' },
+                  h('span', null, `${index + 1}. ${step.title}`),
+                  h('span', { className: 'cdv-progress-status', 'data-status': step.status }, labelOf(step.status)),
+                ),
+                step.detail && h('div', { className: 'cdv-progress-meta' }, step.detail),
+                step.evidence && h('div', { className: 'cdv-evidence', 'data-testid': `progress-evidence-${step.id}` },
+                  h('b', null, step.status === 'verified' ? '核对所依据的助手证据：' : '助手自报证据：'), step.evidence),
+                step.status === 'blocked' && step.blockedReason && h('div', { className: 'cdv-evidence', 'data-testid': `progress-blocked-${step.id}` },
+                  h('b', null, '阻塞原因：'), step.blockedReason),
+                step.updatedAt && h('div', { className: 'cdv-progress-meta', 'data-testid': `progress-updated-${step.id}` },
+                  `最近更新：${fullTime(step.updatedAt)} · ${step.updatedBy && step.updatedBy.role === 'human' ? '用户' : '助手'}`),
+                step.status === 'verified' && h('div', { className: 'cdv-progress-note', 'data-testid': `progress-verification-${step.id}` },
+                  `用户核对通过：${fullTime(step.verifiedAt)}${step.verifiedBy && step.verifiedBy.name ? ` · ${step.verifiedBy.name}` : ''}${step.verificationNote ? ` · ${step.verificationNote}` : ''}`),
+                step.status === 'needs_review' && !mayReview && h('div', { className: 'cdv-progress-note' }, activePlan ? '等待唯一主会话的用户核对。' : '进度计划已取消，不再接受核对或改动。'),
+                mayReview && (step.status === 'needs_review' || step.status === 'verified') && h(React.Fragment, null,
+                  h('label', { className: 'cdv-field' },
+                    h('span', { className: 'cdv-field-label' }, step.status === 'needs_review' ? '核对说明（可选）' : '退回原因（可选）'),
+                    h('textarea', {
+                      className: 'cdv-textarea', value: notes[step.id] || '', maxLength: 800,
+                      'data-testid': `progress-note-${step.id}`,
+                      placeholder: step.status === 'needs_review' ? '例如：已实际运行测试并看到通过；不填也可以核对。' : '例如：发现回归，需要重新修复。',
+                      onChange: (event) => setNotes((prev) => ({ ...prev, [step.id]: event.target.value })),
+                    })),
+                  h('div', { className: 'cdv-progress-actions' },
+                    step.status === 'needs_review' && h('button', { type: 'button', className: 'cdv-btn cdv-btn-primary cdv-review-small', disabled: !!busy, 'data-testid': `progress-verify-${step.id}`, onClick: () => review(step, 'verified') }, busy === `progress:${step.id}:verified` ? '核对中…' : '核对通过'),
+                    h('button', { type: 'button', className: 'cdv-btn cdv-btn-ghost cdv-review-small', disabled: !!busy, 'data-testid': `progress-reopen-${step.id}`, onClick: () => review(step, 'reopen') }, busy === `progress:${step.id}:reopen` ? '退回中…' : '退回重开'),
+                  ),
+                ),
+              );
+            }),
+          ),
+        ),
+      );
+    }
+
     function CodrivePage(props) {
       const sessionId = props.sessionId;
       const info = typeof props.useTabInfo === 'function' ? props.useTabInfo() : null;
@@ -2447,7 +2558,7 @@ window.__ModuleLoader__.load({
         try { window.localStorage.setItem(COMPACT_KEY, next ? '1' : '0'); } catch { /* storage disabled */ }
       };
       const [draft, setDraftState] = useState(() => getDraft(sessionId).sayText || '');
-      const tabRefs = { flow: useRef(null), design: useRef(null), brief: useRef(null), inbox: useRef(null) };
+      const tabRefs = { flow: useRef(null), progress: useRef(null), design: useRef(null), brief: useRef(null), inbox: useRef(null) };
       useEffect(() => { setDraftState(getDraft(sessionId).sayText || ''); }, [sessionId]);
       useEffect(() => {
         const row = syncFor(sessionId);
@@ -2487,7 +2598,7 @@ window.__ModuleLoader__.load({
       const onTabKeyDown = (e) => {
         if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key)) return;
         e.preventDefault();
-        const order = ['flow', 'design', 'brief', 'inbox'];
+        const order = ['flow', 'progress', 'design', 'brief', 'inbox'];
         let index = Math.max(0, order.indexOf(tab));
         if (e.key === 'ArrowRight') index = (index + 1) % order.length;
         if (e.key === 'ArrowLeft') index = (index - 1 + order.length) % order.length;
@@ -2502,6 +2613,7 @@ window.__ModuleLoader__.load({
       const identity = view?.identity || { role: 'main', isPrimary: true };
       const isMain = identity.role === 'main';
       const inputReviewCount = view && isMain ? (Array.isArray(view.inputReviews) ? view.inputReviews : []).filter(reviewNeedsAttention).length : 0;
+      const progressReviewCount = view && isMain && Array.isArray(view.progress?.steps) ? view.progress.steps.filter((step) => step.status === 'needs_review').length : 0;
       const readOnlyText = identity.role === 'worker'
         ? '这是执行子会话：它只处理自己的任务切片，不能查看总需求、改设计文档或替用户拍板。请回到本工作区的唯一主会话继续。'
         : '这个工作区已有唯一主会话。本页只读展示当前版本，避免多个顶层对话同时替用户拍板；需要由你接管时，可在下方显式切换。';
@@ -2510,6 +2622,12 @@ window.__ModuleLoader__.load({
         if (data) setFlash({ tone: 'ok', text: '已由你在本页显式指定新的主会话；之前的原话、设计版本与任务记录全部保留。' });
       };
       const [quickBusy, setQuickBusy] = useState(false);
+      const [retrying, setRetrying] = useState(false);
+      const retryNow = async () => {
+        if (retrying) return;
+        setRetrying(true);
+        try { await refresh(); } finally { setRetrying(false); }
+      };
       const toggleSession = async (paused) => {
         if (quickBusy) return;
         setQuickBusy(true);
@@ -2536,6 +2654,7 @@ window.__ModuleLoader__.load({
           const detail = event && event.detail;
           if (!sessionId || (detail && detail.sessionId && detail.sessionId !== sessionId)) return;
           if (detail && detail.tab === 'inbox') switchTab('inbox');
+          else if (detail && detail.tab === 'progress') switchTab('progress');
           else focusInputReviews();
         };
         window.addEventListener('codrive:focus-attention', onFocusAttention);
@@ -2604,6 +2723,7 @@ window.__ModuleLoader__.load({
           'div',
           { className: 'cdv-tabs', role: 'tablist', 'aria-label': '共驾台视图' },
           h('button', { ref: tabRefs.flow, id: `${idBase}-tab-flow`, type: 'button', role: 'tab', 'aria-selected': tab === 'flow', 'aria-controls': `${idBase}-tabpanel`, tabIndex: tab === 'flow' ? 0 : -1, className: 'cdv-tab', 'data-active': tab === 'flow' ? 'true' : undefined, 'data-testid': 'tab-flow', onClick: () => switchTab('flow'), onKeyDown: onTabKeyDown }, '协作台', inputReviewCount > 0 && h('span', { className: 'cdv-tab-count', 'data-testid': 'tab-flow-count', 'aria-label': `${inputReviewCount} 条输入校订待处理` }, inputReviewCount > 99 ? '99+' : inputReviewCount)),
+          h('button', { ref: tabRefs.progress, id: `${idBase}-tab-progress`, type: 'button', role: 'tab', 'aria-selected': tab === 'progress', 'aria-controls': `${idBase}-tabpanel`, tabIndex: tab === 'progress' ? 0 : -1, className: 'cdv-tab', 'data-active': tab === 'progress' ? 'true' : undefined, 'data-testid': 'tab-progress', onClick: () => switchTab('progress'), onKeyDown: onTabKeyDown }, '任务进度', progressReviewCount > 0 && h('span', { className: 'cdv-tab-count', 'data-testid': 'tab-progress-count', 'aria-label': `${progressReviewCount} 步待用户核对` }, progressReviewCount > 99 ? '99+' : progressReviewCount)),
           h('button', { ref: tabRefs.design, id: `${idBase}-tab-design`, type: 'button', role: 'tab', 'aria-selected': tab === 'design', 'aria-controls': `${idBase}-tabpanel`, tabIndex: tab === 'design' ? 0 : -1, className: 'cdv-tab', 'data-active': tab === 'design' ? 'true' : undefined, 'data-testid': 'tab-design', onClick: () => switchTab('design'), onKeyDown: onTabKeyDown }, '活设计', view && view.design && view.design.currentId ? h('span', { className: 'cdv-hint', style: { marginLeft: '4px' } }, view.design.currentId.replace('spec-', '')) : null),
           h('button', { ref: tabRefs.brief, id: `${idBase}-tab-brief`, type: 'button', role: 'tab', 'aria-selected': tab === 'brief', 'aria-controls': `${idBase}-tabpanel`, tabIndex: tab === 'brief' ? 0 : -1, className: 'cdv-tab', 'data-active': tab === 'brief' ? 'true' : undefined, onClick: () => switchTab('brief'), onKeyDown: onTabKeyDown }, '共享简报'),
           h(
@@ -2634,7 +2754,7 @@ window.__ModuleLoader__.load({
                 { className: 'cdv-banner cdv-banner-bad', role: 'alert' },
                 h(Icon, { name: 'alert', size: 13 }),
                 h('span', { className: 'cdv-grow' }, view ? `刷新失败：${error}` : error),
-                h('button', { type: 'button', onClick: refresh }, '重试'),
+                h('button', { type: 'button', 'data-testid': 'sidebar-retry', 'data-retrying': retrying ? 'true' : 'false', disabled: retrying, onClick: retryNow }, retrying ? '正在重试…' : '重试'),
               ),
             view &&
               view.warning &&
@@ -2648,10 +2768,11 @@ window.__ModuleLoader__.load({
           'div',
           { className: 'cdv-body', role: 'tabpanel', id: `${idBase}-tabpanel`, 'aria-labelledby': `${idBase}-tab-${tab}`, tabIndex: 0 },
           !view && !error && h('div', { className: 'cdv-empty' }, h('div', { className: 'cdv-empty-desc' }, '正在读取当前工作区的简报…')),
-          !view && error && h('div', { className: 'cdv-empty' }, h('div', { className: 'cdv-empty-icon' }, h(Icon, { name: 'alert', size: 20 })), h('div', { className: 'cdv-empty-title' }, '暂时读不到简报'), h('div', { className: 'cdv-empty-desc' }, '共驾台服务可能正在重启。点击上方「重试」即可，不会影响已保存的内容。')),
+          !view && error && h('div', { className: 'cdv-empty' }, h('div', { className: 'cdv-empty-icon' }, h(Icon, { name: 'alert', size: 20 })), h('div', { className: 'cdv-empty-title' }, '暂时读不到简报'), h('div', { className: 'cdv-empty-desc' }, '共驾台服务可能正在重启或响应超时。请点击重试；已保存的内容不会丢失。'), h('button', { type: 'button', className: 'cdv-btn cdv-btn-primary', disabled: retrying, 'data-testid': 'sidebar-retry-empty', onClick: retryNow }, retrying ? '正在重试…' : '重试连接')),
           view && (() => {
             const tabViews = [
               tab === 'flow' && h(FlowTab, { key: sessionId, view, sessionId, busy, mutate, flash, setFlash, draft, setDraft, refresh, compact, onCompact: setCompact }),
+              tab === 'progress' && h(ProgressTab, { key: sessionId, view, sessionId, busy, mutate, setFlash, readOnly: !isMain }),
               tab === 'design' && h(DesignTab, { key: sessionId, view, sessionId, busy, mutate, setFlash }),
               tab === 'brief' && h(BriefTab, { key: sessionId, view, sessionId, busy, mutate, setFlash }),
               tab === 'inbox' && h(InboxTab, { key: sessionId, view, sessionId, busy, mutate, setFlash }),
@@ -2669,11 +2790,12 @@ window.__ModuleLoader__.load({
     // Composer shortcut: a compact launcher + pending badge for the SAME native
     // right-sidebar page. It no longer mounts a floating panel of its own.
     function EntryButton({ sessionId, open, useInput, inputActions }) {
-      const { view, busy, mutate, refresh } = useCodriveData(sessionId, Boolean(sessionId), 5000);
+      const { view, error, busy, mutate, refresh } = useCodriveData(sessionId, Boolean(sessionId), 5000);
       const nativeDraft = typeof useInput === 'function' ? useInput((state) => (state && typeof state.draft === 'string' ? state.draft : '')) : '';
       const buttonRef = useRef(null);
       const preparingRef = useRef(false);
       const [toggleBusy, setToggleBusy] = useState(false);
+      const [entryRetrying, setEntryRetrying] = useState(false);
       const globalEnabled = Boolean(view && view.enabled === true);
       const paused = Boolean(view && view.paused);
       // Effective participation: global switch ON and this session not paused.
@@ -2785,12 +2907,30 @@ window.__ModuleLoader__.load({
         window.addEventListener('keydown', onPauseKey, true);
         return () => window.removeEventListener('keydown', onPauseKey, true);
       }, [sessionId, globalEnabled, isMain, paused, toggleBusy, mutate]);
-      if (!sessionId || !view) return null;
+      const retryEntry = async () => {
+        if (entryRetrying) return;
+        setEntryRetrying(true);
+        try { await refresh(); } finally { setEntryRetrying(false); }
+      };
+      if (!sessionId) return null;
+      // A failed first state read used to unmount the launcher itself, leaving
+      // the "retry" text in the page without any way to get back in. Keep an
+      // actionable entry while the sidebar says it cannot connect.
+      if (!view && error) {
+        return h(React.Fragment, null, h('style', null, CSS), h('div', { className: 'cdv-entry-group', 'data-state': 'error', 'data-testid': 'codrive-entry-error' },
+          h('button', {
+            type: 'button', className: 'cdv-entry-btn', 'data-testid': 'codrive-entry-retry', 'data-retrying': entryRetrying ? 'true' : 'false',
+            disabled: entryRetrying, title: error || '暂时无法连接共驾台', 'aria-label': error || '暂时无法连接共驾台', onClick: retryEntry,
+          }, h(Icon, { name: 'retry', size: 12 }), h('span', null, entryRetrying ? '正在重试…' : '共驾台 · 重试')),
+        ));
+      }
+      if (!view) return null;
       const openCount = view.questions.filter((q) => q.status === 'open').length;
       // Only the primary session can act on input reviews. A worker or a
       // read-only sibling must not see a yellow number it has no card to clear.
       const inputReviewCount = isMain ? (Array.isArray(view.inputReviews) ? view.inputReviews : []).filter(reviewNeedsAttention).length : 0;
-      const attentionCount = openCount + inputReviewCount;
+      const progressReviewCount = isMain && Array.isArray(view.progress?.steps) ? view.progress.steps.filter((step) => step.status === 'needs_review').length : 0;
+      const attentionCount = openCount + inputReviewCount + progressReviewCount;
       const toggle = async () => {
         if (toggleBusy) return;
         setToggleBusy(true);
@@ -2816,7 +2956,11 @@ window.__ModuleLoader__.load({
       if (!enabled) {
         return h(React.Fragment, null, h('style', null, CSS), h('div', { className: 'cdv-entry-group', 'data-state': paused ? 'paused' : 'off' }, quick));
       }
-      const title = attentionCount > 0 ? `在右侧栏打开共驾台：${openCount} 个问题、${inputReviewCount} 条输入校订需要你看一眼` : '在右侧栏打开共驾台：当前工作区的共享简报与决策收件箱';
+      const attentionNeeds = [];
+      if (openCount) attentionNeeds.push(`${openCount} 个问题`);
+      if (inputReviewCount) attentionNeeds.push(`${inputReviewCount} 条输入校订`);
+      if (progressReviewCount) attentionNeeds.push(`${progressReviewCount} 步任务进度`);
+      const title = attentionCount > 0 ? `在右侧栏打开共驾台：${attentionNeeds.join('、')}需要你看一眼` : '在右侧栏打开共驾台：当前工作区的共享简报与决策收件箱';
       return h(
         React.Fragment,
         null,
@@ -2824,9 +2968,9 @@ window.__ModuleLoader__.load({
         h('div', { className: 'cdv-entry-group', 'data-state': 'on' },
           h(
             'button',
-            { ref: buttonRef, type: 'button', className: 'cdv-entry-btn', title, 'aria-label': title, 'data-testid': 'codrive-entry', 'data-open-count': String(openCount), 'data-input-review-count': String(inputReviewCount), onClick: () => {
+            { ref: buttonRef, type: 'button', className: 'cdv-entry-btn', title, 'aria-label': title, 'data-testid': 'codrive-entry', 'data-open-count': String(openCount), 'data-input-review-count': String(inputReviewCount), 'data-progress-review-count': String(progressReviewCount), onClick: () => {
               if (attentionCount > 0 && typeof window !== 'undefined' && typeof CustomEvent === 'function') {
-                window.dispatchEvent(new CustomEvent('codrive:focus-attention', { detail: { sessionId, tab: inputReviewCount > 0 ? 'flow' : 'inbox' } }));
+                window.dispatchEvent(new CustomEvent('codrive:focus-attention', { detail: { sessionId, tab: inputReviewCount > 0 ? 'flow' : (progressReviewCount > 0 ? 'progress' : 'inbox') } }));
               }
               if (typeof open === 'function') open(sessionId);
             } },

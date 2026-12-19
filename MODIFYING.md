@@ -1,7 +1,7 @@
-# dsh-codrive 修改地图（v0.21.1）
+# dsh-codrive 修改地图（v0.22.0）
 
-> 基线：2026-12-19，`package.json` 0.21.1，Node v26.15.0。行号为当前源码的 1-based 行号；改动后请搜索符号名并同步本表。**先读下方「0.21.1」小节**：它修复审阅黄标无去处、中等置信度歧义未经签收自动发送、旧 resolved 记录无法签收的问题，并给出这些区域的当前行号。旧小节是 0.21.0 基线的说明，`index.js` 与 `client.js` 插入/改动后文内旧行号已有偏移，优先搜符号。
-> 本文件对应已落盘的可信来源 / 逐条审阅 / 用户词典 / 决策失效链 / 签收留痕（0.21.0）与审阅入口/显式签收修复（0.21.1），并保留模型输入预审 / 自动校订 / 歧义决断（0.20.0）、同时覆盖 0.19.0 自动更新双处提醒与检查间隔、0.18.0 按需上下文 / 缓存优化、0.17 引用审核与解析器归因、0.16 历史误写重评和原生任务条热修。`docs/ARCHITECTURE.md` 只适合看总体边界；行号、RPC、工具与新增模块以本文件和源码为准。`README.md` 面向使用者。
+> 基线：2026-12-19，`package.json` 0.22.0，Node v26.15.0。行号为当前源码的 1-based 行号；改动后请搜索符号名并同步本表。**先读下方「0.22.0」小节**：它说明任务进度状态机、`codrive_progress` 工具、人工核对及客户端超时/重试恢复。0.21.1 及更早小节是历史基线地图，文内旧行号已随插入变化，改动旧功能时优先 grep 符号。`docs/ARCHITECTURE.md` 只适合看总体边界；`README.md` 面向使用者。
+> 本文件对应当前基线的任务进度与重试恢复（0.22.0），并保留可信来源 / 逐条审阅 / 用户词典 / 决策失效链 / 签收留痕（0.21.0）、审阅入口修复（0.21.1）、模型输入预审 / 自动校订 / 歧义决断（0.20.0）、0.19.0 自动更新、0.18.0 按需上下文 / 缓存优化、0.17 引用审核与解析器归因、0.16 历史误写重评和原生任务条热修。
 
 ## 1. 一分钟定位
 
@@ -9,9 +9,10 @@
 | --- | --- |
 | 协作工具 / RPC / 提示注入 / 派发逻辑 / 更新检查调度接线 | `index.js`（宿主 + 编排） |
 | 模型输入校订、引用保护、输出校验与输入审核账本 | `lib/input-review.js` |
+| 任务进度的纯数据状态机、长度限制、转换与文本渲染 | `lib/progress.js`（持久化接线在 `lib/core.js`，工具在 `index.js`，界面与重试在 `client.js`） |
 | 新版本检查、缓存有效期、后台调度与可选间隔档位 | `lib/update.js` |
 | 全局设置（含 `updateCheckMinutes`）与工作区覆盖 | `lib/prefs.js` |
-| 右侧栏、输入框入口、校订审核卡、草案引用审核区、设置页、自动更新提醒与样式 | `client.js` |
+| 右侧栏、输入框入口、任务进度与重试界面、校订审核卡、草案引用审核区、设置页、自动更新提醒与样式 | `client.js` |
 | 简报条目、目标、五类说明、历史重评 | `lib/core.js` |
 | 原话流水账、活设计版本、回执、验收重放 | `lib/journal.js` |
 | 子 Agent 提示词、更新/恢复消息、路由提示 | `lib/coordinator.js` |
@@ -21,13 +22,13 @@
 | 测试 | `test/*.test.mjs`、`scripts/ui-smoke.mjs` |
 | 本机 DSH 原生 todo 进度条清理 | `tools/hotfix-dsh-todo-turn-end.mjs`（见 §8） |
 
-行数：`index.js` 1978、`client.js` 3193、`lib/core.js` 1759、`lib/journal.js` 330、`lib/coordinator.js` 186、`lib/queue.js` 148、`lib/update.js` 236、`lib/intake.js` 282、`lib/input-review.js` 527、`lib/prefs.js` 105、`lib/translate.js` 46、`scripts/ui-smoke.mjs` 890；`test/input-review.test.mjs` 225、`test/host.test.mjs` 1147、`test/core.test.mjs` 718。0.21.1 改动 `index.js`、`client.js`、`scripts/ui-smoke.mjs`、`test/host.test.mjs`，同步 `package.json`、`README.md`、本文件；0.21.0 改动 `lib/core.js`、`lib/input-review.js`、`lib/prefs.js`、`index.js`、`client.js`，扩充三组单测与 UI 冒烟。
+行数（v0.22.0，以 `wc -l` 实测）：`index.js` 2032、`client.js` 3337、`lib/core.js` 1798、`lib/progress.js` 355、`lib/journal.js` 330、`lib/coordinator.js` 186、`lib/queue.js` 148、`lib/update.js` 236、`lib/intake.js` 282、`lib/input-review.js` 527、`lib/prefs.js` 105、`lib/translate.js` 46、`scripts/ui-smoke.mjs` 1021；`test/progress.test.mjs` 166、`test/input-review.test.mjs` 225、`test/host.test.mjs` 1222、`test/core.test.mjs` 750。0.22.0 新增 `lib/progress.js` 与 `test/progress.test.mjs`，改动 `index.js`、`lib/core.js`、`client.js`、`scripts/ui-smoke.mjs`、`test/host.test.mjs`、`test/core.test.mjs`、`package.json`、`README.md`、本文件。0.21.1 的旧行号已偏移，保留作历史线索。
 
 ## 2. 运行形态与数据流
 
-- 入口 `apply(ctx, config)`（`index.js:1408`）建 store / journal / prefs / inputReviews / updates / updateScheduler，注册 7 个工具、系统提示、`subagent/end` 与 HTTP 前缀 `/codrive/api`。调用链：客户端 `call`（`client.js:88`）→ `makeHandler`（`index.js:1214`）→ `rpc`（`index.js:828`）。`update_check` 不进 rpc：在 `makeHandler` 的 `index.js:1229-1233` 直接 `updates.check({ force })`；`CoDriveError` 状态码由 `statusFor`（`index.js:1180`）映射，内部错误由 `:1236-1242` 的日志出口记录。
+- 入口 `apply(ctx, config)`（`index.js:1519`）建 store / journal / prefs / inputReviews / updates / updateScheduler，注册 8 个工具、系统提示、`subagent/end` 与 HTTP 前缀 `/codrive/api`。调用链：客户端 `call`（`client.js:95`）→ `makeHandler`（`index.js:1289`）→ `rpc`（`index.js:835`）。`update_check` 不进 rpc：在 `makeHandler` 的 `index.js:1299-1304` 直接 `updates.check({ force })`；`CoDriveError` 状态码由 `statusFor`（`index.js:1255`）映射，内部错误由 `:1306-1310` 的日志出口记录。
 - 前置门控：`settings` / `set_settings` 特例 → 由 `body.sessionId` 解析在线会话与工作区 → 全局启用门控 → 会话暂停门控 → 主会话认领 / 只读身份。白名单在 `index.js:59-60`：`SETTINGS_READ_METHODS` 在停用时仍可用，`PAUSE_ALLOWED_METHODS` 在本会话暂停时仍可用；不要默认放行新方法。
-- 7 个工具在 `index.js:1446 / 1519 / 1549 / 1588 / 1644 / 1705 / 1794` 注册，依次是 `codrive_spec / codrive_history / codrive_verify / codrive_brief / codrive_ask / codrive_dispatch / codrive_lane`；均走 `agentUsable`（`:102`）、`workspaceForAgent`（`:149`）、`actorOf`（`:122`）、`identifyIn`（`:177`）四步。子 Agent 派发：`codrive_dispatch` → `store.addLane` → `pumpOnce`（`:442`）→ `startLane`（`:386`）→ `ctx.on('subagent/end')`（`:1874`）→ `onSubagentFinished`（`:680`）置 `done`、待验收，主会话 `codrive_verify` 才 accepted。
+- 8 个工具在 `index.js:1558 / 1631 / 1661 / 1700 / 1725 / 1791 / 1852 / 1941` 注册，依次是 `codrive_spec / codrive_history / codrive_verify / codrive_progress / codrive_brief / codrive_ask / codrive_dispatch / codrive_lane`；均走 `agentUsable`（`:102`）、`workspaceForAgent`（`:149`）、`actorOf`（`:122`）、`identifyIn`（`:177`）四步。子 Agent 派发：`codrive_dispatch` → `store.addLane` → `pumpOnce`（`:444`）→ `startLane`（`:388`）→ `ctx.on('subagent/end')`（约 `:2020`）→ `onSubagentFinished`（约 `:683`）置 `done`、待验收，主会话 `codrive_verify` 才 accepted。
 - **缓存友好的主提示（0.18.0）**：`ctx.systemPrompt.context`（`index.js:1852`）仍返回文本，但主会话只走 `renderMainContext`（`index.js:230`）：共 4 行 = 1 行动态标题（工作区路径 + `core.version` 与 `c.version` 修订号）+ 3 行固定说明；不调用 `renderDigest`、不拼简报/目标/条目。不要为了“让模型直接看到”把动态简报正文加回主提示，否则会重新破坏稳定前缀。完整简报 / 活设计由 `codrive_brief action=read`、`codrive_spec action=read` 按需读取；界面仍通过 state RPC 实时刷新。worker 只取 `scopedWorkerText`（`index.js:192`）自己的切片，只读顶层会话只拿固定提示。`invalidateSpecLanes`（`index.js:203`）会让需求变更后的旧验收失效。新代码同样需重启 DSH Desktop / 重载插件宿主才会被安装进程加载。
 - 客户端不是 ESM 入口，而是通过 `window.__ModuleLoader__.load({...})` 注册（`client.js:2`），`factory(require)` 返回 `{ inject: ['slots'], apply(ctx) }`（`client.js:2742-2796`）；没有 JSX，全是 `React.createElement`。GUI 交互契约改动前先读 `dsh-doc` 技能。
 - 数据路径：`defaultStateRoot()`（`lib/core.js:377`）返回 `<DSH_HOME>/state/codrive/workspaces`，可用 `config.stateDir` 覆盖该默认根目录。`<hash>.json` 是状态文件（`lib/core.js` 的 `load:435`、`write:484`、`event:496`、`commit:500`）；`collab-journal/<hash>.jsonl` 是只追加账本（`lib/journal.js:190` 的 `createJournal`）；`settings.json` 是全局设置（`lib/prefs.js:33` 的路径 + `:39` 的 `commit`）；`input-reviews/<hash>.json` 是输入审核记录（`lib/input-review.js:336` 的 `createInputReviews`，不在状态文件里）。四者默认都在同一个 `<DSH_HOME>/state/codrive/workspaces` 下；不要写成少了 `workspaces` 的上层路径。
@@ -63,12 +64,21 @@
 | `:1185 / :1205 / :1214` | `readJson` / `sendJson` / `makeHandler`（`update_check` 在 `:1229-1233`；`makeHandler` 多收 `reviews` 参数并传给 rpc） |
 | `:1247-1396` | 工具参数 schema 与精简后的说明：`briefParameters:1247`、`askParameters:1261`、`textOutput:1292`、`BRIEF_DESCRIPTION:1297`、`ASK_DESCRIPTION:1302`、`DISPATCH_DESCRIPTION:1309`、`dispatchParameters:1314`、`laneParameters:1334`、`specParameters:1348`、`historyParameters:1383`、`verifyParameters:1396` |
 | `:1408 / :1417 / :1423-1444` | `apply` / `reviews = createInputReviews(...)` / `createUpdateChecker`、`applyUpdateInterval`、scheduler 启动与清理 |
-| `:1446 / :1519 / :1549 / :1588 / :1644 / :1705 / :1794` | 7 个工具的 `ctx.tools.register`：spec / history / verify / brief / ask / dispatch / lane |
-| `:1852 / :1874 / :1881-1882` | 系统提示回调 / `subagent/end` / `makeHandler(...reviews)` 与 `webServer.register` |
+| `:1558 / :1631 / :1661 / :1700 / :1725 / :1791 / :1852 / :1941` | 8 个工具的 `ctx.tools.register`：spec / history / verify / progress / brief / ask / dispatch / lane |
+| `:1998 / :2020 / :2027-2028` | 系统提示回调 / `subagent/end` / `makeHandler(...reviews)` 与 `webServer.register` |
 
 `rpc` 分支（`index.js`）：`state` 881、`cost_summary` 883、`claim_primary` 885、`set_session_paused` 887、`translate` 892、`set_workspace_override` 901、`restore_spec` 915、`set_goal` 920、`clear_goal` 924、`add_entry` 928、`update_entry` 932、`retire_entry` 939、`restore_entry` 943、`answer` 947、`retry_delivery` 957、`set_policy` 975、**`intake_analyze` 987、`intake_prepare` 1014、`intake_review_decide` 1039、`intake_review_dismiss` 1054**、`intake_record` 1061、`intake_confirm` 1118、`utterance` 1144、`lane_pause` 1159、`lane_resume` 1164、`lane_veto` 1169。加 RPC 时改 `rpc` 的 switch，校验用 `CoDriveError('INVALID_FIELD', …)`，考虑是否进 `:59-60` 白名单并测门控；改返回形状时同步 client 与宿主契约测试。`rpc` 的 `persisted()`（`:859-879`）在 state 里附加 `inputReviews: reviews ? reviews.list(workspace) : []`（`:867`）。
 
-### 0.21.1 待审阅可见、显式发送签收与旧记录补签收（当前修改入口）
+### 0.22.0 任务进度、人工核对与重试恢复（当前修改入口）
+
+- **新增状态机 `lib/progress.js`（355 行）**：`PROGRESS_STATUSES:5` 是唯一状态表（`pending` 待处理 / `in_progress` 进行中 / `needs_review` 待核对 / `blocked` 阻塞 / `verified` 已验证），`PROGRESS_LIMITS:13` 是长度限制（title 160、stepTitle 200、detail 1200、evidence 1600、note 800、steps 30、history 80）。`normalizeProgress:62` 读时清洗旧数据；`progressCounts:127`、`progressLine:138`、`renderProgress:338` 仅做统计/文本渲染。`applyProgress:196` 只接受 `by.role==='agent'`，actions 为 `plan / start / update / complete / reopen / cancel`：`complete` 必须带 `evidence` 且一律只到 `needs_review`；`update.status` 枚举不含 `verified`，显式写也报 `HUMAN_ONLY`；已 `verified` 的步骤助手不能继续改。`reviewProgress:314` 只接受 `by.role==='human'`，verdict 仅 `verified`（要求当前 `needs_review`）或 `reopen`（要求 `needs_review` / `verified`）；`reopen` 清空证据与核对信息并回到 `in_progress`。不要放宽这两个 role 门槛，也不要在工具里提供 verified 入口。
+- **核心接线 `lib/core.js`（1798 行）**：导入 `lib/progress.js` 的 `normalizeProgress / applyProgressPlan / reviewProgressPlan / PROGRESS_STATUSES`（顶部约 8-17 行）；初始状态 `progress:null:408`，`publicState` 下发 `progress` 与 `progressStatuses:592-593`，旧状态读时在 `load` 校验/归一化（约 620 行）。`store.updateProgress(workspace,input,rawBy):1474` 只接 agent；`store.reviewProgress(...):1489` 只接 human；两者不直接写文件，用 `commit` 追加事件 `progress` / `progress_reviewed`。改状态字段或限制时同步 `test/progress.test.mjs` 与导入处的导出名。
+- **宿主 `index.js`（2032 行）**：导入 `renderProgress/progressLine` 在 41 行；主提示固定说明在 237 行新增一句进度约定（不注入进度正文，保持缓存前缀）。`rpc` 的 `case 'progress_review':901-904` 用 `HUMAN` 调 `store.reviewProgress` 并返回 `progressResult` + 最新持久化状态，必须走既有主会话身份与启用/暂停门控；不要把它加进停用会话白名单。`progressParameters:1496`（action 枚举 plan/status/start/update/complete/reopen/cancel；update.status 枚举 pending/in_progress/needs_review/blocked，说明 verified 仅用户可给），第 8 个工具在 `codrive_progress:1700` 注册（执行体约 1709-1718），只允许主会话使用 `store.updateProgress`；它不能调 review，也不能越过 `workspaceForAgent`。
+- **客户端 `client.js`（3337 行）**：`ProgressTab:2466` 是新页签；读 `view.progress`、`view.progressStatuses`，渲染计划状态、计数、步骤详情、助手证据、阻塞原因、更新时间、用户核对记录。唯一主会话才能看到核对控件：`progress-note-<id>` 备注、`progress-verify-<id>` 核对通过、`progress-reopen-<id>` 退回重开，均经 `mutate('progress_review',{stepId,verdict,note})`；`verified` 也允许用户退回。步骤 testid 是 `progress-step-<id>` 加 `data-status`，其次有 `progress-evidence-<id>`、`progress-blocked-<id>`、`progress-verification-<id>`、`progress-updated-<id>`、`progress-count-<status>`、`tab-progress-count`；空计划是 `progress-empty`。`CodrivePage:2547` 将 `progressReviewCount:2616` 加入页签徽标和入口待关注计数；`EntryButton:2792` 的 `attentionCount:2933` 合计问题/输入审核/待核对进度，`codrive-entry` 的 `data-progress-review-count` 可验收；`codrive:focus-attention` 在 2657 支持 `detail.tab==='progress'` 跳转，入口在 2962 追加「N 步任务进度」，点击优先顺序 inputReview→progress→inbox。新增页签在 tabRefs:2561 与键盘顺序 :2601。
+- **重试与超时（客户端）**：`CDV_CALL_TIMEOUT_MS:95` 为 15000，`call()` 用 AbortController 中止每个请求并在 catch 转成可重试错误；`useCodriveData:1575` 刷新失败保留已有 view 只写 error。`CodrivePage` 的 `retrying/retryNow:2625-2630` 给 `sidebar-retry` 与 `sidebar-retry-empty` 忙碌禁用、错误复位；首次无 `view` 的错误时，`EntryButton` 不卸载，而渲染 `codrive-entry-error` 与 `codrive-entry-retry:2911-2924`（`entryRetrying/retryEntry`），成功恢复入口。不要删除 `data-retrying` 或禁用态，UI smoke 与真实重启恢复都依赖它。
+- **验证与测试**：`test/progress.test.mjs`（166 行）覆盖状态转换/证据门槛/人工权限/持久化与隔离；`test/host.test.mjs:1154`（`codrive_progress: main agents report evidence; only the sidebar RPC can have the user verify or reopen`）覆盖主会话工具、伪造/子会话被拒、`progress_review` RPC；schema 与 8 工具清单在 `test/host.test.mjs:78-126`。`scripts/ui-smoke.mjs:905-1008` 为真实 React 进度与重试场景（服务端可注入 `stateUnavailable/stateDelayMs`；首次 reload 后要 `window.__ui.showTab('sess-ui')` 再断言侧栏）。基线：`npm test` **93 pass / 0 fail**，`npm run check` 通过，真实 React DOM `npm run ui-smoke` 通过（输出 `UI smoke OK v0.22`）。UI React 资产需 `DSH_REACT_LIB` 指向解包目录。
+
+### 0.21.1 待审阅可见、显式发送签收与旧记录补签收（历史入口，行号见上文）
 
 - **`lib/input-review.js` 不改也必须读的规则**：`reviewNeedsAttention` 与签收状态是两层。`resolved` 只表示用户已选解释并追加过澄清，`signoff.status` 才表示最终稿是否由用户签收；旧版 `intake_review_decide` 会把一条 `notice` 直接写成 `resolved`，留下已发送但未签收的记录。`reviews.sign` 只写签收，不发送；`reviews.dismiss` 只收起，不删除。无歧义错字的高置信自动校订仍直接发送，只有“有歧义”或 needs_choice 的才留卡。
 - **宿主 `index.js`（1978 行）**：`rpc` 在 `:833`；新增 `intake_review_signoff` 分支 `:1099-1110`，只接受 `item.status === 'resolved'`，调 `reviews.sign(workspace,id,{text:item.corrected||item.raw,rawBy:HUMAN})` 并返回 `{...persisted(),review:signed,resent:false}`，**不要调用 deliverAnswer 或原生提交**。`intake_review_decide` 在 `:1075`（保留旧调用兼容/补签收）；`intake_review_correction` `:1090`；`intake_record` `:1118` 起，带 `reviewId` 的成功发送仍调 `reviews.sign` 再更新 applied。`makeHandler` 在 `:1283`，`apply` 在 `:1490`。新签名 RPC 与普通 RPC 一样过主会话/启用门控，不需额外白名单。

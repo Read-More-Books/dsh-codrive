@@ -644,6 +644,38 @@ test('consensus evidence: parser drafts keep provenance and await human confirma
   assert.ok(view.limits.parserName > 0);
 });
 
+test('legacy agent edits and protected human edits migrate without a helper ReferenceError', () => {
+  const { wsA, base, store } = setup();
+  const AGENT = { role: 'agent', name: 'standard', sessionId: 'sess-a' };
+  const agentRow = store.addEntry(wsA, 'artifact', 'Agent 改过的旧产物', '', AGENT).entry;
+  const protectedRow = store.addEntry(wsA, 'constraint', '用户保护后由 Agent 整理的旧约束', '', AGENT).entry;
+  const file = join(base, 'state', workspaceFileName(wsA.key));
+  const legacy = JSON.parse(readFileSync(file, 'utf8'));
+  const stripEvidence = (row) => {
+    for (const key of ['provenance', 'confirmation', 'confirmationTrace', 'editState', 'scope', 'revisions']) delete row[key];
+  };
+  const oldAgent = legacy.entries.find((entry) => entry.id === agentRow.id);
+  const oldProtected = legacy.entries.find((entry) => entry.id === protectedRow.id);
+  stripEvidence(oldAgent);
+  oldAgent.editedAt = '2026-12-18T10:19:46.261Z';
+  oldAgent.editedBy = { ...AGENT };
+  stripEvidence(oldProtected);
+  oldProtected.protectedByHuman = true;
+  oldProtected.editedAt = '2026-12-18T10:21:45.738Z';
+  writeFileSync(file, JSON.stringify(legacy), 'utf8');
+
+  const migrated = createStore({ root: join(base, 'state') }).load(wsA);
+  const byId = (id) => migrated.entries.find((entry) => entry.id === id);
+  assert.equal(byId(agentRow.id).editState, 'agent_edited');
+  assert.equal(byId(agentRow.id).provenance.origin, 'agent');
+  assert.equal(byId(agentRow.id).confirmation.status, 'unconfirmed');
+  assert.equal(byId(protectedRow.id).editState, 'human_edited');
+  assert.equal(byId(protectedRow.id).confirmation.status, 'confirmed', 'protecting an agent row keeps its agent origin');
+  assert.equal(byId(protectedRow.id).provenance.origin, 'agent');
+  assert.match(migrated.events.at(-1).text, /已为 2 项补全来源、确认状态与作用域/);
+  assert.equal(createStore({ root: join(base, 'state') }).load(wsA).version, migrated.version, 'migration is idempotent');
+});
+
 test('goals: automatic goals are confirmed by the user without losing their parser origin', () => {
   const { wsA, store } = setup();
   const HUMAN = { role: 'human', name: '我' };

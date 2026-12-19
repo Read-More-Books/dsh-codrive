@@ -166,9 +166,27 @@ window.__ModuleLoader__={load:function(d){window.__defs.push(d)}};
 </script>
 ${['client.rolldown-runtime.js', 'client.react.js', 'client.react-dom.js', 'client.react-dom-client.js'].map((name) => `<script src="/vendor/${name}"></script>`).join('')}
 <script src="/client.js"></script><script src="/boot.js"></script></body></html>`;
-const server = createServer((req, res) => {
+// Fault injection for the browser regression: a restarted host may reject or
+// take time to answer /state. Other RPCs stay available so we can inspect the
+// real persisted model while the browser exercises its retry path.
+let stateUnavailable = false;
+let stateDelayMs = 0;
+let stateRequests = 0;
+const server = createServer(async (req, res) => {
   const pathname = new URL(req.url, 'http://127.0.0.1').pathname;
-  if (req.method === 'POST' && pathname.startsWith('/codrive/api/')) return route.handler(req, res);
+  if (req.method === 'POST' && pathname.startsWith('/codrive/api/')) {
+    if (pathname === '/codrive/api/state') {
+      stateRequests += 1;
+      const delay = stateDelayMs;
+      if (delay) await sleep(delay);
+      if (stateUnavailable) {
+        req.resume();
+        res.writeHead(503, { 'content-type': 'application/json', 'cache-control': 'no-store' });
+        return res.end(JSON.stringify({ ok: false, error: '模拟断线：共驾台暂时无法读取' }));
+      }
+    }
+    return route.handler(req, res);
+  }
   if (req.method !== 'GET') { res.writeHead(405); return res.end(); }
   const send = (type, body) => { res.writeHead(200, { 'content-type': type, 'cache-control': 'no-store' }); res.end(body); };
   if (pathname === '/') return send('text/html; charset=utf-8', html);
@@ -873,7 +891,120 @@ try {
       && await evaluate(`!document.querySelector('[data-testid="input-review"]') && document.querySelector('[data-testid="codrive-entry"]').dataset.inputReviewCount === '0' && !document.querySelector('[data-testid="tab-flow-count"]')`);
   });
 
-  console.log(`UI smoke OK v0.21: model input review (explicit sign-off before any proposed wording change sends, per-hunk accept/ignore with human trace, dictionary protection, ambiguity choice separate from sign-off, low-confidence hold and fail-safe fallback); update reminder on both sidebar and settings, shared forced-check refresh, persisted auto-check interval choices and live reschedule; stable adaptive polling and persisted active tab; composer + sidebar quick pause/resume; fresh-session guidance; consistent policy colours; native settings with bounded persisted recent-activity count; on-demand clearly labelled machine translation preserving original; keyboard/toggle folding without data loss; real folder detection plus reversible override warning; semantic colour hierarchy; native-composer draft sync; native right-sidebar page; unique-main identity and explicit takeover; read-only sibling UI; untruncated raw words only to main; living design versions/tombstones/restore; scoped worker; checkpoint; quiet self-report vs main-verified acceptance; stale acceptance; persistent revocable policy; cross-workspace isolation.`);
+  // v0.22: a real progress plan is written by the main agent tool, then the
+  // native sidebar shows step-level status. Only the buttons in that UI can
+  // verify or reopen; the assistant's tool can only submit evidence.
+  assert.equal((await apiState()).progress, null, 'progress starts empty in the browser fixture');
+  await evaluate(`document.querySelector('.cdv-entry-btn[data-testid="codrive-entry"]').click()`);
+  await evaluate(`window.__ui.showTab('sess-ui')`);
+  await evaluate(`document.querySelector('[data-testid="tab-progress"]').click()`);
+  await waitFor('the native progress tab explains its empty state', () => evaluate(`!!document.querySelector('[data-testid="progress-card"][data-plan-status="none"] [data-testid="progress-empty"]') && T.text().includes('只有你能在这里核对通过')`));
+  let progressOut = await tool('codrive_progress', { action: 'plan', title: '发布 v0.22.0 进度面板', steps: [{ id: 'impl', title: '实现任务进度视图' }, { id: 'check', title: '回归浏览器验收' }] }, 'sess-ui');
+  assert.match(progressOut, /已建立任务进度/);
+  progressOut = await tool('codrive_progress', { action: 'start', stepId: 'impl' }, 'sess-ui');
+  assert.match(progressOut, /进行中/);
+  progressOut = await tool('codrive_progress', { action: 'complete', stepId: 'impl', evidence: 'npm test 实际输出 93 项通过；UI smoke 进行中' }, 'sess-ui');
+  assert.match(progressOut, /已.*标为待核对|标为待核对/);
+  progressOut = await tool('codrive_progress', { action: 'update', stepId: 'check', status: 'blocked', blockedReason: '等待真实浏览器回归结果' }, 'sess-ui');
+  assert.match(progressOut, /阻塞/);
+  await evaluate(`window.dispatchEvent(new Event('focus'))`);
+  await waitFor('progress tab shows self-reported completion and blocked reason without calling it verified', async () => {
+    const s = await apiState();
+    return s.progress.steps[0].status === 'needs_review' && s.progress.steps[1].status === 'blocked'
+      && await evaluate(`(() => {
+        const p = document.querySelector('[data-testid="progress-card"]');
+        const a = document.querySelector('[data-testid="progress-step-impl"]');
+        const b = document.querySelector('[data-testid="progress-step-check"]');
+        const badge = document.querySelector('[data-testid="tab-progress-count"]');
+        const entry = document.querySelector('[data-testid="codrive-entry"]');
+        return !!p && p.dataset.planStatus === 'active' && p.textContent.includes('发布 v0.22.0 进度面板')
+          && document.querySelector('[data-testid="progress-count-needs_review"]').textContent === '待核对 1'
+          && document.querySelector('[data-testid="progress-count-blocked"]').textContent === '阻塞 1'
+          && a.dataset.status === 'needs_review' && document.querySelector('[data-testid="progress-evidence-impl"]').textContent.includes('npm test 实际输出 93 项通过')
+          && b.dataset.status === 'blocked' && document.querySelector('[data-testid="progress-blocked-check"]').textContent.includes('等待真实浏览器回归结果')
+          && badge.textContent === '1' && entry.dataset.progressReviewCount === '1' && !!document.querySelector('[data-testid="progress-verify-impl"]') && !!document.querySelector('[data-testid="progress-reopen-impl"]');
+      })()`);
+  });
+  // Clicking the launcher badge jumps to the tab others would miss. At this
+  // point there are no pending input reviews, so progress owns that attention.
+  await evaluate(`document.querySelector('[data-testid="tab-design"]').click()`);
+  await waitFor('attention click leaves the selected tab for the test setup', () => evaluate(`document.querySelector('[data-testid="tab-design"]').getAttribute('aria-selected') === 'true'`));
+  await evaluate(`document.querySelector('.cdv-entry-btn[data-testid="codrive-entry"]').click()`);
+  await waitFor('the entry attention badge opens the task-progress tab when a step awaits user review', () => evaluate(`document.querySelector('[data-testid="tab-progress"]').getAttribute('aria-selected') === 'true' && !!document.querySelector('[data-testid="progress-step-impl"]')`));
+  const progressUiNote = '我实际看了测试输出，确认通过。';
+  await evaluate(`T.set(document.querySelector('[data-testid="progress-note-impl"]'), ${JSON.stringify(progressUiNote)})`);
+  await evaluate(`document.querySelector('[data-testid="progress-verify-impl"]').click()`);
+  await waitFor('only the sidebar verify click turns the step verified and keeps the human note', async () => {
+    const s = await apiState();
+    const step = s.progress.steps.find((item) => item.id === 'impl');
+    return step.status === 'verified' && step.verifiedBy.role === 'human' && step.verificationNote === progressUiNote
+      && step.evidence.includes('npm test') && await evaluate(`(() => {
+        const a = document.querySelector('[data-testid="progress-step-impl"]');
+        return !!a && a.dataset.status === 'verified' && !!document.querySelector('[data-testid="progress-verification-impl"]')
+          && document.querySelector('[data-testid="progress-verification-impl"]').textContent.includes(${JSON.stringify(progressUiNote)})
+          && !document.querySelector('[data-testid="progress-verify-impl"]') && !document.querySelector('[data-testid="tab-progress-count"]');
+      })()`);
+  });
+  await evaluate(`document.querySelector('[data-testid="progress-reopen-impl"]').click()`);
+  await waitFor('only the sidebar reopen click returns a verified step to work and removes its evidence', async () => {
+    const s = await apiState();
+    const step = s.progress.steps.find((item) => item.id === 'impl');
+    return step.status === 'in_progress' && !step.evidence && !step.verifiedAt && !step.verifiedBy
+      && await evaluate(`document.querySelector('[data-testid="progress-step-impl"]').dataset.status === 'in_progress' && !document.querySelector('[data-testid="progress-evidence-impl"]') && !document.querySelector('[data-testid="progress-verification-impl"]') && !!document.querySelector('[data-testid="progress-reopen-check"]') === false`);
+  });
+  progressOut = await tool('codrive_progress', { action: 'complete', stepId: 'impl', evidence: '退回重开后重新运行 npm test：93 项通过' }, 'sess-ui');
+  assert.match(progressOut, /标为待核对/);
+  await evaluate(`window.dispatchEvent(new Event('focus'))`);
+  await waitFor('reopened work can be reported again and is back in the human review queue', async () => {
+    const s = await apiState();
+    const step = s.progress.steps.find((item) => item.id === 'impl');
+    return step.status === 'needs_review' && step.evidence.includes('退回重开后重新运行')
+      && await evaluate(`document.querySelector('[data-testid="progress-step-impl"]').dataset.status === 'needs_review' && document.querySelector('[data-testid="tab-progress-count"]').textContent === '1'`);
+  });
+
+  // v0.22 retry regression: a stale sidebar survives a failed refresh and its
+  // button both spins and recovers; a first-load failure keeps a clickable
+  // launcher instead of leaving the old "retry" text with no handler.
+  stateUnavailable = true;
+  await evaluate(`window.dispatchEvent(new Event('focus'))`);
+  await waitFor('failed sidebar refresh keeps the last view and offers a retry button', () => evaluate(`(() => { const b = document.querySelector('[data-testid="sidebar-retry"]'); return !!b && b.dataset.retrying === 'false' && !b.disabled && !!document.querySelector('[data-testid="progress-card"]') && b.closest('[role="alert"]').textContent.includes('模拟断线：共驾台暂时无法读取'); })()`));
+  stateDelayMs = 450;
+  const attemptsBeforeSidebarRetry = stateRequests;
+  await evaluate(`document.querySelector('[data-testid="sidebar-retry"]').click()`);
+  await waitFor('sidebar retry visibly enters its busy state while the request is pending', () => evaluate(`(() => { const b = document.querySelector('[data-testid="sidebar-retry"]'); return !!b && b.dataset.retrying === 'true' && b.disabled && b.textContent === '正在重试…'; })()`));
+  await waitFor('a failed manual sidebar retry settles back to an actionable button with the error still visible', async () => stateRequests > attemptsBeforeSidebarRetry && await evaluate(`(() => { const b = document.querySelector('[data-testid="sidebar-retry"]'); return !!b && b.dataset.retrying === 'false' && !b.disabled && b.textContent === '重试' && b.closest('[role="alert"]').textContent.includes('模拟断线：共驾台暂时无法读取'); })()`));
+  stateUnavailable = false;
+  stateDelayMs = 450;
+  const attemptsBeforeSidebarRecovery = stateRequests;
+  await evaluate(`document.querySelector('[data-testid="sidebar-retry"]').click()`);
+  await waitFor('sidebar retry again becomes disabled while reconnecting', () => evaluate(`(() => { const b = document.querySelector('[data-testid="sidebar-retry"]'); return !!b && b.dataset.retrying === 'true' && b.disabled; })()`));
+  await waitFor('successful sidebar retry clears the error and restores live updates', async () => {
+    return stateRequests > attemptsBeforeSidebarRecovery && await evaluate(`!document.querySelector('[data-testid="sidebar-retry"]') && !document.querySelector('[data-testid="codrive-entry-error"]') && !!document.querySelector('[data-testid="progress-step-impl"][data-status="needs_review"]')`);
+  });
+  stateDelayMs = 0;
+
+  // Reload while the endpoint is down: this is the scenario that previously
+  // removed the composer launcher entirely. The entry retry must stay mounted.
+  stateUnavailable = true;
+  await cdp('Page.reload', { ignoreCache: true });
+  await waitFor('initial state failure still renders an actionable composer retry entry', () => evaluate(`window.__uiReady === true && (() => { const e = document.querySelector('[data-testid="codrive-entry-error"]'); const b = document.querySelector('[data-testid="codrive-entry-retry"]'); return !!e && e.dataset.state === 'error' && !!b && b.dataset.retrying === 'false' && !b.disabled && b.textContent.includes('共驾台 · 重试'); })()`), 20_000);
+  stateDelayMs = 450;
+  const attemptsBeforeEntryRetry = stateRequests;
+  await evaluate(`document.querySelector('[data-testid="codrive-entry-retry"]').click()`);
+  await waitFor('entry retry shows pending feedback while the failed request is in flight', () => evaluate(`(() => { const b = document.querySelector('[data-testid="codrive-entry-retry"]'); return !!b && b.dataset.retrying === 'true' && b.disabled && b.textContent === '正在重试…'; })()`));
+  await waitFor('a failed entry retry returns to its retry label and does not get stuck', () => evaluate(`(() => { const b = document.querySelector('[data-testid="codrive-entry-retry"]'); return !!b && b.dataset.retrying === 'false' && !b.disabled && b.textContent.includes('共驾台 · 重试') && !!document.querySelector('[data-testid="codrive-entry-error"]'); })()`));
+  assert.ok(stateRequests > attemptsBeforeEntryRetry, 'entry retry issued a new state request after the failed one');
+  stateUnavailable = false;
+  stateDelayMs = 450;
+  const attemptsBeforeEntryRecovery = stateRequests;
+  await evaluate(`document.querySelector('[data-testid="codrive-entry-retry"]').click()`);
+  await waitFor('entry retry pending state is observable before success', () => evaluate(`(() => { const b = document.querySelector('[data-testid="codrive-entry-retry"]'); return !!b && b.dataset.retrying === 'true' && b.disabled; })()`));
+  await waitFor('successful entry retry replaces the error with the live collaboration entry', async () => stateRequests > attemptsBeforeEntryRecovery && await evaluate(`!document.querySelector('[data-testid="codrive-entry-error"]') && !!document.querySelector('[data-testid="codrive-entry"]') && document.querySelector('[data-testid="codrive-entry"]').dataset.progressReviewCount === '1'`));
+  await evaluate(`window.__ui.showTab('sess-ui')`);
+  await waitFor('the reloaded sidebar reconnects and still shows the pending progress step', () => evaluate(`!document.querySelector('[data-testid="sidebar-retry"]') && !!document.querySelector('[data-testid="progress-step-impl"][data-status="needs_review"]')`));
+  stateDelayMs = 0;
+
+  console.log(`UI smoke OK v0.22: task-progress tab with human-only verify/reopen, evidence/blocker display, attention badge routing; failed sidebar refresh and initial-load entry both show actionable retry busy/settle/recovery states; plus v0.21 model input review (explicit sign-off before any proposed wording change sends, per-hunk accept/ignore with human trace, dictionary protection, ambiguity choice separate from sign-off, low-confidence hold and fail-safe fallback); update reminder on both sidebar and settings, shared forced-check refresh, persisted auto-check interval choices and live reschedule; stable adaptive polling and persisted active tab; composer + sidebar quick pause/resume; fresh-session guidance; consistent policy colours; native settings with bounded persisted recent-activity count; on-demand clearly labelled machine translation preserving original; keyboard/toggle folding without data loss; real folder detection plus reversible override warning; semantic colour hierarchy; native-composer draft sync; native right-sidebar page; unique-main identity and explicit takeover; read-only sibling UI; untruncated raw words only to main; living design versions/tombstones/restore; scoped worker; checkpoint; quiet self-report vs main-verified acceptance; stale acceptance; persistent revocable policy; cross-workspace isolation.`);
   console.log(`Final fixture v${st.version}: raw words=${(await apiState()).journal.rawCount}, design versions=${st.design.versions.length}, lanes=${st.lanes.length}, policy=${st.policy.mode}; ${prompts.length} prompts queued to main only.`);
 } catch (error) {
   console.error('UI smoke FAILED:', error.stack || error);
