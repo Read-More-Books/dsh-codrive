@@ -1033,7 +1033,7 @@ function fakeModel(h, replies) {
   return () => index;
 }
 
-test('intake_prepare + intake_record: confident typo correction is applied and its notice is recorded, not a protected human edit', async () => {
+test('intake_prepare + intake_record: an ordinary typo is auto-adopted, audited as system, and never a human edit', async () => {
   const h = harness();
   const raw = '请把这段文字的在检查一下，然后总结。';
   const corrected = '请把这段文字再检查一下，然后总结。';
@@ -1054,110 +1054,120 @@ test('intake_prepare + intake_record: confident typo correction is applied and i
   assert.equal(res.json.state.inputReviews.length, 1);
   assert.equal(res.json.state.goal, null, 'preflight only: nothing has been recorded or changed yet');
 
-  res = await post(route, 'intake_record', { sessionId: 'sess-a', raw, corrected, reviewId: res.json.review.id });
+  res = await post(route, 'intake_record', { sessionId: 'sess-a', raw, corrected, reviewId: res.json.review.id, autoApplied: true });
   assert.equal(res.status, 200);
   assert.equal(res.json.state.goal, null, 'an ordinary preflight send does not silently set the shared goal');
   assert.equal(res.json.state.inputReviews[0].status, 'applied');
   assert.equal(res.json.state.inputReviews[0].appliedText, corrected);
+  assert.equal(res.json.state.inputReviews[0].signoff.status, 'auto');
+  assert.equal(res.json.state.inputReviews[0].signoff.by.role, 'system');
+  assert.equal(res.json.state.inputReviews[0].signoff.by.name, '共驾台 · 自动采用');
+  assert.equal(res.json.state.inputReviews[0].signoffHistory.at(-1).action, 'auto_applied');
+  assert.equal(res.json.state.inputReviews[0].signoffHistory.at(-1).corrections[0].decision, 'accepted');
   assert.equal(res.json.state.entries.some((e) => /的在检查/.test(e.text)), false);
 });
 
-test('intake_prepare: low confidence holds without submitting; medium-confidence ambiguity continues then asks for a decision in the sidebar', async () => {
+test('intake_prepare: ordinary low-confidence wording continues and is auto-adopted; only a concrete plan conflict waits for a human', async () => {
   const h = harness();
-  const raw1 = '把这个改一下';
+  const raw1 = '帮我把标题的在改一次';
+  const corrected1 = '帮我把标题再改一次';
   const low = JSON.stringify({
-    corrected: raw1, corrections: [], confidence: 'low', needsChoice: true, summary: '无法判断指代',
-    ambiguity: { question: '要改哪一个？', detail: '缺少上下文', options: [{ label: '标题', description: '改标题' }, { label: '按钮颜色', description: '改配色' }], recommended: null },
+    corrected: corrected1, corrections: [{ from: '在改', to: '再改', kind: '在/再', reason: '表示再一次用再' }], confidence: 'low', needsChoice: true, summary: '可能是「再改一次」',
+    ambiguity: { question: '是指再改一次吗？', detail: '没有别的执行计划', options: [{ label: '再改一次', description: '重复修改标题' }, { label: '正在改', description: '描述正在修改' }], recommended: null },
   });
   const raw2 = '帮我把设置里那个改一下看看效果';
   const corrected2 = '帮我把设置里的主标题改一下，看看效果。';
-  const medium = JSON.stringify({
-    corrected: corrected2, corrections: [{ from: '那个', to: '主标题' }], confidence: 'medium', needsChoice: false, summary: '按主标题理解，仍有歧义',
-    ambiguity: { question: '标题指主标题还是按钮文字？', detail: '两者都会改界面但方向不同', options: [{ label: '主标题', description: '' }, { label: '按钮文字', description: '' }], recommended: 0 },
+  const conflict = JSON.stringify({
+    corrected: corrected2, corrections: [{ from: '那个', to: '主标题' }], confidence: 'medium', needsChoice: true, summary: '两种读法真的会改不同地方',
+    ambiguity: { question: '你指的是主标题，还是按钮文字？', detail: '选择不同会影响改哪一处及验收方式', planDifference: '一种会改页面主标题并更新标题测试，另一种会改按钮文案并更新交互测试。', options: [{ label: '主标题', description: '修改页面顶部主标题及标题测试' }, { label: '按钮文字', description: '修改按钮标签及点击后的文案' }], recommended: 0, planImpact: true },
   });
-  fakeModel(h, [low, medium]);
+  fakeModel(h, [low, conflict]);
   const route = h.routes[0];
   let res = await post(route, 'intake_prepare', { sessionId: 'sess-a', raw: raw1 });
   assert.equal(res.status, 200);
-  assert.equal(res.json.needsChoice, true);
-  assert.equal(res.json.review.status, 'needs_choice');
-  assert.equal(res.json.review.corrected, raw1);
-  assert.equal(res.json.state.inputReviews.length, 1);
+  assert.equal(res.json.needsChoice, false, 'low confidence and a model needsChoice flag do not block ordinary wording');
+  assert.equal(res.json.corrected, corrected1);
+  assert.equal(res.json.review.status, 'notice');
+  assert.equal(res.json.review.ambiguity, null);
+
+  res = await post(route, 'intake_record', { sessionId: 'sess-a', raw: raw1, corrected: corrected1, reviewId: res.json.review.id, autoApplied: true });
+  assert.equal(res.status, 200);
+  const auto = res.json.state.inputReviews.find((r) => r.raw === raw1);
+  assert.equal(auto.status, 'applied');
+  assert.equal(auto.signoff.status, 'auto');
+  assert.equal(auto.signoff.by.role, 'system');
+  const utterancesBefore = res.json.state.utterances.length;
 
   res = await post(route, 'intake_prepare', { sessionId: 'sess-a', raw: raw2 });
   assert.equal(res.status, 200);
-  assert.equal(res.json.needsChoice, false);
-  assert.equal(res.json.corrected, corrected2);
-  assert.equal(res.json.review.status, 'notice');
-  assert.equal(res.json.review.ambiguity.options.length, 2);
-  const previous = res.json.state.inputReviews.find((r) => r.raw === raw1);
-  assert.equal(previous.status, 'superseded', 'a new attempt retires an unanswered old prompt');
+  assert.equal(res.json.needsChoice, true);
+  assert.equal(res.json.review.status, 'needs_choice');
+  assert.equal(res.json.review.ambiguity.planImpact, true);
+  assert.match(res.json.review.ambiguity.planDifference, /主标题/);
+  assert.equal(res.json.review.ambiguity.recommended, 0);
+  assert.equal(res.json.state.inputReviews.find((r) => r.id === auto.id).status, 'applied', 'a new input never erases the auto-adoption audit trail');
+  const conflictId = res.json.review.id;
 
-  res = await post(route, 'intake_record', { sessionId: 'sess-a', raw: raw2, corrected: corrected2, reviewId: res.json.review.id });
+  res = await post(route, 'intake_record', { sessionId: 'sess-a', raw: raw2, corrected: corrected2, reviewId: conflictId, autoApplied: true });
+  assert.equal(res.status, 400);
+  assert.equal(res.json.code, 'REVIEW_NEEDS_CONFIRMATION');
+  res = await post(route, 'state', { sessionId: 'sess-a' });
+  assert.equal(res.json.state.utterances.length, utterancesBefore, 'a blocked automatic adoption must not journal the message');
+  assert.equal(res.json.state.inputReviews.find((r) => r.id === conflictId).status, 'needs_choice');
+
+  res = await post(route, 'intake_record', { sessionId: 'sess-a', raw: raw2, corrected: corrected2, reviewId: conflictId });
   assert.equal(res.status, 200);
-  const applied = res.json.state.inputReviews.find((r) => r.id === res.json.state.inputReviews[0].id);
-  assert.equal(applied.status, 'applied');
-  assert.equal(applied.corrected, corrected2);
-  assert.equal(applied.ambiguity.question, '标题指主标题还是按钮文字？');
-  assert.equal(h.deliveries.length, 0, 'the submitted message is preserved with its ambiguity notice; no extra routing message is injected');
-
-  res = await post(route, 'intake_review_decide', { sessionId: 'sess-a', id: applied.id, option: 1 });
+  let applied = res.json.state.inputReviews.find((r) => r.id === conflictId);
+  assert.equal(applied.signoff.status, 'signed');
+  assert.equal(applied.signoff.by.role, 'human');
+  res = await post(route, 'intake_review_decide', { sessionId: 'sess-a', id: conflictId, option: 1 });
   assert.equal(res.status, 200);
   assert.equal(res.json.delivered, true);
-  const decided = res.json.state.inputReviews.find((r) => r.id === applied.id);
-  assert.equal(decided.status, 'resolved');
-  assert.equal(decided.decision.label, '按钮文字');
+  applied = res.json.state.inputReviews.find((r) => r.id === conflictId);
+  assert.equal(applied.decision.label, '按钮文字');
   assert.match(JSON.stringify(h.deliveries), /按钮文字/);
 });
 
-test('intake_review_signoff closes a resolved legacy review without resending its message', async () => {
+test('intake_review: a plan conflict cannot be auto-adopted or signed before sending; a human-chosen sign-off preserves the decision', async () => {
   const h = harness();
   const route = h.routes[0];
   const raw = '把那个按钮改亮一点';
   const corrected = '把那个主按钮改亮一点';
   fakeModel(h, [JSON.stringify({
     corrected, corrections: [{ from: '按钮', to: '主按钮', kind: '指代', reason: '补充指代' }],
-    ambiguity: { question: '指哪个按钮？', detail: '两种按钮位置不同', options: [{ label: '主按钮' }, { label: '次按钮' }], recommended: 0 },
-    confidence: 'medium', needsChoice: false, summary: '仍待确认哪个按钮',
+    ambiguity: {
+      question: '指哪个按钮？', detail: '两种按钮位置不同', planDifference: '一种改主按钮样式，另一种改次按钮样式，受影响文件不同。',
+      options: [{ label: '主按钮', description: '修改主按钮样式' }, { label: '次按钮', description: '修改次按钮样式' }], recommended: 0, planImpact: true,
+    },
+    confidence: 'medium', needsChoice: true, summary: '两种改法影响不同文件',
   })]);
   let res = await post(route, 'intake_prepare', { sessionId: 'sess-a', raw });
   assert.equal(res.status, 200);
   const id = res.json.review.id;
-  assert.equal(res.json.review.status, 'notice');
+  assert.equal(res.json.needsChoice, true);
+  assert.equal(res.json.review.status, 'needs_choice');
   assert.equal(res.json.review.signoff.status, 'pending');
-  // Simulate a legacy record left `resolved` by the old one-click clarification
-  // path: the user has not signed, and the original may already have been sent
-  // through the native composer.
-  res = await post(route, 'intake_review_decide', { sessionId: 'sess-a', id, option: 1 });
-  assert.equal(res.status, 200);
-  assert.equal(res.json.delivered, true);
-  const before = res.json.state.inputReviews.find((r) => r.id === id);
-  assert.equal(before.status, 'resolved');
-  assert.equal(before.signoff.status, 'pending');
-  const deliveriesBefore = h.deliveries.length;
-  const utterancesBefore = JSON.stringify(res.json.state.utterances);
   res = await post(route, 'intake_review_signoff', { sessionId: 'sess-a', id });
+  assert.equal(res.status, 400);
+  assert.match(res.json.error || JSON.stringify(res.json), /未发送|仅签收/);
+  res = await post(route, 'intake_record', { sessionId: 'sess-a', raw, corrected, reviewId: id });
   assert.equal(res.status, 200);
-  assert.equal(res.json.resent, false);
-  const signed = res.json.state.inputReviews.find((r) => r.id === id);
+  let signed = res.json.state.inputReviews.find((r) => r.id === id);
   assert.equal(signed.status, 'applied');
   assert.equal(signed.signoff.status, 'signed');
   assert.equal(signed.signoff.choice, 'corrected');
   assert.equal(signed.signoff.text, corrected);
   assert.equal(signed.signoff.by.role, 'human');
-  assert.equal(signed.decision.label, '次按钮', 'the recorded interpretation choice survives the acknowledgement');
-  assert.equal(h.deliveries.length, deliveriesBefore, 'acknowledging does not send another clarification');
-  assert.equal(JSON.stringify(res.json.state.utterances), utterancesBefore, 'acknowledging does not add another human utterance');
-
-  const other = harness();
-  fakeModel(other, [JSON.stringify({
-    corrected: raw, corrections: [], ambiguity: { question: '指哪个？', detail: '', options: [{ label: '主按钮' }, { label: '次按钮' }], recommended: null },
-    confidence: 'low', needsChoice: true, summary: '待选择',
-  })]);
-  res = await post(other.routes[0], 'intake_prepare', { sessionId: 'sess-a', raw });
-  res = await post(other.routes[0], 'intake_review_signoff', { sessionId: 'sess-a', id: res.json.review.id });
-  assert.equal(res.status, 400);
-  assert.match(res.json.error || JSON.stringify(res.json), /未发送|仅签收/);
+  const deliveriesBefore = h.deliveries.length;
+  res = await post(route, 'intake_review_decide', { sessionId: 'sess-a', id, option: 1 });
+  assert.equal(res.status, 200);
+  assert.equal(res.json.delivered, true);
+  const decided = res.json.state.inputReviews.find((r) => r.id === id);
+  assert.equal(decided.status, 'resolved');
+  assert.equal(decided.decision.label, '次按钮');
+  assert.equal(decided.signoff.status, 'signed');
+  assert.equal(h.deliveries.length, deliveriesBefore + 1, 'only the human-chosen interpretation is sent as clarification');
+  assert.match(JSON.stringify(h.deliveries), /次按钮/);
 });
 
 test('intake_review_withdraw retracts only the unsigned proposal and never reverses a human decision', async () => {

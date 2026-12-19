@@ -1039,6 +1039,7 @@ async function rpc(ctx, prefs, store, journal, method, body, onUpdateIntervalCha
             corrected: review.corrected,
             corrections: review.corrections,
             ambiguity: review.ambiguity,
+            planImpact: review.ambiguity?.planImpact === true,
             confidence: review.confidence,
             needsChoice: review.needsChoice,
             modelError: review.error || null,
@@ -1065,15 +1066,17 @@ async function rpc(ctx, prefs, store, journal, method, body, onUpdateIntervalCha
         ...persisted(),
         review: stored,
         corrected: stored.corrected,
-        needsChoice: stored.needsChoice === true,
+        needsChoice: stored.needsChoice === true && stored.ambiguity?.planImpact === true,
+        planImpact: stored.ambiguity?.planImpact === true,
         intake: {
           ...parsed,
           raw: original,
           corrected: stored.corrected,
           corrections: stored.corrections,
           ambiguity: stored.ambiguity,
+          planImpact: stored.ambiguity?.planImpact === true,
           confidence: stored.confidence,
-          needsChoice: stored.needsChoice === true,
+          needsChoice: stored.needsChoice === true && stored.ambiguity?.planImpact === true,
           modelError: stored.error || null,
         },
       };
@@ -1137,6 +1140,12 @@ async function rpc(ctx, prefs, store, journal, method, body, onUpdateIntervalCha
       const original = body.raw.trim();
       const requestedCorrection = typeof body.corrected === 'string' ? body.corrected.trim() : '';
       const corrected = requestedCorrection && requestedCorrection.length <= LIMITS.utterance ? requestedCorrection : original;
+      const reviewId = typeof body.reviewId === 'string' ? body.reviewId.trim() : '';
+      const existingReview = reviews && reviewId ? reviews.get(workspace, reviewId) : null;
+      const autoApplied = body.autoApplied === true;
+      if (existingReview && autoApplied && (existingReview.needsChoice === true || existingReview.ambiguity?.planImpact === true)) {
+        throw new CoDriveError('REVIEW_NEEDS_CONFIRMATION', '这条消息存在会改变计划的歧义，不能按自动校订采用；请先确认理解');
+      }
       const parsed = analyzeRequest(corrected);
       const goal = typeof body.goal === 'string' ? body.goal.trim() : parsed.goal;
       if (goal.length > LIMITS.goal) throw new CoDriveError('INVALID_FIELD', '目标过长');
@@ -1156,7 +1165,6 @@ async function rpc(ctx, prefs, store, journal, method, body, onUpdateIntervalCha
       // parser draft overwrite a goal the human already owns.
       const confirmed = body.confirmed === true;
       const { utterance } = journal.addUtterance(workspace, original, { role: 'human', name: '用户', sessionId: body.sessionId });
-      const reviewId = typeof body.reviewId === 'string' ? body.reviewId.trim() : '';
       // Evidence follows the content, even when the human later adopts a
       // parser draft: origin stays parser, while confirmation becomes human.
       const provenance = {
@@ -1180,9 +1188,9 @@ async function rpc(ctx, prefs, store, journal, method, body, onUpdateIntervalCha
         for (const text of tasks) store.addEntry(workspace, 'note', `请求任务：${text}`, autoParseRationale(utterance.id), REQUEST_PARSER, autoMeta);
       }
       try { store.addUtterance(workspace, original, { role: 'human', name: '用户', sessionId: body.sessionId }); } catch (error) { logWarn(ctx, '[codrive] mirror utterance:', errText(error)); }
-      if (reviews && typeof body.reviewId === 'string' && body.reviewId) {
-        const existing = reviews.get(workspace, body.reviewId);
-        if (existing) reviews.sign(workspace, body.reviewId, { text: corrected, rawBy: HUMAN });
+      if (existingReview) {
+        if (autoApplied) reviews.adopt(workspace, reviewId, { text: corrected });
+        else reviews.sign(workspace, reviewId, { text: corrected, rawBy: HUMAN });
       }
       return {
         ...persisted(),

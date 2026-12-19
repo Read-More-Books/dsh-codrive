@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync } from 'node:fs';
+import { mkdtempSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -12,7 +12,7 @@ import {
   requestInputReview,
 } from '../lib/input-review.js';
 
-test('input review: parses fenced model JSON and separates auto-correction from ambiguity', () => {
+test('input review: ordinary corrections pass automatically; non-plan ambiguity does not interrupt', () => {
   const raw = '帮我把配置的在改一下，再等等用中文注释';
   const reply = '```json\n' + JSON.stringify({
     corrected: '帮我把配置的再改一下，在代码里用中文注释',
@@ -33,23 +33,42 @@ test('input review: parses fenced model JSON and separates auto-correction from 
   const review = normalizeInputReview(raw, reply);
   assert.equal(review.corrected, '帮我把配置的再改一下，在代码里用中文注释');
   assert.equal(review.corrections.length, 2);
-  assert.equal(review.ambiguity.recommended, 0);
-  assert.equal(review.ambiguity.options.length, 2);
+  assert.equal(review.ambiguity, null, 'without a concrete plan difference the model may not stop the user');
   assert.equal(review.confidence, 'medium');
   assert.equal(review.needsChoice, false);
   assert.equal(review.status, 'notice');
   assert.equal(review.raw, raw);
+  assert.equal(review.reviewVersion, 2);
 });
 
-test('input review: low confidence asks the user instead of guessing; clean text stays quiet', () => {
+test('input review: low confidence and known wording options continue; only a concrete plan conflict asks', () => {
   const low = normalizeInputReview('把这个改一下', JSON.stringify({
     corrected: '把这个改一下', corrections: [], ambiguity: {
       question: '要改“这个”指的哪一项？', detail: '指代不清', options: ['标题', '颜色'], recommended: null,
     }, confidence: 'low', needsChoice: true, summary: '无法判断指代',
   }));
-  assert.equal(low.needsChoice, true);
-  assert.equal(low.status, 'needs_choice');
-  assert.equal(low.ambiguity.recommended, null);
+  assert.equal(low.needsChoice, false, 'an unconfirmed model flag cannot block a message');
+  assert.equal(low.status, 'clean');
+  assert.equal(low.ambiguity, null);
+  const conflict = normalizeInputReview('把发布分支的那个开关关掉', JSON.stringify({
+    corrected: '把发布分支的那个开关关掉', corrections: [], confidence: 'high', needsChoice: true, summary: '两种理解会改不同开关',
+    ambiguity: {
+      question: '你说的是哪个开关？', detail: '会暂停不同环境', planDifference: '一种会暂停发布流水线，另一种只关闭功能预览。',
+      options: [{ label: '暂停发布流水线', description: '下一次发布需要人工恢复' }, { label: '关闭功能预览', description: '发布继续，只隐藏新功能' }],
+      recommended: 0, planImpact: true,
+    },
+  }));
+  assert.equal(conflict.needsChoice, true);
+  assert.equal(conflict.status, 'needs_choice');
+  assert.equal(conflict.ambiguity.planImpact, true);
+  assert.match(conflict.ambiguity.planDifference, /发布流水线/);
+  assert.equal(conflict.ambiguity.recommended, 0);
+  const noConsequence = normalizeInputReview('把那个开关关掉', JSON.stringify({
+    corrected: '把那个开关关掉', corrections: [], confidence: 'low', needsChoice: true, summary: '待确认',
+    ambiguity: { question: '哪一个？', detail: '缺少主语', options: ['功能预览', '通知开关'], recommended: null, planImpact: true },
+  }));
+  assert.equal(noConsequence.needsChoice, false, 'planImpact without two concrete outcomes is not a reason to block');
+  assert.equal(noConsequence.ambiguity, null);
   const clean = normalizeInputReview('你好', JSON.stringify({ corrected: '你好', corrections: [], ambiguity: null, confidence: 'high', needsChoice: false, summary: '无需改动' }));
   assert.equal(clean.status, 'clean');
   assert.equal(clean.needsChoice, false);
@@ -117,24 +136,74 @@ test('input review: host LLM stream is consumed without leaking reasoning, error
   await assert.rejects(requestInputReview({ llm: failing, selection: { provider: 'p', model: 'm' }, raw: 'x' }), (error) => error.code === 'MODEL_FAILED' && /no key/.test(error.message));
 });
 
-test('input review ledger: workspace isolated, atomic, supersedes old informational tips', () => {
+test('input review ledger: auto adoption is audited, persists, and only unanswered plan conflicts are superseded', () => {
   const root = mkdtempSync(join(tmpdir(), 'codrive-input-review-'));
   const ledger = createInputReviews({ root, now: () => new Date('2026-12-18T12:00:00Z') });
   const a = { key: 'alpha', path: '/alpha' };
   const b = { key: 'beta', path: '/beta' };
   const first = ledger.add(a, { raw: 'a', corrected: 'a', corrections: [], ambiguity: null, needsChoice: false, status: 'notice' });
   assert.match(first.id, /^ir-/);
-  assert.equal(ledger.update(a, first.id, { status: 'applied' }).status, 'applied');
+  const auto = ledger.adopt(a, first.id, { text: 'a' });
+  assert.equal(auto.status, 'applied');
+  assert.equal(auto.signoff.status, 'auto');
+  assert.equal(auto.signoff.by.role, 'system');
+  assert.equal(auto.signoffHistory.at(-1).action, 'auto_applied');
+  assert.equal(auto.signoffHistory.at(-1).by.name, '共驾台 · 自动采用');
+  assert.equal(ledger.adopt(a, first.id, { text: 'a' }).signoff.at, auto.signoff.at, 'repeated adoption is idempotent');
+  assert.throws(() => ledger.adopt(a, first.id, { text: 'human-edited text' }), (e) => e.code === 'INVALID_FIELD');
   ledger.add(a, { raw: 'b', corrected: 'b', corrections: [], ambiguity: null, needsChoice: false, status: 'notice' });
-  assert.equal(ledger.get(a, first.id).status, 'superseded');
-  const ambiguous = ledger.add(a, { raw: 'c', corrected: 'c', corrections: [], ambiguity: { question: '?', options: [{ label: '一' }, { label: '二' }] }, needsChoice: false, status: 'notice' });
-  ledger.update(a, ambiguous.id, { status: 'applied' });
+  assert.equal(ledger.get(a, first.id).status, 'applied', 'ordinary new input never erases an automatic adoption trail');
+  const ambiguous = ledger.add(a, {
+    raw: 'c', corrected: 'c', corrections: [], needsChoice: true, status: 'needs_choice',
+    ambiguity: { question: '取消哪个任务？', planImpact: true, planDifference: '一个删除索引，另一个取消执行。', options: [{ label: '删除索引' }, { label: '取消执行' }], recommended: 0 },
+  });
+  assert.equal(ambiguous.status, 'needs_choice');
+  assert.throws(() => ledger.adopt(a, ambiguous.id, { text: 'c' }), (e) => e.code === 'REVIEW_NEEDS_CONFIRMATION');
   ledger.add(a, { raw: 'd', corrected: 'd', corrections: [], ambiguity: null, needsChoice: false, status: 'notice' });
-  assert.equal(ledger.get(a, ambiguous.id).status, 'applied', 'unresolved ambiguity is kept for the user');
+  assert.equal(ledger.get(a, ambiguous.id).status, 'superseded', 'a newer attempt retires an unanswered plan conflict');
   assert.equal(ledger.update(a, 'missing', { status: 'dismissed' }), null);
   assert.equal(ledger.list(a).length, 4);
   assert.equal(ledger.list(b).length, 0);
   assert.equal(createInputReviews({ root }).list(a).length, 4, 'survives reload');
+  assert.equal(ledger.get(a, first.id).signoff.status, 'auto', 'automatic signoff survives reload without becoming human');
+  const closed = ledger.dismiss(a, first.id, { name: '我' });
+  assert.equal(closed.status, 'dismissed');
+  assert.equal(closed.signoff.status, 'auto', 'hiding an audit notice never rewrites its automatic author into a human choice');
+  assert.equal(closed.signoffHistory.at(-1).action, 'dismissed_notice');
+});
+
+test('input review migration: old unsigned wording prompts retire; a genuinely human-signed applied record stays human', () => {
+  const root = mkdtempSync(join(tmpdir(), 'codrive-input-migrate-'));
+  const ws = { key: 'legacy', path: '/legacy' };
+  createInputReviews({ root }).add(ws, { raw: 'seed', corrected: 'seed', corrections: [], ambiguity: null, needsChoice: false, status: 'clean' });
+  const dir = join(root, 'input-reviews');
+  const file = join(dir, readdirSync(dir)[0]);
+  const old = {
+    schema: 1,
+    items: [
+      { id: 'ir-old-notice', raw: '旧错字', corrected: '旧错字', corrections: [], status: 'notice', signoff: { status: 'pending' }, signoffHistory: [] },
+      { id: 'ir-old-resolved', raw: '那个按钮', corrected: '那个按钮', corrections: [], status: 'resolved', decision: { label: '主按钮' }, signoff: { status: 'pending' }, signoffHistory: [] },
+      { id: 'ir-old-signed', raw: '请检查', corrected: '请检查', corrections: [], status: 'applied', appliedAt: '2026-12-18T12:00:00.000Z', appliedText: '请检查', signoffHistory: [] },
+    ],
+  };
+  writeFileSync(file, JSON.stringify(old), 'utf8');
+  const ledger = createInputReviews({ root });
+  const retired = ledger.get(ws, 'ir-old-notice');
+  assert.equal(retired.status, 'superseded');
+  assert.equal(retired.signoff.status, 'superseded');
+  assert.equal(retired.signoff.by.role, 'system');
+  assert.equal(retired.signoffHistory.at(-1).action, 'auto_retired');
+  assert.match(retired.signoffHistory.at(-1).reason, /普通校订现在直接自动应用/);
+  const resolved = ledger.get(ws, 'ir-old-resolved');
+  assert.equal(resolved.status, 'superseded', 'an old unsigned resolved prompt cannot reappear as a blocking confirmation');
+  assert.equal(resolved.signoff.status, 'superseded');
+  const signed = ledger.get(ws, 'ir-old-signed');
+  assert.equal(signed.status, 'applied');
+  assert.equal(signed.signoff.status, 'signed', 'legacy signed records are not downgraded or relabelled automatic');
+  assert.equal(signed.signoff.by, null, 'a legacy applied record with no recorded signer is not invented as a system auto-adoption');
+  assert.equal(signed.signoff.text, '请检查');
+  ledger.update(ws, 'ir-old-notice', {});
+  assert.equal(JSON.parse(readFileSync(file, 'utf8')).items[0].reviewVersion, 2);
 });
 
 test('input review: only accepted per-hunk edits are applied, and decisions cannot change after sign-off', () => {
@@ -217,7 +286,6 @@ test('input review: user dictionary deterministically protects terms from model 
   assert.match(prompt, /Ponytail/);
   assert.equal(review.corrected, '请把 Ponytail 和 Tailscale 配置好');
   assert.ok(review.corrections.length >= 1);
-  assert.equal(review.corrected, '请把 Ponytail 和 Tailscale 配置好');
   assert.ok(review.corrections.length < normalizeInputReview(raw, reply).corrections.length, 'protected-term hunks are removed, other hunks remain');
   const protectedAgain = protectReviewDictionary(raw, normalizeInputReview(raw, reply), ['Ponytail']);
   assert.equal(protectedAgain.corrected, '请把 Ponytail 和 Tailscale 配置好');

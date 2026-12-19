@@ -647,9 +647,9 @@ try {
   await waitFor('reset follows the real session folder again', async () => { const r = await rpc('settings', { sessionId: 'sess-ui' }); return r.json.settings.workspace.overridden === false && await evaluate(`!document.querySelector('[data-testid="codrive-settings"]') || !document.querySelector('[data-testid="codrive-settings"]').textContent.includes('已手动修改')`); });
   await evaluate(`window.__ui.unmountSettings()`);
 
-  // Native Enter preflights against the selected model. A clean result may
-  // use the original composer, but every proposed wording change or ambiguity
-  // stays an unsigned draft until the human accepts/ignores hunks and signs.
+  // Native Enter preflights against the selected model. v0.23 treats ordinary
+  // wording changes as automatic review; only a concrete plan-changing
+  // ambiguity stops Enter and asks the human to choose an interpretation.
   const modelQueue = [];
   const modelSystems = [];
   let modelCalls = 0;
@@ -663,9 +663,6 @@ try {
       modelCalls += 1;
       const next = modelQueue.shift();
       if (!next) throw new Error('unexpected model review call');
-      // A regression may hold the model reply behind a gate. The real provider
-      // is a network request, so the human can hit the native Send button
-      // before the review arrives.
       const reply = typeof next === 'string' ? next : next.reply;
       const gate = typeof next === 'string' ? null : next.gate;
       if (typeof reply !== 'string') throw new Error('model review fixture is missing reply text');
@@ -686,311 +683,352 @@ try {
   };
   const submittedTexts = async () => JSON.parse(await evaluate(`JSON.stringify(window.__ui.openedCalls.filter((x) => x.submitted === 'sess-ui').map((x) => x.text))`));
 
-  // High-confidence suggestions are NOT auto-applied. The raw words stay in
-  // the native composer; one correction can be ignored and re-accepted with
-  // its choices recorded, then the human explicitly signs the corrected draft.
-  const rawNative = '请把首页标题的名称在检查一下，这是原生输入框里的原话。';
-  const correctedNative = '请把首页标题的名称再检查一下，这是原生输入框里的原话。';
+  // v0.23 — ordinary wording fixes are reviewed and submitted by the plugin;
+  // only a concrete ambiguity that changes the execution plan may stop Enter.
+  const v23RawTypo = '帮我把设置页面的按钮文案改一下，保存按钮改成“保存设置”，顺便看看布局有没有要改的。';
+  const v23CorrectedTypo = '请帮我把设置页面的按钮文案改一下：把“保存”按钮改成“保存设置”，顺便看看布局有没有要改的。';
   modelQueue.push(JSON.stringify({
-    corrected: correctedNative, corrections: [{ from: '在检查', to: '再检查', kind: '在/再', reason: '表示重复检查用「再」' }],
-    ambiguity: null, confidence: 'high', needsChoice: false, summary: '把「在」改成「再」',
+    summary: '普通措辞和标点整理，执行计划不变。',
+    corrected: v23CorrectedTypo,
+    confidence: 'high', needsChoice: false, ambiguity: null,
+    corrections: [{ from: '帮我把', to: '请帮我把', kind: '礼貌措辞', reason: '更清楚礼貌，不改变操作。' }],
   }));
-  const beforeNative = await apiState();
-  const promptsBeforeNative = prompts.length;
-  const submitsBeforeNative = (await submittedTexts()).length;
-  const notCancelled = await pressNativeEnter(rawNative);
-  assert.equal(notCancelled, false, 'the plugin reserves Enter long enough to preflight the human input');
-  await waitFor('high-confidence correction is only a recommendation until explicitly signed', async () => {
+  const v23BeforeTypo = await apiState();
+  const v23CallsBefore = modelCalls;
+  const v23PromptsBefore = prompts.length;
+  const v23SubmitsBefore = (await submittedTexts()).length;
+  const v23Native = async () => evaluate(`window.__ui.nativeInputs.get('sess-ui').state`);
+  const v23PromptText = (request) => (Array.isArray(request?.content) ? request.content.map((part) => part.text || '').join('') : '');
+  assert.equal(await pressNativeEnter(v23RawTypo), false, 'plain typo: Enter stays with the native input handler');
+  await waitFor('v0.23 ordinary typo is submitted once without confirmation', async () => {
     const s = await apiState();
-    const r = s.inputReviews[0];
-    return s.journal.rawCount === beforeNative.journal.rawCount && prompts.length === promptsBeforeNative && modelCalls === 1
-      && r.status === 'notice' && r.corrected === correctedNative && r.signoff.status === 'pending' && r.corrections[0].decision === 'accepted'
-      && (await submittedTexts()).length === submitsBeforeNative
-      && await evaluate(`window.__ui.nativeInputs.get('sess-ui').state.draft === ${JSON.stringify(rawNative)} && (() => { const n = document.querySelector('[data-testid="input-review"]'); const t = n ? n.textContent : ''; return !!n && n.dataset.status === 'notice' && t.includes('待你签收') && n.querySelector('[data-testid="input-review-correction-0"] del').textContent === '在' && n.querySelector('[data-testid="input-review-correction-0"] ins').textContent === '再' && document.querySelector('[data-testid="input-review-signoff"]').dataset.status === 'pending' && !!document.querySelector('[data-testid="input-review-correction-0-ignored"]') && !!document.querySelector('[data-testid="input-review-send-corrected"]') && !!document.querySelector('[data-testid="input-review-send-original"]'); })()`);
+    const native = await v23Native();
+    const r = s.inputReviews.find((item) => item.raw === v23RawTypo);
+    const delivered = (await submittedTexts()).filter((text) => text.startsWith('请帮我把设置页面的按钮文案'));
+    return modelCalls === v23CallsBefore + 1 && prompts.length === v23PromptsBefore && delivered.length === 1
+      && native.draft === '' && r && r.status === 'applied' && r.signoff.status === 'auto'
+      && r.signoff.by.role === 'system' && r.appliedText === v23CorrectedTypo;
   });
-  assert.equal((await apiState()).utterances.at(-1).text === rawNative, false, 'an unsigned model proposal is not journaled as a sent human message');
-  // Ignore one suggestion: it reverts to raw, the decision is attributed and
-  // traced, and nothing is sent merely by pressing that control.
-  await evaluate(`document.querySelector('[data-testid="input-review-correction-0-ignored"]').click()`);
-  await waitFor('ignoring one correction restores the raw words and leaves the review unsigned', async () => {
+  {
     const s = await apiState();
-    const r = s.inputReviews[0];
-    return r.status === 'notice' && r.signoff.status === 'pending' && r.corrected === rawNative && r.corrections[0].decision === 'ignored'
-      && r.correctionTrail.length === 1 && r.correctionTrail[0].by.role === 'human' && r.correctionTrail[0].before === 'accepted' && r.correctionTrail[0].after === 'ignored'
-      && (await submittedTexts()).length === submitsBeforeNative
-      && await evaluate(`(() => { const n = document.querySelector('[data-testid="input-review"]'); return n.dataset.status === 'notice' && document.querySelector('[data-testid="input-review-correction-0"]').dataset.decision === 'ignored' && document.querySelector('[data-testid="input-review-correction-0-ignored"]').dataset.active === 'true' && document.querySelector('[data-testid="input-review-signoff"]').dataset.status === 'pending'; })()`);
-  });
-  await evaluate(`document.querySelector('[data-testid="input-review-correction-0-accepted"]').click()`);
-  await waitFor('re-accepting applies only the accepted span and appends another human-reviewed trace', async () => {
-    const s = await apiState();
-    const r = s.inputReviews[0];
-    return r.signoff.status === 'pending' && r.corrected === correctedNative && r.corrections[0].decision === 'accepted' && r.corrections[0].decidedBy === 'human'
-      && r.correctionTrail.length === 2 && r.correctionTrail[1].after === 'accepted'
-      && (await submittedTexts()).length === submitsBeforeNative
-      && await evaluate(`document.querySelector('[data-testid="input-review-correction-0"]').dataset.decision === 'accepted' && document.querySelector('[data-testid="input-review"]').dataset.status === 'notice'`);
-  });
-  // A common term is added through the review card. It is persisted as a
-  // workspace preference and supplied to subsequent model review prompts.
-  await evaluate(`T.set(document.querySelector('[data-testid="review-dictionary-input"]'), 'Ponytail')`);
-  await waitFor('review dictionary accepts a user term', () => evaluate(`!document.querySelector('[data-testid="review-dictionary-add"]').disabled`));
+    const r = s.inputReviews.find((item) => item.raw === v23RawTypo);
+    const native = await v23Native();
+    assert.equal(r.signoff.text, v23CorrectedTypo, 'auto adoption applies the reviewed correction');
+    assert.equal(r.signoff.by.name, '共驾台 · 自动采用');
+    assert.equal(r.corrections[0].decision, 'accepted');
+    assert.equal(r.signoffHistory.at(-1).action, 'auto_applied');
+    assert.equal(r.signoffHistory.at(-1).by.role, 'system');
+    assert.ok(!r.signoffHistory.some((event) => event.by && event.by.role === 'human'), 'auto adoption never fabricates a human confirmation');
+    assert.ok(native.draftRev >= 1, 'native submit used the ordinary draft revision');
+    assert.equal(s.utterances.filter((u) => u.text === v23RawTypo).length, 1, 'original wording remains in the ledger');
+    assert.equal((await submittedTexts()).filter((text) => text === v23CorrectedTypo).length, 1, 'corrected text reaches the host exactly once');
+    assert.equal((await submittedTexts()).filter((text) => text === v23RawTypo).length, 0, 'raw text is not submitted again');
+    assert.equal(modelCalls, v23CallsBefore + 1, 'no confirmation-triggered extra model call');
+    assert.equal(prompts.length, v23PromptsBefore, 'native submit does not fabricate an internal routing message');
+  }
+  await evaluate(`window.__ui.showTab('sess-ui')`);
+  await evaluate(`document.querySelector('[data-testid="tab-flow"]').click()`);
+  await evaluate(`window.dispatchEvent(new Event('focus'))`);
+  await waitFor('v0.23 Flow shows an auto-adopted audit record, not an approval request', async () => evaluate(`(() => {
+    const log = document.querySelector('[data-testid="input-review-auto-log"]');
+    const entry = document.querySelector('[data-testid="codrive-entry"]');
+    if (!log || !entry) return false;
+    const card = log.querySelector('[data-testid="input-review"]');
+    return log.textContent.includes('已自动处理 1 条输入')
+      && document.querySelector('[data-testid="review-dictionary"]')
+      && card && card.dataset.status === 'applied'
+      && card.textContent.includes('已自动采用 · 无需确认')
+      && card.textContent.includes('系统自动采用以下修改')
+      && card.textContent.includes('系统已自动采用')
+      && !log.querySelector('[data-testid="input-review-dismiss"]')
+      && !log.querySelector('[data-testid="input-review-send-corrected"]')
+      && !log.querySelector('[data-testid="input-review-conflict-alert"]')
+      && entry.dataset.inputReviewCount === '0'
+      && !document.querySelector('[data-testid="tab-flow-count"]')
+      && !document.querySelector('[data-testid="codrive-entry-conflict"]');
+  })()`));
+
+  // The existing dictionary lives in Flow now, not only inside a blocking review.
+  await waitFor('v0.23 dictionary input and add button are rendered in Flow', async () => evaluate(`(() => {
+    const input = document.querySelector('[data-testid="review-dictionary-input"]');
+    const button = document.querySelector('[data-testid="review-dictionary-add"]');
+    return !!input && !!button;
+  })()`));
+  await evaluate(`(() => {
+    const input = document.querySelector('[data-testid="review-dictionary-input"]');
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+    setter.call(input, 'Ponytail');
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  })()`);
+  await waitFor('v0.23 dictionary input accepted Ponytail', async () => evaluate(`(() => {
+    const input = document.querySelector('[data-testid="review-dictionary-input"]');
+    const button = document.querySelector('[data-testid="review-dictionary-add"]');
+    return !!input && !!button && input.value === 'Ponytail' && !button.disabled;
+  })()`));
   await evaluate(`document.querySelector('[data-testid="review-dictionary-add"]').click()`);
-  await waitFor('review dictionary saves and renders the added term without sending anything', async () => {
-    const r = await rpc('settings', { sessionId: 'sess-ui' });
-    return r.json.settings.userDictionary.includes('Ponytail') && (await submittedTexts()).length === submitsBeforeNative
-      && await evaluate(`!!document.querySelector('[data-testid="review-dictionary"]') && document.querySelector('[data-testid="review-dictionary"]').textContent.includes('Ponytail') && document.querySelector('[data-testid="review-dictionary-input"]').value === ''`);
-  });
-  // Explicit sign-off is the only thing that sends the corrected draft. The
-  // user's raw words stay intact in history; final text and signer are stored.
-  await evaluate(`document.querySelector('[data-testid="input-review-send-corrected"]').click()`);
-  await waitFor('explicit sign-off sends the corrected draft once and records user intent', async () => {
-    const s = await apiState();
-    const r = s.inputReviews[0];
-    const sign = r.signoff || {};
-    return s.journal.rawCount === beforeNative.journal.rawCount + 1 && prompts.length === promptsBeforeNative && modelCalls === 1
-      && s.utterances.at(-1).text === rawNative && r.status === 'applied' && r.corrected === correctedNative
-      && sign.status === 'signed' && sign.choice === 'corrected' && sign.text === correctedNative && sign.by && sign.by.role === 'human'
-      && r.signoffHistory.length === 1 && r.signoffHistory[0].action === 'signed' && r.signoffHistory[0].choice === 'corrected'
-      && (await submittedTexts()).length === submitsBeforeNative + 1 && (await submittedTexts()).at(-1) === correctedNative
-      && await evaluate(`window.__ui.nativeInputs.get('sess-ui').state.draft === '' && !document.querySelector('[data-testid="input-review"]') && document.querySelector('[data-testid="codrive-entry"]').dataset.inputReviewCount === '0' && !document.querySelector('[data-testid="tab-flow-count"]')`);
-  });
-  assert.equal((await apiState()).utterances.at(-1).text, rawNative, 'the raw human words remain intact in the journal');
-
-  // Even a confident model cannot rewrite a user-dictionary term. Once the
-  // protective filter removes that hunk there is no wording change left, so a
-  // clean original may take the normal native submit path and is signed as such.
-  const rawProtected = '请用 Ponytail 写一下总结。';
-  modelQueue.push(JSON.stringify({
-    corrected: '请用 Pony Tail 写一下总结。', corrections: [{ from: 'Ponytail', to: 'Pony Tail', kind: '术语', reason: '错误地拆分术语' }],
-    ambiguity: null, confidence: 'high', needsChoice: false, summary: '错误地改写用户词典术语',
-  }));
-  const beforeProtected = await apiState();
-  const submitsBeforeProtected = (await submittedTexts()).length;
-  await pressNativeEnter(rawProtected);
-  await waitFor('user dictionary blocks a model rewrite and the unchanged original signs normally', async () => {
-    const s = await apiState();
-    const r = s.inputReviews[0];
-    return s.journal.rawCount === beforeProtected.journal.rawCount + 1 && prompts.length === promptsBeforeNative && modelCalls === 2
-      && s.utterances.at(-1).text === rawProtected && r.status === 'applied' && r.corrected === rawProtected && r.corrections.length === 0
-      && r.signoff.status === 'signed' && r.signoff.choice === 'original' && r.signoff.text === rawProtected
-      && (await submittedTexts()).length === submitsBeforeProtected + 1 && (await submittedTexts()).at(-1) === rawProtected
-      && await evaluate(`window.__ui.nativeInputs.get('sess-ui').state.draft === '' && !document.querySelector('[data-testid="input-review"]') && document.querySelector('[data-testid="codrive-entry"]').dataset.inputReviewCount === '0'`);
-  });
-  assert.match(modelSystems.at(-1), /Ponytail/, 'the saved dictionary is included in the next model review request');
-
-  // Medium-confidence ambiguity with a proposed reading: no automatic send.
-  // Choosing a reading is only a local draft selection. Nothing is delivered
-  // until explicit sign-off sends the revised wording exactly once (and then
-  // routes the chosen interpretation). A signed review must also clear the
-  // yellow badge instead of leaving a permanent "1" on the composer shortcut.
-  const rawAmbiguous = '帮我把首页标题的那个改一下看看效果';
-  const correctedAmbiguous = '帮我把首页标题的主标题改一下，看看效果';
-  modelQueue.push(JSON.stringify({
-    corrected: correctedAmbiguous, corrections: [{ from: '那个', to: '主标题', kind: '指代', reason: '按最可能读法' }],
-    ambiguity: { question: '标题指主标题还是按钮文字？', detail: '两种读法修改的界面元素不同', options: [{ label: '主标题', description: '改页首标题' }, { label: '按钮文字', description: '改按钮标签' }], recommended: 0 },
-    confidence: 'medium', needsChoice: false, summary: '按主标题理解，仍需你确认',
-  }));
-  const beforeAmbiguous = await apiState();
-  const submitsBeforeAmbiguous = (await submittedTexts()).length;
-  const promptsBeforeAmbiguous = prompts.length;
-  await pressNativeEnter(rawAmbiguous);
-  await waitFor('medium-confidence ambiguity is held as a proposed reading until the user chooses and signs', async () => {
-    const s = await apiState();
-    const r = s.inputReviews[0];
-    return s.journal.rawCount === beforeAmbiguous.journal.rawCount && prompts.length === promptsBeforeAmbiguous && modelCalls === 3
-      && r.status === 'notice' && r.corrected === correctedAmbiguous && r.signoff.status === 'pending' && r.ambiguity.recommended === 0
-      && (await submittedTexts()).length === submitsBeforeAmbiguous
-      && await evaluate(`window.__ui.nativeInputs.get('sess-ui').state.draft === ${JSON.stringify(rawAmbiguous)} && (() => { const n = document.querySelector('[data-testid="input-review"]'); const t = n ? n.textContent : ''; return !!n && n.dataset.status === 'notice' && t.includes('请你确认理解') && t.includes('标题指主标题还是按钮文字') && !!document.querySelector('[data-testid="input-review-option-1"]') && !!document.querySelector('[data-testid="input-review-dismiss"]') && !!document.querySelector('[data-testid="input-review-send-corrected"]') && document.querySelector('[data-testid="codrive-entry"]').dataset.inputReviewCount === '1' && document.querySelector('[data-testid="codrive-entry"]').dataset.openCount === '1' && document.querySelector('[data-testid="codrive-attention-badge"]').textContent === '2' && document.querySelector('[data-testid="tab-flow-count"]').textContent === '1'; })()`);
-  });
-  // A pending review is visible from every tab, and the yellow composer badge
-  // jumps straight back to the review card instead of leaving the old tab open.
-  await evaluate(`document.querySelector('[data-testid="tab-design"]').click()`);
-  await waitFor('an unfinished input review stays visible from another sidebar tab', () => evaluate(`document.querySelector('[data-testid="tab-flow"]').getAttribute('aria-selected') === 'false' && (() => { const j = document.querySelector('[data-testid="input-review-jump"]'); return !!j && j.textContent.includes('输入校订待处理 · 1 条'); })()`));
-  await evaluate(`document.querySelector('[data-testid="codrive-entry"]').click()`);
-  await waitFor('clicking the yellow badge opens the flow tab with the waiting review card', () => evaluate(`document.querySelector('[data-testid="tab-flow"]').getAttribute('aria-selected') === 'true' && !!document.querySelector('[data-testid="input-review"]') && document.querySelector('[data-testid="input-review"]').dataset.status === 'notice' && document.querySelector('[data-testid="input-review"]').textContent.includes('请你确认理解')`));
-  const deliveriesBeforeDecision = prompts.length;
-  const submitsBeforeDecision = (await submittedTexts()).length;
-  await evaluate(`document.querySelector('[data-testid="input-review-option-1"]').click()`);
-  await waitFor('choosing an interpretation on a held draft only marks the local choice; nothing is delivered or sent yet', async () => {
-    const s = await apiState();
-    const r = s.inputReviews[0];
-    return r.status === 'notice' && !r.decision && r.signoff.status === 'pending' && r.corrected === correctedAmbiguous
-      && prompts.length === deliveriesBeforeDecision
-      && (await submittedTexts()).length === submitsBeforeDecision
-      && await evaluate(`window.__ui.nativeInputs.get('sess-ui').state.draft === ${JSON.stringify(rawAmbiguous)} && (() => { const n = document.querySelector('[data-testid="input-review"]'); return !!n && n.dataset.status === 'notice' && n.textContent.includes('已选理解：按钮文字') && n.textContent.includes('尚未发送') && document.querySelector('[data-testid="input-review-option-1"]').dataset.selected === 'true' && document.querySelector('[data-testid="input-review-send-corrected"]').textContent.includes('按「按钮文字」发送并签收'); })()`);
-  });
-  await evaluate(`document.querySelector('[data-testid="input-review-send-corrected"]').click()`);
-  await waitFor('explicit signoff sends the chosen corrected wording once, records the interpretation, and clears the attention badge', async () => {
-    const s = await apiState();
-    const r = s.inputReviews[0];
-    return s.journal.rawCount === beforeAmbiguous.journal.rawCount + 1 && prompts.length === deliveriesBeforeDecision + 1 && modelCalls === 3
-      && r.status === 'resolved' && r.signoff.status === 'signed' && r.signoff.choice === 'corrected' && r.signoff.text === correctedAmbiguous
-      && r.decision.label === '按钮文字' && (await submittedTexts()).length === submitsBeforeDecision + 1 && (await submittedTexts()).at(-1) === correctedAmbiguous
-      && JSON.stringify(prompts.at(-1)).includes('按钮文字')
-      && await evaluate(`window.__ui.nativeInputs.get('sess-ui').state.draft === '' && !document.querySelector('[data-testid="input-review"]') && document.querySelector('[data-testid="codrive-entry"]').dataset.inputReviewCount === '0' && !document.querySelector('[data-testid="tab-flow-count"]')`);
+  await waitFor('v0.23 dictionary term saved and visible in Flow', async () => {
+    const response = await rpc('settings', { sessionId: 'sess-ui' });
+    return response.json.settings.userDictionary.includes('Ponytail')
+      && await evaluate(`document.querySelector('[data-testid="review-dictionary"]').textContent.includes('Ponytail') && document.querySelector('[data-testid="review-dictionary-input"]').value === ''`);
   });
 
-  // Low confidence: never guess or submit until the human picks a draft in the
-  // sidebar. That click both sends and signs; its ambiguity decision is still
-  // routed as a clarification, never as a second human message.
-  const rawLow = '把那个再弄一下';
+  // A model can still guess "needs choice". If it is only a wording preference
+  // (and cannot change the plan), v0.23 does not ask the user: it adopts the
+  // safer reviewed wording and records that the model was uncertain.
+  const v23RawLow = '请把按钮文案写得更正式一点，用「保存」还是「保存一下」都行，你选一个。';
+  const v23CorrectedLow = '请把按钮文案写得更正式一点：用「保存」还是「保存一下」都可以，你选一个。';
   modelQueue.push(JSON.stringify({
-    corrected: rawLow, corrections: [], ambiguity: { question: '“那个”指什么？', detail: '信息不足', options: [{ label: '首页标题', description: '' }, { label: '按钮颜色', description: '' }], recommended: null },
-    confidence: 'low', needsChoice: true, summary: '拿不准，先问用户',
+    summary: '只是措辞偏好；模型对用词不确定。',
+    corrected: v23CorrectedLow,
+    confidence: 'low', needsChoice: true,
+    ambiguity: {
+      question: '按钮措辞用「保存」还是「保存一下」？',
+      detail: '两种措辞都是同一个保存动作，只是语气不同，不影响实现或验收。',
+      planImpact: false, planDifference: '',
+      options: [
+        { label: '保存', description: '两个字，简洁直接的同一个保存动作' },
+        { label: '保存一下', description: '三个字，语气更舒缓的同一个保存动作' },
+      ], recommended: 0,
+    },
+    corrections: [{ from: '都行', to: '都可以', kind: '措辞', reason: '统一书面表达，意图相同。' }],
   }));
-  const beforeLow = await apiState();
-  const submitsBeforeLow = (await submittedTexts()).length;
-  const promptsBeforeLow = prompts.length;
-  await pressNativeEnter(rawLow);
-  await waitFor('low-confidence input stays an unsigned draft in the composer until the human chooses', async () => {
+  const v23LowCallsBefore = modelCalls;
+  assert.equal(await pressNativeEnter(v23RawLow), false, 'wording-only uncertainty still goes through the automatic path');
+  await waitFor('v0.23 low-confidence wording is auto-submitted without a blocking choice', async () => {
     const s = await apiState();
-    const r = s.inputReviews[0];
-    return s.journal.rawCount === beforeLow.journal.rawCount && prompts.length === promptsBeforeLow && modelCalls === 4
-      && r.status === 'needs_choice' && r.corrected === rawLow && r.signoff.status === 'pending'
-      && (await submittedTexts()).length === submitsBeforeLow
-      && await evaluate(`window.__ui.nativeInputs.get('sess-ui').state.draft === ${JSON.stringify(rawLow)} && (() => { const n = document.querySelector('[data-testid="input-review"]'); const t = n ? n.textContent : ''; return !!n && n.dataset.status === 'needs_choice' && t.includes('待你发送并签收') && t.includes('“那个”指什么？') && document.querySelector('[data-testid="input-review-signoff"]').dataset.status === 'pending' && !!document.querySelector('[data-testid="input-review-send-corrected"]') && !!document.querySelector('[data-testid="input-review-option-0"]'); })()`);
+    const native = await v23Native();
+    const r = s.inputReviews.find((item) => item.raw === v23RawLow);
+    return modelCalls === v23LowCallsBefore + 1 && r && r.status === 'applied'
+      && r.signoff.status === 'auto' && r.needsChoice === false && r.ambiguity === null
+      && native.draft === '' && (await submittedTexts()).filter((text) => text === v23CorrectedLow).length === 1;
   });
-  const submitsBeforeLowChoice = (await submittedTexts()).length;
+  {
+    const s = await apiState();
+    const r = s.inputReviews.find((item) => item.raw === v23RawLow);
+    assert.equal(r.confidence, 'low', 'uncertainty is kept as provenance');
+    assert.equal(r.corrections[0].decision, 'accepted');
+    assert.equal(r.corrections[0].decidedBy, 'auto', 'small correction is visibly auto-accepted, not imputed to the human');
+    assert.equal(r.signoff.by.role, 'system');
+    assert.equal(r.signoff.choice, 'corrected');
+    assert.equal(r.signoff.text, v23CorrectedLow);
+    assert.equal(s.utterances.filter((u) => u.text === v23RawLow).length, 1);
+    assert.equal(s.utterances.filter((u) => u.text === v23CorrectedLow).length, 0, 'no extra utterance from the auto-reviewed replacement');
+    assert.equal((await submittedTexts()).filter((text) => text === v23RawLow).length, 0, 'the uncertain raw wording was not sent instead');
+    assert.equal((await submittedTexts()).filter((text) => text === v23CorrectedLow).length, 1);
+  }
+  // Return focus to Flow to see the growing auto-audit list; no choice was needed.
+  await evaluate(`window.dispatchEvent(new Event('focus')); T.click('协作台', T.panel())`);
+  await waitFor('v0.23 auto log counts only actual corrections, not clean protected text', async () => evaluate(`(() => {
+    const log = document.querySelector('[data-testid="input-review-auto-log"]');
+    const entry = document.querySelector('[data-testid="codrive-entry"]');
+    return !!log && log.textContent.includes('已自动处理 2 条输入')
+      && log.querySelectorAll('[data-testid="input-review"]').length === 2
+      && entry && entry.dataset.inputReviewCount === '0';
+  })()`));
+
+  // v0.23 E: auto-adopted corrections must not sneak past the dictionary.
+  // The model proposes an edit to Ponytail; protection removes that hunk, and
+  // the untouched original is submitted automatically rather than asking.
+  const v23RawProtected = '按 Ponytail 的最小方案处理，完成后把结果放在导出目录。';
+  modelQueue.push(JSON.stringify({
+    summary: '把项目名换成中文说法。',
+    corrected: '按“小马尾巴”的最小方案处理，完成后把结果放在导出目录。',
+    confidence: 'medium', needsChoice: false, ambiguity: null,
+    corrections: [{ from: 'Ponytail', to: '“小马尾巴”', kind: '用词', reason: '给出中文说法。' }],
+  }));
+  const v23ProtectedCallsBefore = modelCalls;
+  const v23ProtectedState = await apiState();
+  assert.equal(await pressNativeEnter(v23RawProtected), false, 'protected wording uses the ordinary automatic path');
+  await waitFor('v0.23 dictionary-protected original is auto-signed and submitted unchanged', async () => {
+    const s = await apiState();
+    const native = await v23Native();
+    const r = s.inputReviews.find((item) => item.raw === v23RawProtected);
+    const newUtterances = s.utterances.filter((u) => u.text === v23RawProtected);
+    return modelCalls === v23ProtectedCallsBefore + 1 && r && r.status === 'applied'
+      && r.corrected === v23RawProtected && r.corrections.length === 0
+      && r.signoff.status === 'auto' && r.signoff.choice === 'original'
+      && native.draft === '' && newUtterances.length === v23ProtectedState.utterances.filter((u) => u.text === v23RawProtected).length + 1
+      && (await submittedTexts()).filter((text) => text === v23RawProtected).length === 1;
+  });
+  {
+    const s = await apiState();
+    const r = s.inputReviews.find((item) => item.raw === v23RawProtected);
+    assert.equal(r.appliedText, v23RawProtected, 'no model rewrite bypasses the dictionary');
+    assert.equal(r.signoff.by.role, 'system');
+    assert.equal(r.signoffHistory.at(-1).action, 'auto_applied');
+    assert.equal((await submittedTexts()).filter((text) => text.includes('小马尾巴')).length, 0);
+    assert.ok(modelSystems.at(-1).includes('Ponytail'), 'protected term reached the review model as context');
+  }
+  await evaluate(`window.dispatchEvent(new Event('focus')); T.click('协作台', T.panel())`);
+  await waitFor('v0.23 clean dictionary-protected input does not inflate the visible auto-audit list', async () => evaluate(`(() => {
+    const log = document.querySelector('[data-testid="input-review-auto-log"]');
+    const entry = document.querySelector('[data-testid="codrive-entry"]');
+    return !!log && log.textContent.includes('已自动处理 2 条输入')
+      && log.querySelectorAll('[data-testid="input-review"]').length === 2
+      && entry && entry.dataset.inputReviewCount === '0';
+  })()`));
+
+  // v0.23 D: a real plan-level ambiguity is the exception. It must be loud,
+  // keep the raw draft with the user, and wait for an explicit choice before
+  // either the raw wording or a corrected version is delivered.
+  const v23RawConflict = '把旧的登录页清理一下，顺便把入口改到新的地方。';
+  const v23CorrectedConflict = '把旧的登录页面清理一下，顺便把入口改到新的地方。';
+  modelQueue.push(JSON.stringify({
+    summary: '“旧的登录页”和“新的地方”都会改变要做的范围和交付位置。',
+    corrected: v23CorrectedConflict,
+    confidence: 'medium', needsChoice: true,
+    ambiguity: {
+      question: '“旧的登录页”和“新的地方”具体指哪套页面与哪个入口？',
+      detail: '删除对象和入口位置不同会改变清理范围、改动文件和验收方式。',
+      planImpact: true,
+      planDifference: '清理范围会从旧页面变成全部登录页；入口会改到新首页或新的子页面；涉及的文件与验证步骤不同。',
+      options: [
+        { label: '只清理旧登录页并改到新首页', description: '只清理旧版登录页，入口改到新首页；不动其他登录页。' },
+        { label: '清理全部旧登录页并改到新子页', description: '清理全部旧版登录页，入口改到新的子页；改动更多文件与测试。' },
+      ], recommended: 0,
+    },
+    corrections: [{ from: '登录页', to: '登录页面', kind: '补字', reason: '统一称呼。' }],
+  }));
+  const v23BeforeConflict = await apiState();
+  const v23ConflictPrompts = prompts.length;
+  const v23ConflictSubmits = (await submittedTexts()).length;
+  const v23ConflictCalls = modelCalls;
+  assert.equal(await pressNativeEnter(v23RawConflict), false, 'Enter must not hand a plan conflict to the host before the choice');
+  await waitFor('v0.23 plan ambiguity is saved as needs_choice and nothing is sent', async () => {
+    const s = await apiState();
+    const native = await v23Native();
+    const r = s.inputReviews.find((item) => item.raw === v23RawConflict);
+    return modelCalls === v23ConflictCalls + 1 && r && r.status === 'needs_choice'
+      && r.needsChoice === true && r.ambiguity.planImpact === true
+      && r.ambiguity.planDifference.length > 0 && r.signoff.status === 'pending'
+      && native.draft === v23RawConflict && native.phase === 'plain'
+      && s.utterances.filter((u) => u.text === v23RawConflict).length === v23BeforeConflict.utterances.filter((u) => u.text === v23RawConflict).length
+      && prompts.length === v23ConflictPrompts && (await submittedTexts()).length === v23ConflictSubmits;
+  });
+  await waitFor('v0.23 Flow shows a high-contrast plan-change confirmation and no send shortcut', async () => evaluate(`(() => {
+    const alert = document.querySelector('[data-testid="input-review-conflict-alert"]');
+    const entry = document.querySelector('[data-testid="codrive-entry"]');
+    const focused = document.querySelector('[data-testid="input-review-list"]');
+    if (!alert || !entry || !focused) return false;
+    const card = alert.closest('[data-testid="input-review"]');
+    const style = getComputedStyle(alert);
+    return card && card.dataset.status === 'needs_choice'
+      && alert.getAttribute('role') === 'alert'
+      && alert.textContent.includes('需要你确认：不同理解会改变执行计划')
+      && alert.textContent.includes('普通错字等小问题已由插件自行处理')
+      && alert.textContent.includes('计划会怎么变：')
+      && card.textContent.includes('清理全部旧登录页并改到新子页')
+      && style.borderWidth !== '0px' && style.borderColor !== 'rgba(0, 0, 0, 0)'
+      && !card.querySelector('[data-testid="input-review-send-corrected"]')
+      && !card.querySelector('[data-testid="input-review-send-original"]')
+      && entry.dataset.inputReviewCount === '1'
+      && entry.closest('.cdv-entry-group')?.dataset.state === 'on'
+      && !!document.querySelector('[data-testid="codrive-entry-conflict"]')
+      && document.querySelector('[data-testid="codrive-entry-conflict"]').textContent.includes('需要确认理解 · 1 条消息未发送');
+  })()`));
+  // The blocked message predates the decision; it must not appear as sent in
+  // the host or append a second utterance if the user picks an interpretation.
+  {
+    const s = await apiState();
+    const r = s.inputReviews.find((item) => item.raw === v23RawConflict);
+    assert.equal(r.signoff.status, 'pending');
+    assert.equal(r.corrected, v23CorrectedConflict);
+    assert.deepEqual(r.ambiguity.options.map((option) => option.label), ['只清理旧登录页并改到新首页', '清理全部旧登录页并改到新子页']);
+    assert.equal(prompts.length, v23ConflictPrompts);
+    assert.equal((await submittedTexts()).length, v23ConflictSubmits);
+    assert.ok(r.signoffHistory.every((event) => event.by == null || event.by.role !== 'human'));
+  }
+  // An explicit option click sends the chosen corrected copy and records the
+  // human decision. It also tells the active main conversation what was chosen.
   await evaluate(`document.querySelector('[data-testid="input-review-option-0"]').click()`);
-  await waitFor('choosing a low-confidence reading sends and signs the draft once and routes the choice as clarification', async () => {
+  await waitFor('v0.23 chosen interpretation is sent, signed by the user, and the main session is clarified', async () => {
     const s = await apiState();
-    const r = s.inputReviews[0];
-    return s.journal.rawCount === beforeLow.journal.rawCount + 1 && r.decision.label === '首页标题'
-      && r.signoff.status === 'signed' && r.signoff.choice === 'original' && r.signoff.text === rawLow
-      && prompts.length === promptsBeforeLow + 1 && JSON.stringify(prompts.at(-1)).includes('首页标题')
-      && (await submittedTexts()).length === submitsBeforeLowChoice + 1 && (await submittedTexts()).at(-1) === rawLow
-      && await evaluate(`window.__ui.nativeInputs.get('sess-ui').state.draft === '' && !document.querySelector('[data-testid="input-review"]') && document.querySelector('[data-testid="codrive-entry"]').dataset.inputReviewCount === '0' && !document.querySelector('[data-testid="tab-flow-count"]')`);
+    const native = await v23Native();
+    const r = s.inputReviews.find((item) => item.raw === v23RawConflict);
+    return r && r.status === 'resolved' && r.signoff.status === 'signed'
+      && r.signoff.choice === 'corrected' && r.signoff.text === v23CorrectedConflict
+      && r.signoff.by.role === 'human' && r.decision.option === 0
+      && native.draft === '' && (await submittedTexts()).filter((text) => text === v23CorrectedConflict).length === 1
+      && prompts.some((request) => v23PromptText(request).includes('输入歧义澄清'));
   });
+  {
+    const s = await apiState();
+    const r = s.inputReviews.find((item) => item.raw === v23RawConflict);
+    assert.ok(r.signoffHistory.some((event) => event.action === 'signed'));
+    assert.ok(r.signoffHistory.some((event) => event.by && event.by.role === 'human'));
+    assert.equal(v23PromptText(prompts.at(-1)).includes('输入歧义澄清'), true);
+    assert.ok(v23PromptText(prompts.at(-1)).includes('只清理旧登录页并改到新首页'));
+    assert.equal((await submittedTexts()).filter((text) => text === v23CorrectedConflict).length, 1);
+    assert.equal((await submittedTexts()).filter((text) => text === v23RawConflict).length, 0);
+    assert.equal(s.utterances.filter((u) => u.text === v23RawConflict).length, v23BeforeConflict.utterances.filter((u) => u.text === v23RawConflict).length + 1);
+  }
+  await waitFor('v0.23 no attention badge remains after the user chooses', async () => evaluate(`(() => {
+    const alert = document.querySelector('[data-testid="input-review-conflict-alert"]');
+    const entry = document.querySelector('[data-testid="codrive-entry"]');
+    return !alert && !!entry && entry.dataset.inputReviewCount === '0' && !document.querySelector('[data-testid="codrive-entry-conflict"]');
+  })()`));
 
-  // A legacy resolved-but-unsigned record can remain after the message was
-  // already sent outside the review card. Acknowledge it without resending.
-  const rawLegacy = '把那个设置再调整一下';
-  modelQueue.push(JSON.stringify({
-    corrected: rawLegacy, corrections: [],
-    ambiguity: { question: '指哪个设置？', detail: '两处设置的效果不同', options: [{ label: '外观设置' }, { label: '通知设置' }], recommended: 0 },
-    confidence: 'medium', needsChoice: false, summary: '需确认指代',
-  }));
-  const beforeLegacy = await apiState();
-  const submitsBeforeLegacy = (await submittedTexts()).length;
-  await pressNativeEnter(rawLegacy);
-  await waitFor('legacy acknowledgement scenario starts with a held review', async () => {
-    const s = await apiState();
-    const r = s.inputReviews[0];
-    return r.status === 'notice' && r.raw === rawLegacy && r.signoff.status === 'pending' && modelCalls === 5
-      && (await submittedTexts()).length === submitsBeforeLegacy && s.journal.rawCount === beforeLegacy.journal.rawCount;
+  // v0.23 E/F: the existing ownership rules still protect a delayed host
+  // submission and stale model results after the user edits/clears the draft.
+  const slowRaw = '帮我把“导出记录”按钮更名为“导出报表”，只调整这个按钮文字。';
+  const slowCorrected = '请帮我把“导出记录”按钮更名为“导出报表”，只调整这个按钮文字。';
+  let releaseSlow;
+  const slowGate = new Promise((resolve) => { releaseSlow = resolve; });
+  modelQueue.push({ reply: JSON.stringify({ summary: '只整理开头措辞。', corrected: slowCorrected, confidence: 'high', needsChoice: false, ambiguity: null, corrections: [{ from: '帮我把', to: '请帮我把', kind: '礼貌措辞', reason: '语气更明确。' }] }), gate: slowGate });
+  const slowCallsBefore = modelCalls;
+  const slowPromptsBefore = prompts.length;
+  const slowSubmitsBefore = (await submittedTexts()).length;
+  assert.equal(await pressNativeEnter(slowRaw), false, 'slow wording review starts from native Enter');
+  await waitFor('v0.23 slow review is preparing and has not sent yet', async () => evaluate(`(() => { const e = document.querySelector('[data-testid="codrive-entry-preparing"]'); return !!e && e.textContent.includes('审校中'); })()`));
+  const slowPending = await apiState();
+  assert.equal(slowPending.inputReviews.find((item) => item.raw === slowRaw), undefined, 'the server has not stored a pending wording review yet');
+  assert.equal(prompts.length, slowPromptsBefore);
+  // User presses native Send while the plugin's review is still in flight.
+  await evaluate(`(() => { const actions = window.__ui.nativeInputs.get('sess-ui').actions; return actions.submit(); })()`);
+  await waitFor('v0.23 slow path: native Send sends the original exactly once', async () => {
+    const native = await v23Native();
+    return native.draft === '' && (await submittedTexts()).filter((text) => text === slowRaw).length === 1;
   });
-  const legacyReview = (await apiState()).inputReviews[0];
-  const legacyDecision = await rpc('intake_review_decide', { sessionId: 'sess-ui', id: legacyReview.id, option: 0 });
-  assert.equal(legacyDecision.status, 200, 'simulate the old one-click path that left a resolved record unsigned');
-  await waitFor('legacy resolved record offers acknowledgement without resending', async () => {
+  releaseSlow();
+  await waitFor('v0.23 late wording review is withdrawn instead of being sent a second time', async () => {
     const s = await apiState();
-    const r = s.inputReviews.find((item) => item.id === legacyReview.id);
-    return r.status === 'resolved' && r.decision.label === '外观设置' && r.signoff.status === 'pending'
-      && await evaluate(`(() => { const a = document.querySelector('[data-testid="input-review-ack-area"]'); const b = document.querySelector('[data-testid="input-review-acknowledge"]'); return !!a && !!b && b.textContent.includes('不重发') && a.textContent.includes('已经用原生发送按钮发出'); })()`);
+    const r = s.inputReviews.find((item) => item.raw === slowRaw);
+    return modelCalls === slowCallsBefore + 1 && r && r.status === 'superseded'
+      && r.signoff.status === 'superseded' && r.signoff.by.role === 'system'
+      && r.signoffHistory.at(-1).action === 'withdrawn'
+      && r.signoffHistory.at(-1).by.role === 'system'
+      && r.signoffHistory.at(-1).reason.includes('直接发送')
+      && (await submittedTexts()).filter((text) => text === slowRaw).length === 1
+      && (await submittedTexts()).filter((text) => text === slowCorrected).length === 0;
   });
-  const submitsBeforeAck = (await submittedTexts()).length;
-  const promptsBeforeAck = prompts.length;
-  await evaluate(`document.querySelector('[data-testid="input-review-acknowledge"]').click()`);
-  await waitFor('acknowledging a legacy resolved record signs it but does not resend or add an utterance', async () => {
-    const s = await apiState();
-    const r = s.inputReviews.find((item) => item.id === legacyReview.id);
-    return r.status === 'applied' && r.signoff.status === 'signed' && r.signoff.by.role === 'human' && r.signoff.text === rawLegacy
-      && r.decision.label === '外观设置' && prompts.length === promptsBeforeAck && (await submittedTexts()).length === submitsBeforeAck
-      && s.journal.rawCount === beforeLegacy.journal.rawCount
-      && await evaluate(`!document.querySelector('[data-testid="input-review"]') && document.querySelector('[data-testid="codrive-entry"]').dataset.inputReviewCount === '0' && !document.querySelector('[data-testid="tab-flow-count"]')`);
-  });
+  assert.equal(prompts.length, slowPromptsBefore, 'late review does not re-send the message or ask again');
 
-  // v0.22.2: the model can be slower than the human. Pressing Enter starts a
-  // preflight, then the human can click DSH's own Send button (or edit) before
-  // the reply arrives. A late reply must not resend the original or overwrite
-  // the new/cleared composer. Its unsigned proposal is withdrawn, not signed.
-  const rawWhileReviewing = '请把首页标题的颜色在检查一下';
-  const correctedWhileReviewing = '请把首页标题的颜色再检查一下';
-  let releaseSlowReview;
-  const slowReviewGate = new Promise((resolve) => { releaseSlowReview = resolve; });
-  modelQueue.push({
-    reply: JSON.stringify({
-      corrected: correctedWhileReviewing, corrections: [{ from: '在检查', to: '再检查', kind: '在/再', reason: '表示重复检查用「再」' }],
-      ambiguity: null, confidence: 'high', needsChoice: false, summary: '把「在」改成「再」',
-    }),
-    gate: slowReviewGate,
+  const editedRaw = '把“日志级别”这一项的顺序调整一下，参考旧版说明。';
+  const editedDraft = '把“日志级别”这一项与“导出”的顺序对调，参考旧版说明。';
+  let releaseEdited;
+  const editedGate = new Promise((resolve) => { releaseEdited = resolve; });
+  modelQueue.push({ reply: JSON.stringify({ summary: '校订标点。', corrected: '请把“日志级别”这一项的顺序调整一下，参考旧版说明。', confidence: 'high', needsChoice: false, ambiguity: null, corrections: [{ from: '把', to: '请把', kind: '措辞', reason: '更明确。' }] }), gate: editedGate });
+  const editedCallsBefore = modelCalls;
+  assert.equal(await pressNativeEnter(editedRaw), false);
+  await waitFor('v0.23 edit path is awaiting the slow review', async () => evaluate(`!!document.querySelector('[data-testid="codrive-entry-preparing"]')`));
+  await evaluate(`window.__ui.setNativeDraft('sess-ui', ${JSON.stringify(editedDraft)})`);
+  await waitFor('v0.23 edited draft is visible and not overwritten', async () => {
+    const native = await v23Native();
+    return native.draft === editedDraft;
   });
-  const beforeSlowReview = await apiState();
-  const submitsBeforeSlowReview = (await submittedTexts()).length;
-  const callsBeforeSlowReview = modelCalls;
-  await pressNativeEnter(rawWhileReviewing);
-  await waitFor('a pending model preflight stays visibly in progress and does not block the native composer', async () => {
-    return modelCalls === callsBeforeSlowReview + 1
-      && await evaluate(`(() => { const native = window.__ui.nativeInputs.get('sess-ui').state; const hint = document.querySelector('[data-testid="codrive-entry-preparing"]'); return native.draft === ${JSON.stringify(rawWhileReviewing)} && native.phase === 'plain' && !!hint && hint.textContent === '审校中…' && !document.querySelector('[data-testid="input-review"]'); })()`);
-  });
-  // Bypass the keyboard shortcut exactly as the host's own pointer/external
-  // submit action can. This is the real Send button's path, not our side panel.
-  await evaluate(`window.__ui.nativeInputs.get('sess-ui').actions.submit()`);
-  await waitFor('native Send during a pending review sends the original exactly once and clears only the native draft', async () => {
+  releaseEdited();
+  await waitFor('v0.23 late review for an edited draft is withdrawn with no duplicate or draft overwrite', async () => {
     const s = await apiState();
-    return (await submittedTexts()).length === submitsBeforeSlowReview + 1
-      && (await submittedTexts()).at(-1) === rawWhileReviewing
-      && s.journal.rawCount === beforeSlowReview.journal.rawCount
-      && s.utterances.at(-1).text !== rawWhileReviewing
-      && await evaluate(`window.__ui.nativeInputs.get('sess-ui').state.draft === '' && window.__ui.nativeInputs.get('sess-ui').state.phase === 'plain'`);
+    const r = s.inputReviews.find((item) => item.raw === editedRaw);
+    const native = await v23Native();
+    return modelCalls === editedCallsBefore + 1 && r && r.status === 'superseded'
+      && r.signoff.status === 'superseded' && r.signoff.by.role === 'system'
+      && r.signoffHistory.at(-1).action === 'withdrawn'
+      && r.signoffHistory.at(-1).reason.includes('修改')
+      && native.draft === editedDraft && native.draftRev >= 2
+      && (await submittedTexts()).filter((text) => text === editedRaw || text === editedDraft).length === 0;
   });
-  // Now the model reply finally arrives. The host has already sent, so the
-  // only allowed outcome is to withdraw this unsigned review. No second send,
-  // no new utterance, no draft resurrection, and no "please sign" attention.
-  releaseSlowReview();
-  await waitFor('a late preflight reply is withdrawn and never resends or overwrites a native send', async () => {
-    const s = await apiState();
-    const r = s.inputReviews.find((item) => item.raw === rawWhileReviewing);
-    return !!r && r.status === 'superseded' && r.signoff.status === 'superseded'
-      && r.signoff.choice === 'superseded' && r.signoff.by && r.signoff.by.role === 'system'
-      && r.signoff.text === null && r.signoffHistory.some((item) => item.action === 'withdrawn' && item.by?.role === 'system' && item.reason.includes('原生入口'))
-      && (await submittedTexts()).length === submitsBeforeSlowReview + 1
-      && s.journal.rawCount === beforeSlowReview.journal.rawCount
-      && await evaluate(`window.__ui.nativeInputs.get('sess-ui').state.draft === '' && window.__ui.nativeInputs.get('sess-ui').state.phase === 'plain' && !document.querySelector('[data-testid="input-review"]') && !document.querySelector('[data-testid="codrive-entry-preparing"]') && document.querySelector('[data-testid="codrive-entry"]').dataset.inputReviewCount === '0' && !document.querySelector('[data-testid="tab-flow-count"]')`);
-  });
-
-  // v0.22.2: typing on while the preflight is pending must also win. When the
-  // delayed reply arrives it may only retire its own unsigned proposal; the
-  // newer human draft, the journal, and the submitted-message count stay put.
-  const rawWhileEditing = '请把页面标题在检查一下';
-  const correctedWhileEditing = '请把页面标题再检查一下';
-  const editedDuringReview = '先别发旧稿，继续写我刚补充的这一句。';
-  let releaseEditReview;
-  const editReviewGate = new Promise((resolve) => { releaseEditReview = resolve; });
-  modelQueue.push({
-    reply: JSON.stringify({
-      corrected: correctedWhileEditing, corrections: [{ from: '在检查', to: '再检查', kind: '在/再', reason: '表示重复检查用「再」' }],
-      ambiguity: null, confidence: 'high', needsChoice: false, summary: '把「在」改成「再」',
-    }),
-    gate: editReviewGate,
-  });
-  const beforeEditReview = await apiState();
-  const submitsBeforeEditReview = (await submittedTexts()).length;
-  const callsBeforeEditReview = modelCalls;
-  await pressNativeEnter(rawWhileEditing);
-  await waitFor('a pending preflight leaves room for the human to keep typing', async () => {
-    return modelCalls === callsBeforeEditReview + 1
-      && await evaluate(`window.__ui.nativeInputs.get('sess-ui').state.draft === ${JSON.stringify(rawWhileEditing)} && !!document.querySelector('[data-testid="codrive-entry-preparing"]')`);
-  });
-  await evaluate(`window.__ui.setNativeDraft('sess-ui', ${JSON.stringify(editedDuringReview)})`);
-  await waitFor('the newer human draft reaches the composer and the plugin before the reply arrives', () => evaluate(`window.__ui.nativeInputs.get('sess-ui').state.draft === ${JSON.stringify(editedDuringReview)} && document.querySelector('[data-testid="utterance-input"]').value === ${JSON.stringify(editedDuringReview)}`));
-  releaseEditReview();
-  await waitFor('a late preflight reply never restores over a newer human draft and retires only its unsigned proposal', async () => {
-    const s = await apiState();
-    const r = s.inputReviews.find((item) => item.raw === rawWhileEditing);
-    return !!r && r.status === 'superseded' && r.signoff.status === 'superseded'
-      && r.signoff.by && r.signoff.by.role === 'system'
-      && r.signoff.text === null && r.signoffHistory.some((item) => item.action === 'withdrawn' && item.by?.role === 'system' && item.reason.includes('修改'))
-      && (await submittedTexts()).length === submitsBeforeEditReview
-      && s.journal.rawCount === beforeEditReview.journal.rawCount
-      && await evaluate(`window.__ui.nativeInputs.get('sess-ui').state.draft === ${JSON.stringify(editedDuringReview)} && window.__ui.nativeInputs.get('sess-ui').state.phase === 'plain' && !document.querySelector('[data-testid="input-review"]') && !document.querySelector('[data-testid="codrive-entry-preparing"]') && document.querySelector('[data-testid="codrive-entry"]').dataset.inputReviewCount === '0' && !document.querySelector('[data-testid="tab-flow-count"]')`);
-  });
-  // Leave the composer clean for the remaining native-facing checks.
-  await evaluate(`window.__ui.setNativeDraft('sess-ui', '')`);
-  await waitFor('clearing the edited draft does not submit or create an utterance', async () => {
-    const s = await apiState();
-    return s.journal.rawCount === beforeEditReview.journal.rawCount && (await submittedTexts()).length === submitsBeforeEditReview
-      && await evaluate(`window.__ui.nativeInputs.get('sess-ui').state.draft === ''`);
-  });
+  modelQueue.length = 0;
 
   // v0.22: a real progress plan is written by the main agent tool, then the
   // native sidebar shows step-level status. Only the buttons in that UI can
@@ -1105,7 +1143,7 @@ try {
   await waitFor('the reloaded sidebar reconnects and still shows the pending progress step', () => evaluate(`!document.querySelector('[data-testid="sidebar-retry"]') && !!document.querySelector('[data-testid="progress-step-impl"][data-status="needs_review"]')`));
   stateDelayMs = 0;
 
-  console.log(`UI smoke OK v0.22: task-progress tab with human-only verify/reopen, evidence/blocker display, attention badge routing; failed sidebar refresh and initial-load entry both show actionable retry busy/settle/recovery states; plus v0.21 model input review (explicit sign-off before any proposed wording change sends, per-hunk accept/ignore with human trace, dictionary protection, ambiguity choice separate from sign-off, low-confidence hold and fail-safe fallback); update reminder on both sidebar and settings, shared forced-check refresh, persisted auto-check interval choices and live reschedule; stable adaptive polling and persisted active tab; composer + sidebar quick pause/resume; fresh-session guidance; consistent policy colours; native settings with bounded persisted recent-activity count; on-demand clearly labelled machine translation preserving original; keyboard/toggle folding without data loss; real folder detection plus reversible override warning; semantic colour hierarchy; native-composer draft sync; native right-sidebar page; unique-main identity and explicit takeover; read-only sibling UI; untruncated raw words only to main; living design versions/tombstones/restore; scoped worker; checkpoint; quiet self-report vs main-verified acceptance; stale acceptance; persistent revocable policy; cross-workspace isolation.`);
+  console.log(`UI smoke OK v0.23: ordinary typo and low-confidence wording fixes are auto-adopted and submitted with one native Enter, with system (not human) sign-off and a quiet audit log; dictionary protection preserves the original fragment; only a concrete plan-changing ambiguity stops submission behind a high-contrast alert with explicit interpretations; choosing sends once with human sign-off; slow-review and edited-draft paths withdraw late results without duplicate sends or overwrites. Retains v0.22 task-progress tab with human-only verify/reopen, evidence/blocker display, attention badge routing and actionable failed-refresh/entry retry states; plus update reminder on both sidebar and settings, shared forced-check refresh, persisted auto-check interval choices and live reschedule; stable adaptive polling and persisted active tab; composer + sidebar quick pause/resume; fresh-session guidance; consistent policy colours; native settings with bounded persisted recent-activity count; on-demand clearly labelled machine translation preserving original; keyboard/toggle folding without data loss; real folder detection plus reversible override warning; semantic colour hierarchy; native-composer draft sync; native right-sidebar page; unique-main identity and explicit takeover; read-only sibling UI; untruncated raw words only to main; living design versions/tombstones/restore; scoped worker; checkpoint; quiet self-report vs main-verified acceptance; stale acceptance; persistent revocable policy; cross-workspace isolation.`);
   console.log(`Final fixture v${st.version}: raw words=${(await apiState()).journal.rawCount}, design versions=${st.design.versions.length}, lanes=${st.lanes.length}, policy=${st.policy.mode}; ${prompts.length} prompts queued to main only.`);
 } catch (error) {
   console.error('UI smoke FAILED:', error.stack || error);

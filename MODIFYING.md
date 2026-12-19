@@ -1,75 +1,100 @@
-# dsh-codrive 修改地图（v0.22.2）
+# dsh-codrive 修改地图（v0.23.0）
 
-> 基线：2026-12-19，`package.json` 0.22.2，Node v26.15.0。行号为当前源码的 1-based 行号；改动后请搜索符号名并同步本表。**先读下方「0.22.2」小节**：它说明迟到模型预审的撤回边界；上一节 0.22.1 说明工作区长期目标的写入边界、旧自动目标清理和客户端作用域文案。任务进度与重试恢复见 0.22.0；0.21.1 及更早小节是历史基线地图，文内旧行号已随插入变化，改动旧功能时优先 grep 符号。`docs/ARCHITECTURE.md` 只适合看总体边界；`README.md` 面向使用者。
-> 本文件对应当前基线的慢预审修复（0.22.2），并保留工作区目标含义修正（0.22.1）、任务进度与重试恢复（0.22.0）、可信来源 / 逐条审阅 / 用户词典 / 决策失效链 / 签收留痕（0.21.0）、审阅入口修复（0.21.1）、模型输入预审 / 自动校订 / 歧义决断（0.20.0）、0.19.0 自动更新、0.18.0 按需上下文 / 缓存优化、0.17 引用审核与解析器归因、0.16 历史误写重评和原生任务条热修。
+> 基线：2026-12-19，`package.json` 0.23.0，Node v26.15.0。下面的行号都是当前源码的 1-based 实测锚点；改动后重新 grep 符号。当前行为以本段、源码和测试为准。分隔线以下是 0.22.2 及更早的历史地图，只用于追溯；其中「低置信度先拦住」「中等歧义也签收」等策略已被 0.23.0 取代，旧行号也已漂移。
 
 ## 1. 一分钟定位
 
 | 我要改什么 | 去哪 |
 | --- | --- |
 | 协作工具 / RPC / 提示注入 / 派发逻辑 / 更新检查调度接线 | `index.js`（宿主 + 编排） |
-| 模型输入校订、引用保护、输出校验与输入审核账本 | `lib/input-review.js` |
-| 任务进度的纯数据状态机、长度限制、转换与文本渲染 | `lib/progress.js`（持久化接线在 `lib/core.js`，工具在 `index.js`，界面与重试在 `client.js`） |
-| 新版本检查、缓存有效期、后台调度与可选间隔档位 | `lib/update.js` |
-| 全局设置（含 `updateCheckMinutes`）与工作区覆盖 | `lib/prefs.js` |
-| 右侧栏、输入框入口、任务进度与重试界面、校订审核卡、草案引用审核区、设置页、自动更新提醒与样式 | `client.js` |
-| 简报条目、目标、五类说明、历史重评 | `lib/core.js` |
+| 输入模型提示、词典与引用保护、结果校验、自动采用与输入审核账本 | `lib/input-review.js` |
+| 原生回车预审、拦不拦、自动提交、红警示、审核卡与侧栏刷新 | `client.js` |
+| 原话解析、引用提取、目标/约束/任务草案 | `lib/intake.js` |
+| 用户词典与其他偏好 | `lib/prefs.js`（消费在 `lib/input-review.js` 与 `index.js`） |
+| 共享简报、目标、条目、状态与迁移 | `lib/core.js` |
 | 原话流水账、活设计版本、回执、验收重放 | `lib/journal.js` |
 | 子 Agent 提示词、更新/恢复消息、路由提示 | `lib/coordinator.js` |
-| 原话引用遮罩 → 目标 / 约束 / 任务草案与 `quotes` | `lib/intake.js` |
+| 任务进度状态机 | `lib/progress.js`（存储接线 `lib/core.js`，工具 `index.js`，界面 `client.js`） |
 | 任务 / 问题优先级排序 | `lib/queue.js` |
-| 按需翻译 | `lib/translate.js` |
-| 测试 | `test/*.test.mjs`、`scripts/ui-smoke.mjs` |
-| 本机 DSH 原生 todo 进度条清理 | `tools/hotfix-dsh-todo-turn-end.mjs`（见 §8） |
+| 按需翻译、版本检查 | `lib/translate.js`、`lib/update.js` |
+| 测试与真实 UI 回归 | `test/*.test.mjs`、`scripts/ui-smoke.mjs` |
 
-行数（v0.22.2，以 `wc -l` 实测）：`index.js` 2038、`client.js` 3387、`lib/core.js` 1799、`lib/progress.js` 355、`lib/journal.js` 330、`lib/coordinator.js` 186、`lib/queue.js` 148、`lib/update.js` 236、`lib/intake.js` 282、`lib/input-review.js` 545、`lib/prefs.js` 105、`lib/translate.js` 46、`scripts/ui-smoke.mjs` 1122；`test/progress.test.mjs` 166、`test/input-review.test.mjs` 225、`test/host.test.mjs` 1307、`test/core.test.mjs` 757。0.22.2 改动 `client.js`、`index.js`、`lib/input-review.js`、`test/host.test.mjs`、`scripts/ui-smoke.mjs`、`package.json`、`README.md`、本文件。0.22.1 的旧行号已偏移，保留作历史线索。
+行数（`wc -l` 实测）：`index.js` 2046、`client.js` 3435、`lib/core.js` 1799、`lib/progress.js` 355、`lib/journal.js` 330、`lib/coordinator.js` 186、`lib/queue.js` 148、`lib/update.js` 236、`lib/intake.js` 282、`lib/input-review.js` 613、`lib/prefs.js` 105、`lib/translate.js` 46、`scripts/ui-smoke.mjs` 1160；`test/progress.test.mjs` 166、`test/input-review.test.mjs` 293、`test/host.test.mjs` 1317、`test/core.test.mjs` 757。文件大小变化后同步本段。
 
 ## 2. 运行形态与数据流
 
-- 入口 `apply(ctx, config)`（`index.js:1519`）建 store / journal / prefs / inputReviews / updates / updateScheduler，注册 8 个工具、系统提示、`subagent/end` 与 HTTP 前缀 `/codrive/api`。调用链：客户端 `call`（`client.js:95`）→ `makeHandler`（`index.js:1289`）→ `rpc`（`index.js:835`）。`update_check` 不进 rpc：在 `makeHandler` 的 `index.js:1299-1304` 直接 `updates.check({ force })`；`CoDriveError` 状态码由 `statusFor`（`index.js:1255`）映射，内部错误由 `:1306-1310` 的日志出口记录。
-- 前置门控：`settings` / `set_settings` 特例 → 由 `body.sessionId` 解析在线会话与工作区 → 全局启用门控 → 会话暂停门控 → 主会话认领 / 只读身份。白名单在 `index.js:59-60`：`SETTINGS_READ_METHODS` 在停用时仍可用，`PAUSE_ALLOWED_METHODS` 在本会话暂停时仍可用；不要默认放行新方法。
-- 8 个工具在 `index.js:1558 / 1631 / 1661 / 1700 / 1725 / 1791 / 1852 / 1941` 注册，依次是 `codrive_spec / codrive_history / codrive_verify / codrive_progress / codrive_brief / codrive_ask / codrive_dispatch / codrive_lane`；均走 `agentUsable`（`:102`）、`workspaceForAgent`（`:149`）、`actorOf`（`:122`）、`identifyIn`（`:177`）四步。子 Agent 派发：`codrive_dispatch` → `store.addLane` → `pumpOnce`（`:444`）→ `startLane`（`:388`）→ `ctx.on('subagent/end')`（约 `:2020`）→ `onSubagentFinished`（约 `:683`）置 `done`、待验收，主会话 `codrive_verify` 才 accepted。
-- **缓存友好的主提示（0.18.0）**：`ctx.systemPrompt.context`（`index.js:1852`）仍返回文本，但主会话只走 `renderMainContext`（`index.js:230`）：共 4 行 = 1 行动态标题（工作区路径 + `core.version` 与 `c.version` 修订号）+ 3 行固定说明；不调用 `renderDigest`、不拼简报/目标/条目。不要为了“让模型直接看到”把动态简报正文加回主提示，否则会重新破坏稳定前缀。完整简报 / 活设计由 `codrive_brief action=read`、`codrive_spec action=read` 按需读取；界面仍通过 state RPC 实时刷新。worker 只取 `scopedWorkerText`（`index.js:192`）自己的切片，只读顶层会话只拿固定提示。`invalidateSpecLanes`（`index.js:203`）会让需求变更后的旧验收失效。新代码同样需重启 DSH Desktop / 重载插件宿主才会被安装进程加载。
-- 客户端不是 ESM 入口，而是通过 `window.__ModuleLoader__.load({...})` 注册（`client.js:2`），`factory(require)` 返回 `{ inject: ['slots'], apply(ctx) }`（`client.js:2742-2796`）；没有 JSX，全是 `React.createElement`。GUI 交互契约改动前先读 `dsh-doc` 技能。
-- 数据路径：`defaultStateRoot()`（`lib/core.js:377`）返回 `<DSH_HOME>/state/codrive/workspaces`，可用 `config.stateDir` 覆盖该默认根目录。`<hash>.json` 是状态文件（`lib/core.js` 的 `load:435`、`write:484`、`event:496`、`commit:500`）；`collab-journal/<hash>.jsonl` 是只追加账本（`lib/journal.js:190` 的 `createJournal`）；`settings.json` 是全局设置（`lib/prefs.js:33` 的路径 + `:39` 的 `commit`）；`input-reviews/<hash>.json` 是输入审核记录（`lib/input-review.js:336` 的 `createInputReviews`，不在状态文件里）。四者默认都在同一个 `<DSH_HOME>/state/codrive/workspaces` 下；不要写成少了 `workspaces` 的上层路径。
-- 开发时把本插件目录 link 进 profile 的已装依赖即可直接改这里；纯客户端改动刷新页面，宿主代码改动需重启对应宿主进程（见 §8）。
+- 入口 `apply(ctx, config = {})`（`index.js:1533`）建 store / journal / prefs / inputReviews / updates / updateScheduler，注册 8 个工具、系统提示、`subagent/end` 与 HTTP 前缀 `/codrive/api`。客户端 `call`（`client.js:96`）→ `makeHandler`（`index.js:1303`）→ `rpc`（`index.js:835`）。`update_check` 不进 rpc；`CoDriveError` 状态码由 `statusFor`（`index.js:1269`）映射。
+- 前置门控顺序：`settings` / `set_settings` 特例 → 由 `body.sessionId` 解析在线会话与工作区 → 全局启用门控 → 会话暂停门控 → 主会话认领 / 只读身份。停用 / 暂停白名单在 `index.js` 顶部；不要默认放行新方法。
+- 8 个工具在 `index.js:1571 / 1644 / 1674 / 1713 / 1738 / 1804 / 1865 / 1954` 注册：`codrive_spec / history / verify / progress / brief / ask / dispatch / lane`。业务工具依次检查 `agentUsable`（`:104`）、`workspaceForAgent`（`:151`）、`actorOf`（`:124`）、`identifyIn`（`:179`）。派发进入队列，`subagent/end` 后只到待验收，主会话 `codrive_verify` 才 accepted。
+- **缓存友好的主提示**：`renderMainContext`（`index.js:232`）只返回动态标题与固定说明，不把简报正文塞回主提示。完整状态由工具按需读取，界面走实时 state RPC / 推送。持续「实时更新」是用户硬约束。
+- 客户端通过 `window.__ModuleLoader__.load` 注册（`client.js:2`），没有 JSX；主页面 `CodrivePage`（`:2585`），全局键盘事件从 `:2618` 起，设置页 `SettingsSection`（`:3087`）。
+- 数据在 `<DSH_HOME>/state/codrive/workspaces`（`defaultStateRoot`，`lib/core.js:389`）：`<hash>.json` 状态、`collab-journal/<hash>.jsonl` 账本、`settings.json` 全局设置、`input-reviews/<hash>.json` 输入审核账本。写操作只走对应 store / reviews / prefs，不直接改真实文件。
+- 纯客户端改动刷新页面；宿主改动需重载插件宿主进程或重启 DSH Desktop。测试和诊断不写真实用户状态，UI smoke 使用临时 stateDir。
 
-## 3. 必须保留的不变量
+## 3. v0.23.0 输入预审：改行为先读这一节
 
-- **原话只追加，永不改写**；条目 / 需求 / 设计变更只追加事件或新版本，撤回复用 `retired` 状态并可恢复。历史迁移也不得改写 `utterances` 原文或协作账本。模型校订只产生 `corrected` 候选/自动校订稿，`raw` 永久逐字保留。
-- **手写与明确确认的人类内容受保护**：`isHumanOwned`（`lib/core.js:524`，判断 `protectedByHuman` 或 `by.role === 'human'`）决定 agent 能否改 / 撤回目标与条目；解析器自动提取的目标 / 条目 `by` 为 `REQUEST_PARSER`（`lib/core.js:271`）且 `autoParsed:true`，不带 `protectedByHuman`。`intake_record` 未确认不覆盖已由用户拥有的目标。模型自动校订发送时调用 `intake_record` 不带 `confirmed:true`，因此产生的是自动条目；只有用户编辑草稿后明确确认才写 `confirmed:true`。
-- **五类说明只有一处权威**：`KINDS`（`lib/core.js:47-87`），每类有 `label / hint / definition / useFor / notFor / placeholder`；`publicState`（`lib/core.js:400`，kinds 投影在 `416-418`）下发给前端。新增 / 修改说明只改 `KINDS`，不要在前端加第二份文案；`KIND_ORDER:9` 只规定展示顺序。`KIND_COPY / KIND_FALLBACK` 已删除，不要再加回。
-- **引用只是背景**：`quotes` 供审阅，绝不进入自动 `goal / constraints / tasks`；只有引用之后同一句中真正可执行的诉求才可进入草案。模型预审也必须逐字保留 `analyzeRequest(original).quotes` 的每段引用，`normalizeInputReview` 之后再核对 `corrected.includes(q)`，任一缺失（`QUOTE_MUTATED`）就拒绝整次模型结果，不重试、不采用。不要把模型输出当成"用户确认"。
-- **模型只做预审，发送仍由宿主完成**：原生 `Enter` 路径 `intake_prepare` 只产生 review 与解析草案；提交由客户端调用 DSH `inputActions.submit()`。模型不可用/超时/输出异常（`modelReviewFor` 的 `catch`，`index.js:802-825`）返回 `status:'unavailable', corrected:raw, needsChoice:false`，不阻断原文发送。低置信度时 `needsChoice:true`：原生路径取消 Enter、保留草稿、等右侧审核卡决定；侧栏预览路径只显示提示，由用户明示确认。
-- **状态读时迁移**：旧自动内容的修正只在 `load`（`lib/core.js:435`）里做；`commit` 只落盘并追加事件。调整迁移逻辑前先备份实际的 `<DSH_HOME>/state/codrive/workspaces`，真实工作区数据不要拿来做迁移测试。
-- **改条目走 store 方法**，不要直接写文件；新字段在 `addEntry` / `updateEntry` / `commit` 处校验并补测试。输入上限在 `LIMITS`（`lib/core.js:13`）和 `MAX_BODY`（`index.js:51`）；模型结果上限在 `lib/input-review.js:60-97`（正文长度、30 个 corrections、4 个 options、80/240 字说明等）。
-- **更新时间只能来自服务端档位**：唯一档位列表是 `lib/update.js:9` 的 `UPDATE_CHECK_MINUTES`（含标签的是 `UPDATE_CHECK_OPTIONS:11-18`）；客户端只能从 `settings.updateCheckOptions` 渲染并提交其中一个 `minutes`。后端 `prefs.setUpdateCheckMinutes` 与 rpc 都会校验；不要信任客户端直接传入任意毫秒或分钟。保存后必须同时更新 checker 缓存有效期和 scheduler 的 interval，并在插件卸载时清理定时器。
-- **更新只提醒、不自动执行**：远端仅用于比较版本和展示链接，不下载、不安装、不执行代码，也不上报本地状态。`update_check` 不写入协作账本；不要把它并入 `set_settings` 或修改 `updateStatus` 以外的消息。
-- **输入审核账本是提醒记录，不是业务共识**：`input-reviews/<hash>.json` 每工作区最多 16 条；`add` 会把旧的待处理 `needs_choice/notice/unavailable` 标为 `superseded`，不删除旧 raw；不可读文件容错返回空。`reviews.update` 不允许覆盖 `id/createdAt`，`retire`/`dismiss` 仅改审核状态，不删除原话，也不自动写共享简报 human 条目。
-- 插件不覆盖宿主权限机制；`auto` 只自动回答带推荐的问题，不修改 DSH 审批策略。
+### 目标与边界
 
-## 4. `index.js` 宿主地图
+- 用户按一次回车后，普通错字、同音字、漏字、措辞偏好、低置信度校订由插件自行处理：采用合理读法，以修正稿继续原生发送。**不要把这些变成待确认，也不要要求用户再按一次发送。**
+- 只有「至少两种可执行理解，且会实质改变执行计划（目标、产物、范围、顺序、文件、约束、验收）」的具体歧义才拦住本次发送。必须醒目：入口红色 `需要确认理解 · N 条消息未发送`，侧栏红底 `role=alert` 卡说明计划会怎么变，并给 2–4 个可执行选项。冲突未解决不得提交或冒充人工签收。
+- 自动采用是系统审计，不是用户确认。审核状态、`signoff.status: 'auto'`、`by.role: 'system'` 与「系统自动采用并提交，不是你的确认」文案必须一致。只有真正的人工动作才写 `signed`。原文 `raw` 永不改。
+- 用户词典只约束模型校订，不是指令；引用、转述、代码原样保留，不作当前任务。词典命中某片段但模型未按约束保留时，只把那个片段回退为原文；其余合理校订仍可自动采用。
+- 模型只预审，DSH 仍是实际发送者：客户端把修正稿放进原生输入并调用 `inputActions.submit()` 一次，不发送任何路由信封。模型失败 / 超时 / 输出异常用原文继续，不阻断。
 
-| 锚点 | 内容 |
-| --- | --- |
-| `:34 / :45-51` | `createInputReviews` / `requestInputReview` 导入；插件名、`PROMPT_NAME`（`codrive:brief-digest`）、`PROMPT_ORDER`、`MAX_BODY`；`:59-60` 停用 / 暂停仍允许的 RPC 白名单 |
-| `:64 / :84 / :92 / :95 / :102 / :108 / :115 / :122 / :133` | 费用 / 暂停集合 / 单会话暂停判定与设置 / `agentUsable` / `service` / `logWarn` / `actorOf` / `prefsOf` |
-| `:137 / :149 / :157 / :177` | 工作区解析：`detectedWorkspaceForAgent`、工具用 `workspaceForAgent`、RPC 用 `workspaceForSession`、`identifyIn` 主会话认领与 worker 归属 |
-| `:192 / :203 / :230 / :276 / :285` | `scopedWorkerText`；`invalidateSpecLanes`；`renderMainContext`（极小主提示）；`coordinationMessage`；`deliverAnswer` |
-| `:334 / :342 / :345 / :357 / :372 / :381` | `outputText` / `errText` / `liveAgent` / `capacityForRoot` / `observeCapacities` / `laneQueueFor` |
-| `:386 / :442 / :476 / :493 / :497 / :511` | `startLane` / `pumpOnce` / `pumpWorkspace` / `schedulePump` / `interruptChild` / `deliverLaneUpdate` |
-| `:546 / :556 / :584 / :604 / :638 / :680` | `pauseLane` / `resumeLaneWork` / `newLaneInput` / `fallbackRoute` / `startRouter` / `onSubagentFinished` |
-| `:747 / :761 / :773 / :793` | `deliverAutoAnswers` / `workspaceReport` / `settingsPayload` / `modelReviewFor`（0.20.0 调用模型并把失败归一为 `unavailable`） |
-| `:828 / :1180` | `rpc` / `statusFor` |
-| `:1185 / :1205 / :1214` | `readJson` / `sendJson` / `makeHandler`（`update_check` 在 `:1229-1233`；`makeHandler` 多收 `reviews` 参数并传给 rpc） |
-| `:1247-1396` | 工具参数 schema 与精简后的说明：`briefParameters:1247`、`askParameters:1261`、`textOutput:1292`、`BRIEF_DESCRIPTION:1297`、`ASK_DESCRIPTION:1302`、`DISPATCH_DESCRIPTION:1309`、`dispatchParameters:1314`、`laneParameters:1334`、`specParameters:1348`、`historyParameters:1383`、`verifyParameters:1396` |
-| `:1408 / :1417 / :1423-1444` | `apply` / `reviews = createInputReviews(...)` / `createUpdateChecker`、`applyUpdateInterval`、scheduler 启动与清理 |
-| `:1558 / :1631 / :1661 / :1700 / :1725 / :1791 / :1852 / :1941` | 8 个工具的 `ctx.tools.register`：spec / history / verify / progress / brief / ask / dispatch / lane |
-| `:1998 / :2020 / :2027-2028` | 系统提示回调 / `subagent/end` / `makeHandler(...reviews)` 与 `webServer.register` |
+### 后端链路与锚点
 
-`rpc` 分支（`index.js`）：`state` 881、`cost_summary` 883、`claim_primary` 885、`set_session_paused` 887、`translate` 892、`set_workspace_override` 901、`restore_spec` 915、`set_goal` 920、`clear_goal` 924、`add_entry` 928、`update_entry` 932、`retire_entry` 939、`restore_entry` 943、`answer` 947、`retry_delivery` 957、`set_policy` 975、**`intake_analyze` 987、`intake_prepare` 1014、`intake_review_decide` 1039、`intake_review_dismiss` 1054**、`intake_record` 1061、`intake_confirm` 1118、`utterance` 1144、`lane_pause` 1159、`lane_resume` 1164、`lane_veto` 1169。加 RPC 时改 `rpc` 的 switch，校验用 `CoDriveError('INVALID_FIELD', …)`，考虑是否进 `:59-60` 白名单并测门控；改返回形状时同步 client 与宿主契约测试。`rpc` 的 `persisted()`（`:859-879`）在 state 里附加 `inputReviews: reviews ? reviews.list(workspace) : []`（`:867`）。
+1. `INPUT_REVIEW_SYSTEM`（`lib/input-review.js:10`，规则正文 `:11-18`）明确小错直接继续、confidence 低不等于询问、只有 `planImpact=true` 才 `needsChoice=true`。改提示时同步校验与回归。
+2. `buildInputReviewPrompt`（`:173`）把原话作为 DATA 并给受保护引用/词典；`requestInputReview`（`:295`）调模型、重试/超时并回传候选。`protectReviewDictionary`（`:150`）做片段级保护。
+3. `normalizeInputReview`（`:192-282`）是权威校验；候选字段上限在函数开头；`planImpact = candidate.planImpact === true && Boolean(planDifference || describedOptions)` 在 `:252`；必须 question 非空、options>=2 才构造 ambiguity；`needsChoice = planImpact`（`:268`），非计划歧义清空 ambiguity；返回 `reviewVersion: 2`。模型的普通 `confidence: low`、`needsChoice: true`、语气偏好都不足以形成确认。
+4. `createInputReviews`（`:358`）是账本。`normalizeItem` 迁移旧草稿：`legacy = item.reviewVersion !== 2`；旧未发送待确认（`needs_choice/notice/unavailable/preview/resolved`）→ `superseded`、系统 superseded 签收、`signoffHistory` 的 `auto_retired`，不当作已发送。旧 `applied` 保留迁移为人工签收。`add` 仍取代旧待确认稿，不删原文，最多 16 条。
+5. `adopt(workspace, id, { text })`（`:523`）只接受插件修正稿。带 `needsChoice` 或 `ambiguity.planImpact` 的记录抛 `REVIEW_NEEDS_CONFIRMATION`，不会写入系统签收；其他只改 `status: 'applied'`、`appliedText` 和 `signoff.status: 'auto'`，追加 `auto_applied` 留痕。人工 `sign` 保持 signed；`withdraw` 只撤回仍在待处理的草稿；`dismiss` 对已 auto 只收起提示、不改系统签收。
+6. `modelReviewFor`（`index.js:799`）给模型解析、词典并归一失败；`rpc intake_prepare`（`:1057`）返回持久化 review，并且仅当存下的 `needsChoice === true && ambiguity.planImpact === true` 才返回 `needsChoice: true`。`intake_record`（`:1135`）收到 `autoApplied: true` 时：计划冲突在写原话 / 条目 / 账本之前拒绝；普通输入写原话与解析草案，再 `reviews.adopt(...)` 记录系统自动采用；不写人工确认。其他审核 RPC 在 `:1084`（decide）、`:1099`（correction）、`:1108`（signoff）、`:1120`（dismiss）、`:1127`（withdraw）。
 
-### 0.22.2 慢预审：迟到结果只能撤回自己的提案（当前修改入口）
+### 客户端锚点
+
+- `reviewNeedsAttention`（`client.js:1736`）只承认未签收的 `needs_choice + needsChoice + planImpact=true`；`reviewAutomaticallyApplied`（`:1743`）只认 applied + auto + 确有校订变更。入口 `data-input-review-count` 和红色标签只计 attention，不把已自动处理的小错再挂徽标。
+- `FlowTab`（`:1748`）的 `renderInputReview`（`renderInputReview` 定义在其内部，约 `:1990`）：自动采用卡显示「已自动采用 · 无需确认」及原文→修正稿，系统自动采用行不给接受/忽略/签收按钮；普通待处理也不阻发送。计划冲突显示 `.cdv-conflict-alert[role=alert][data-testid=input-review-conflict-alert]`，显示问题、`planDifference` 和选项，隐藏通用发送按钮。
+- 自动留痕是折叠区 `details[data-testid=input-review-auto-log]`（约 `:2164`），摘要「已自动处理 N 条输入 · 无需你确认（查看留痕）」；只列确自动采用的记录，不把没改字的 clean 记录计入。人工签收文案与 `signoff.status: 'auto'` 分开。
+- `EntryButton`（`:2830`）是原生输入关键路径：`attempt` 记录草稿版本与所有权，`attemptRef` / `preparingRef` 防重复进入。`intake_prepare` 返回冲突 → 保留草稿、什么也不提交，打开侧栏并派发 `codrive:focus-attention`（detail sessionId + tab:'flow'）；否则把 `correctedText` 写入原输入、`actions.submit()` 一次、清空草稿，再 `intake_record autoApplied:true`，并派发 window `focus` 唤醒入口和已开侧栏的实时数据钩子。
+- 迟到结果只能撤回自己：预审等待期间用户改了草稿、原生已经直接发送或输入阶段已变化，`userTookOver()` 成立时不采用、不覆盖、不再发送；`intake_review_withdraw` 留下系统撤回原因。原输入直接提交时宿主已经发过原话，所以撤回不会再发修正稿。
+- 红色入口按钮 `button.cdv-entry-conflict[data-testid=codrive-entry-conflict]` 在 `:3069`；样式 `.cdv-entry-conflict` 约 `:627`（红底高对比脉冲、`prefers-reduced-motion` 关闭动画），冲突卡 `.cdv-conflict-alert` 约 `:690`。改提示文案需同步 UI smoke。
+- 侧栏草稿预览是独立只读入口，不替代 DSH 原生发送；不把原生路径改回直接调用 DSH 消息路由。测试通过 `window.__ui.nativeInputs` / `actions.submit` 走真正的输入动作。
+
+## 4. 必须保留的不变量
+
+- **原话只追加，永不改写**；条目 / 需求 / 设计变更只追加事件或新版本，撤回复用状态并可恢复。历史迁移不改原文或账本。模型校订仅是候选 / 自动采用的文本，raw 永久逐字保留。
+- **手写与明确确认的人类内容受保护**：`isHumanOwned` 决定 agent 能否改 / 撤回目标与条目。解析器自动提取带 `REQUEST_PARSER`（`lib/core.js:440`）与自动标记，不冒充人工。自动校订发送写系统采用；只有用户明确编辑并确认才写人工确认。
+- **五类说明单一权威**：`KINDS`（`lib/core.js:79`）为说明来源，`publicState` 下发给前端；不要在前端复制第二份定义。
+- **引用只是背景**：`analyzeRequest`（`lib/intake.js:206`）提取的 quotes 不进自动目标/约束/任务；模型必须原样保留每段，缺失拒绝结果，不采用。输入预审不把模型输出当用户确认。
+- **模型失败不阻断**：不可用 / 超时 / 输出异常回退原文且 `needsChoice:false`；不要改成失败就卡住回车。只有后端的计划歧义标记能阻挡发送。
+- **状态读时迁移、写入集中**：改字段先改对应 store / 校验并补测试；不要直接写状态文件或拿真实工作区测试迁移。
+- **缓存友好主提示**：不要将动态简报 / 目标 / 输入审核卡塞进主系统提示；按需工具与实时 UI 已各自负责。
+- **更新只提醒、不自动执行**：远端仅比较版本与提供链接，不下载、不安装、不上报本地状态；设置档位唯一来源在 `lib/update.js:9-18` 与服务端校验。
+- 输入审核账本是提醒 / 审计，不是业务共识；审核操作不自动写共享简报 human 条目。插件不覆盖宿主权限与工具审批。
+
+## 5. 修改与验证手册
+
+- 改提示或阈值：`lib/input-review.js:10-18`、`:192-282`；回归 `test/input-review.test.mjs`，再跑 `test/host.test.mjs`。确认普通校订仍自动发送，只有具体 planImpact 拦。
+- 改确认卡 / 自动采用展示：`client.js` 的 `reviewNeedsAttention`、`renderInputReview`、`FlowTab` 的 attention/auto 分区、`EntryButton` 与 CSS；同步 `scripts/ui-smoke.mjs` 的 v0.23 场景和 README。
+- 加审核状态 / 字段：后端 normalize、原子 commit、迁移、`adopt/sign/withdraw/dismiss` 语义 + 宿主 RPC 契约 + 客户端计数 / 文案 + UI 回归成套修改。不要把系统 auto 改成 signed。
+- 改用户词典：`lib/prefs.js` 校验、`index.js` 设置 RPC 与 `modelReviewFor`、`lib/input-review.js` 提示和片段保护、客户端词典卡与测试。
+- 加协作工具 / RPC：`index.js` 参数 schema 与 `ctx.tools.register`（或 rpc switch），先做启用、暂停、工作区、actor、身份门控；业务只走 store/journal，并考虑精简说明与 schema 总量回归。
+- 改目标 / 条目 / 状态：`lib/core.js` 的 KINDS、store 方法、load 迁移、commit；不覆盖人类内容，不丢目标；补 `test/core.test.mjs` 与宿主测试。
+- 改任务进度：`lib/progress.js` 的状态机与限制 → `index.js` 的 `codrive_progress` 与存储 -> `client.js` 的 ProgressTab / 重试；补 `test/progress.test.mjs` 与 UI smoke。
+- 改更新设置：`lib/update.js:9-18` 档位、`lib/prefs.js` 校验、`index.js` settingsPayload 与定时器重排、`client.js` 设置控件，跑 update/host/persist 回归。
+
+### 运行检查（发布前全部重跑）
+
+1. `npm run check`：语法覆盖 Node 文件与客户端。
+2. `npm test`：当前基线 **96 项通过 / 0 失败**。包括 core、intake、translate、update、progress、input-review（自动采用状态 / 严格 planImpact / 旧稿迁移 / 词典片段 / 引用保护）与 host（普通小错同次走完 autoApplied、低置信度自动继续、计划冲突不发送且不写半账、人工选择后保留 human 签收）。
+3. `DSH_REACT_LIB=<解包后的 React 运行库目录> npm run ui-smoke`：真实 React DOM + Edge headless。若环境缺路径，从安装 app.asar 临时解包取 `dsh/node_modules/@deepseek-ai/dsh-client-ui-react/lib/client.{rolldown-runtime,react,react-dom,react-dom-client}.js`，不写进仓库。v0.23.0 场景已覆盖：错字一次回车自动发送并系统审核、低置信度措辞自动继续、词典保护回退、计划歧义红 alert/不发送、选择后才发送并人工签收、慢预审撤回、编辑后迟到结果不覆盖。保留任务进度与重试回归。
+4. `git diff --check`、`git status --short`、检查跟踪文件无临时路径 / 解包目录 / 本机私密信息。版本改动同步 `package.json`、README 顶部与版本节、本文件；CHANGELOG 如存在则补。插件不发版 npm，远端仓库为 GitHub `Read-More-Books/dsh-codrive`，发布前核对 origin/main 与本地提交，别强推。
+
+---
+
+## 历史修改地图（0.22.2 及更早；仅供追溯，行号与旧规则不要照搬）
+
+### 0.22.2 慢预审：迟到结果只能撤回自己的提案（历史）
 
 - **竞争条件**：`EntryButton`（`client.js:2797`）在原生 `Enter` keydown 捕获阶段阻止宿主发送，先调 `intake_prepare`，拿到校订结果才可能 `toNative` + `actions.submit()`。旧实现没有记录这份提案属于哪一次输入；等待模型期间用户继续打字或点 DSH 原生发送后，迟到的 `toNative` 会覆盖新草稿，`actions.submit()` 还会把已经发送过的旧稿再发一次。原生发送当前走 `window.__ui.nativeInputs.get(...).actions.submit()`，测试模拟见 `scripts/ui-boot.js` 的 `inputRow().actions.submit`，不要绕过真实原生入口只测插件草稿。
 - **客户端所有权校验**：`EntryButton` 的 `attemptRef` 保存 `{text, originalDraft, draftRev, manualObserved, ownSubmit}`，`nativeDraft/nativePhase/nativeDraftRev` 来自宿主的 `useInput`；非插件发起的 `phase` 变化先记 `manualObserved`。`userTookOver()` 在每次可能改变原生输入或发送之前检查：人工已发送、草稿内容或修订号变化、不在 plain/idle、或者 attempt 已被新预审取代时，立刻放弃旧提案。成功响应走 `withdraw`，模型异常也先检查同一条件下再回退，不得无条件原文提交。`finally` 只清理仍属于当前 attempt 的 `preparing` 状态；不要清掉后来那次预审的忙态。要改这段时先读 `client.js:2797-2965`，不要改变 `ownSubmit` 与撤回路径的区别。
