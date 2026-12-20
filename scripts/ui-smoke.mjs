@@ -1267,46 +1267,67 @@ try {
       && await evaluate(`document.querySelector('[data-testid="progress-step-impl"]').dataset.status === 'needs_review' && document.querySelector('[data-testid="tab-progress-count"]').textContent === '1'`);
   });
 
-  // v0.22 retry regression: a stale sidebar survives a failed refresh and its
-  // button both spins and recovers; a first-load failure keeps a clickable
-  // launcher instead of leaving the old "retry" text with no handler.
+  // v0.26 connectivity regression: a restored/inactive sidebar must read on
+  // startup rather than wait for a click. A failed read keeps the last view
+  // useful, announces automatic reconnection, retries without interaction,
+  // and still lets the user trigger a retry immediately.
   stateUnavailable = true;
+  const requestsBeforeSidebarOutage = stateRequests;
   await evaluate(`window.dispatchEvent(new Event('focus'))`);
-  await waitFor('failed sidebar refresh keeps the last view and offers a retry button', () => evaluate(`(() => { const b = document.querySelector('[data-testid="sidebar-retry"]'); return !!b && b.dataset.retrying === 'false' && !b.disabled && !!document.querySelector('[data-testid="progress-card"]') && b.closest('[role="alert"]').textContent.includes('模拟断线：共驾台暂时无法读取'); })()`));
-  stateDelayMs = 450;
-  const attemptsBeforeSidebarRetry = stateRequests;
-  await evaluate(`document.querySelector('[data-testid="sidebar-retry"]').click()`);
-  await waitFor('sidebar retry visibly enters its busy state while the request is pending', () => evaluate(`(() => { const b = document.querySelector('[data-testid="sidebar-retry"]'); return !!b && b.dataset.retrying === 'true' && b.disabled && b.textContent === '正在重试…'; })()`));
-  await waitFor('a failed manual sidebar retry settles back to an actionable button with the error still visible', async () => stateRequests > attemptsBeforeSidebarRetry && await evaluate(`(() => { const b = document.querySelector('[data-testid="sidebar-retry"]'); return !!b && b.dataset.retrying === 'false' && !b.disabled && b.textContent === '重试' && b.closest('[role="alert"]').textContent.includes('模拟断线：共驾台暂时无法读取'); })()`));
+  await waitFor('a failed visible refresh keeps the old progress view and announces automatic reconnection', async () => stateRequests > requestsBeforeSidebarOutage && await evaluate(`(() => {
+    const b = document.querySelector('[data-testid="sidebar-retry"]');
+    const alert = document.querySelector('[role="alert"][data-auto-reconnect="true"]');
+    return !!b && b.dataset.retrying === 'false' && !b.disabled && b.textContent === '立即重试'
+      && !!alert && alert.textContent.includes('正在自动重连') && alert.textContent.includes('模拟断线：共驾台暂时无法读取')
+      && !!document.querySelector('[data-testid="progress-step-impl"][data-status="needs_review"]');
+  })()`));
   stateUnavailable = false;
-  stateDelayMs = 450;
-  const attemptsBeforeSidebarRecovery = stateRequests;
+  stateDelayMs = 220;
+  const attemptsBeforeManualSidebarRetry = stateRequests;
   await evaluate(`document.querySelector('[data-testid="sidebar-retry"]').click()`);
-  await waitFor('sidebar retry again becomes disabled while reconnecting', () => evaluate(`(() => { const b = document.querySelector('[data-testid="sidebar-retry"]'); return !!b && b.dataset.retrying === 'true' && b.disabled; })()`));
-  await waitFor('successful sidebar retry clears the error and restores live updates', async () => {
-    return stateRequests > attemptsBeforeSidebarRecovery && await evaluate(`!document.querySelector('[data-testid="sidebar-retry"]') && !document.querySelector('[data-testid="codrive-entry-error"]') && !!document.querySelector('[data-testid="progress-step-impl"][data-status="needs_review"]')`);
-  });
+  await waitFor('manual sidebar retry still gives immediate busy feedback', () => evaluate(`(() => { const b = document.querySelector('[data-testid="sidebar-retry"]'); return !!b && b.dataset.retrying === 'true' && b.disabled && b.textContent === '正在重试…'; })()`));
+  await waitFor('successful manual retry clears the error without losing the current progress view', async () => stateRequests > attemptsBeforeManualSidebarRetry && await evaluate(`!document.querySelector('[data-testid="sidebar-retry"]') && !document.querySelector('[data-testid="codrive-entry-error"]') && !!document.querySelector('[data-testid="progress-step-impl"][data-status="needs_review"]')`));
   stateDelayMs = 0;
 
-  // Reload while the endpoint is down: this is the scenario that previously
-  // removed the composer launcher entirely. The entry retry must stay mounted.
+  // No click in this second outage: the timer itself must probe again while
+  // the service is still down, then restore both surfaces once it returns.
+  stateUnavailable = true;
+  await evaluate(`window.dispatchEvent(new Event('focus'))`);
+  await waitFor('a second outage shows the same automatic reconnect banner', () => evaluate(`(() => { const b = document.querySelector('[data-testid="sidebar-retry"]'); return !!b && b.dataset.retrying === 'false' && b.textContent === '立即重试' && !!document.querySelector('[role="alert"][data-auto-reconnect="true"]'); })()`));
+  const failedAutomaticRequests = stateRequests;
+  await waitFor('automatic backoff issues another request while the service is still unavailable', async () => stateRequests > failedAutomaticRequests, 8_000);
+  stateUnavailable = false;
+  const requestsBeforeAutomaticRecovery = stateRequests;
+  await waitFor('automatic retry alone restores the sidebar with no click and clears the error', async () => stateRequests > requestsBeforeAutomaticRecovery && await evaluate(`!document.querySelector('[data-testid="sidebar-retry"]') && !document.querySelector('[role="alert"][data-auto-reconnect="true"]') && !!document.querySelector('[data-testid="progress-step-impl"][data-status="needs_review"]')`));
+  stateDelayMs = 0;
+
+  // Reload while the endpoint is down, then restore a collapsed/native-inactive
+  // sidebar in the same shape as DSH startup. The inactive page must still read
+  // and recover on its own; the composer entry shows the same reconnect state.
   stateUnavailable = true;
   await cdp('Page.reload', { ignoreCache: true });
-  await waitFor('initial state failure still renders an actionable composer retry entry', () => evaluate(`window.__uiReady === true && (() => { const e = document.querySelector('[data-testid="codrive-entry-error"]'); const b = document.querySelector('[data-testid="codrive-entry-retry"]'); return !!e && e.dataset.state === 'error' && !!b && b.dataset.retrying === 'false' && !b.disabled && b.textContent.includes('共驾台 · 重试'); })()`), 20_000);
-  stateDelayMs = 450;
-  const attemptsBeforeEntryRetry = stateRequests;
-  await evaluate(`document.querySelector('[data-testid="codrive-entry-retry"]').click()`);
-  await waitFor('entry retry shows pending feedback while the failed request is in flight', () => evaluate(`(() => { const b = document.querySelector('[data-testid="codrive-entry-retry"]'); return !!b && b.dataset.retrying === 'true' && b.disabled && b.textContent === '正在重试…'; })()`));
-  await waitFor('a failed entry retry returns to its retry label and does not get stuck', () => evaluate(`(() => { const b = document.querySelector('[data-testid="codrive-entry-retry"]'); return !!b && b.dataset.retrying === 'false' && !b.disabled && b.textContent.includes('共驾台 · 重试') && !!document.querySelector('[data-testid="codrive-entry-error"]'); })()`));
-  assert.ok(stateRequests > attemptsBeforeEntryRetry, 'entry retry issued a new state request after the failed one');
+  await waitFor('initial state failure shows an automatically reconnecting composer entry with a still-usable retry button', () => evaluate(`window.__uiReady === true && (() => { const e = document.querySelector('[data-testid="codrive-entry-error"]'); const b = document.querySelector('[data-testid="codrive-entry-retry"]'); return !!e && e.dataset.state === 'error' && e.dataset.autoReconnect === 'true' && !!b && b.dataset.retrying === 'false' && !b.disabled && b.textContent.includes('共驾台 · 自动重连中') && b.title.includes('插件正在自动重连'); })()`), 20_000);
+  await evaluate(`window.__ui.showTab('sess-ui'); window.__ui.setVisible(false)`);
+  await waitFor('a restored inactive sidebar reads and reports automatic reconnection even though it was not opened or clicked', () => evaluate(`(() => {
+    const p = document.querySelector('.cdv-page');
+    const e = p && p.querySelector('[data-testid="codrive-entry-error"]');
+    return !!p && p.dataset.visible === 'false' && !e && !!document.querySelector('[data-testid="codrive-entry-error"][data-auto-reconnect="true"]');
+  })()`));
+  const hiddenRetry = await waitFor('a native-inactive sidebar shows its own automatic reconnect notice with the last saved progress still present in state', async () => {
+    return await evaluate(`(() => { const p = document.querySelector('.cdv-page[data-visible="false"]'); const empty = p && p.querySelector('.cdv-empty[data-auto-reconnect="true"]'); const banner = empty && empty.querySelector('[data-testid="sidebar-retry-empty"]'); return !!empty && empty.textContent.includes('正在自动重连共驾台') && empty.textContent.includes('插件会自动重试') && !!banner && !banner.disabled && banner.textContent === '立即重试' && !p.querySelector('[data-testid="progress-step-impl"]'); })()`);
+  });
+  assert.equal(hiddenRetry, true, 'hidden sidebar reported reconnecting');
   stateUnavailable = false;
-  stateDelayMs = 450;
-  const attemptsBeforeEntryRecovery = stateRequests;
-  await evaluate(`document.querySelector('[data-testid="codrive-entry-retry"]').click()`);
-  await waitFor('entry retry pending state is observable before success', () => evaluate(`(() => { const b = document.querySelector('[data-testid="codrive-entry-retry"]'); return !!b && b.dataset.retrying === 'true' && b.disabled; })()`));
-  await waitFor('successful entry retry replaces the error with the live collaboration entry', async () => stateRequests > attemptsBeforeEntryRecovery && await evaluate(`!document.querySelector('[data-testid="codrive-entry-error"]') && !!document.querySelector('[data-testid="codrive-entry"]') && document.querySelector('[data-testid="codrive-entry"]').dataset.progressReviewCount === '1'`));
-  await evaluate(`window.__ui.showTab('sess-ui')`);
-  await waitFor('the reloaded sidebar reconnects and still shows the pending progress step', () => evaluate(`!document.querySelector('[data-testid="sidebar-retry"]') && !!document.querySelector('[data-testid="progress-step-impl"][data-status="needs_review"]')`));
+  const requestsBeforeHiddenRecovery = stateRequests;
+  await waitFor('the inactive sidebar and composer entry recover automatically from a startup outage without any click', async () => stateRequests > requestsBeforeHiddenRecovery && await evaluate(`(() => {
+    const p = document.querySelector('.cdv-page[data-visible="false"]');
+    const entry = document.querySelector('[data-testid="codrive-entry"]');
+    return !document.querySelector('[data-testid="codrive-entry-error"]') && !!entry && entry.dataset.progressReviewCount === '1'
+      && !!p && !p.querySelector('[data-auto-reconnect="true"]')
+      && !!p.querySelector('[data-testid="progress-step-impl"][data-status="needs_review"]');
+  })()`), 12_000);
+  await evaluate(`window.__ui.setVisible(true)`);
+  await waitFor('making the already recovered native sidebar visible shows real state immediately without another retry', () => evaluate(`(() => { const p = document.querySelector('.cdv-page[data-visible="true"]'); return !!p && !p.querySelector('[data-auto-reconnect="true"]') && !document.querySelector('[data-testid="sidebar-retry"]') && !!p.querySelector('[data-testid="progress-step-impl"][data-status="needs_review"]'); })()`));
   stateDelayMs = 0;
 
   progressOut = await tool('codrive_progress', { action: 'cancel', reason: '发布完成，关闭旧清单' }, 'sess-ui');
@@ -1329,7 +1350,7 @@ try {
       })();
   })()`));
 
-  console.log(`UI smoke OK v0.25.0: task acceptance criteria keep stable ids and requirement bindings in worker and main context; checks carry item-specific evidence, reviewer, time, baseline version and fingerprint; a design change invalidates only affected evidence with reason and preserves old evidence, independent criteria keep their old evidence, and re-verifying one item cannot revive or overwrite unaffected results. superseded decisions, old versions, retired requirements, resolved questions, recent activity and unconfirmed drafts start folded but stay expandable; the server attention projection supplies the same live actionable counts to the sidebar and entry, with zero for read-only siblings; stale real edits are rejected and refreshed, while send/pause/review flow actions are not blocked by concurrent writes; rapid duplicate clicks make one RPC and one native submission. v0.23.2: unconfirmed automatic and agent drafts stay in a default-closed shelf and move live when confirmed; repeated ordinary messages no longer accumulate task-note drafts; ordinary typo and low-confidence wording fixes are auto-adopted and submitted with one native Enter, with system (not human) sign-off and a quiet audit log; the busy hint waits about a second and disappears on native take-over or edit; dictionary protection preserves the original fragment; only a concrete plan-changing ambiguity stops submission behind a high-contrast alert with explicit interpretations; choosing sends once with human sign-off; slow-review and edited-draft paths withdraw late results without duplicate sends or overwrites. Task progress keeps human-only verify/reopen, evidence/blockers and live attention routing; cancelling a finished checklist archives its steps without stale pending labels or a badge; failed refresh/entry retry remains actionable; plus update reminder on both sidebar and settings, shared forced-check refresh, persisted auto-check interval choices and live reschedule; stable adaptive polling and persisted active tab; composer + sidebar quick pause/resume; fresh-session guidance; consistent policy colours; native settings with bounded persisted recent-activity count; on-demand clearly labelled machine translation preserving original; keyboard/toggle folding without data loss; real folder detection plus reversible override warning; semantic colour hierarchy; native-composer draft sync; native right-sidebar page; unique-main identity and explicit takeover; read-only sibling UI; untruncated raw words only to main; living design versions/tombstones/restore; scoped worker; checkpoint; quiet self-report vs main-verified acceptance; persistent revocable policy; cross-workspace isolation.`);
+  console.log(`UI smoke OK v0.26.0: task acceptance criteria keep stable ids and requirement bindings in worker and main context; checks carry item-specific evidence, reviewer, time, baseline version and fingerprint; a design change invalidates only affected evidence with reason and preserves old evidence, independent criteria keep their old evidence, and re-verifying one item cannot revive or overwrite unaffected results. superseded decisions, old versions, retired requirements, resolved questions, recent activity and unconfirmed drafts start folded but stay expandable; the server attention projection supplies the same live actionable counts to the sidebar and entry, with zero for read-only siblings; stale real edits are rejected and refreshed, while send/pause/review flow actions are not blocked by concurrent writes; rapid duplicate clicks make one RPC and one native submission. v0.23.2: unconfirmed automatic and agent drafts stay in a default-closed shelf and move live when confirmed; repeated ordinary messages no longer accumulate task-note drafts; ordinary typo and low-confidence wording fixes are auto-adopted and submitted with one native Enter, with system (not human) sign-off and a quiet audit log; the busy hint waits about a second and disappears on native take-over or edit; dictionary protection preserves the original fragment; only a concrete plan-changing ambiguity stops submission behind a high-contrast alert with explicit interpretations; choosing sends once with human sign-off; slow-review and edited-draft paths withdraw late results without duplicate sends or overwrites. Task progress keeps human-only verify/reopen, evidence/blockers and live attention routing; cancelling a finished checklist archives its steps without stale pending labels or a badge; failed refresh/entry retry remains actionable; startup and restored inactive sidebars read immediately and auto-retry with visible reconnect status, retaining the last view and clearing without a click once service returns; plus update reminder on both sidebar and settings, shared forced-check refresh, persisted auto-check interval choices and live reschedule; stable adaptive polling and persisted active tab; composer + sidebar quick pause/resume; fresh-session guidance; consistent policy colours; native settings with bounded persisted recent-activity count; on-demand clearly labelled machine translation preserving original; keyboard/toggle folding without data loss; real folder detection plus reversible override warning; semantic colour hierarchy; native-composer draft sync; native right-sidebar page; unique-main identity and explicit takeover; read-only sibling UI; untruncated raw words only to main; living design versions/tombstones/restore; scoped worker; checkpoint; quiet self-report vs main-verified acceptance; persistent revocable policy; cross-workspace isolation.`);
   console.log(`Final fixture v${st.version}: raw words=${(await apiState()).journal.rawCount}, design versions=${st.design.versions.length}, lanes=${st.lanes.length}, policy=${st.policy.mode}; ${prompts.length} prompts queued to main only.`);
 } catch (error) {
   console.error('UI smoke FAILED:', error.stack || error);

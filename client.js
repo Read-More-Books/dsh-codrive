@@ -1656,7 +1656,7 @@ window.__ModuleLoader__.load({
     // Each mounted surface owns a session-keyed feed. Switching sessions derives
     // an empty view immediately (never the previous workspace for one frame),
     // and successful mutations broadcast so the composer badge stays in sync.
-    function useCodriveData(sessionId, active, intervalMs) {
+    function useCodriveData(sessionId, intervalMs) {
       const key = sessionId || '';
       const blank = () => ({ key, view: null, error: '', flash: null, busy: '' });
       const [state, setState] = useState(blank);
@@ -1685,44 +1685,83 @@ window.__ModuleLoader__.load({
       }, [key]);
 
       const refresh = useCallback(async () => {
-        if (!key) return;
+        if (!key) return null;
         const seq = ++refreshSeq.current;
         try {
           const data = await call(key, 'state');
-          if (!mounted.current || keyRef.current !== key || seq !== refreshSeq.current) return;
+          if (!mounted.current || keyRef.current !== key || seq !== refreshSeq.current) return null;
           patch(key, (prev) => {
             if (prev.view && JSON.stringify(prev.view) === JSON.stringify(data.state) && !prev.error) return prev;
             return { ...prev, view: data.state, error: '' };
           });
+          return true;
         } catch (e) {
-          if (!mounted.current || keyRef.current !== key || seq !== refreshSeq.current) return;
+          if (!mounted.current || keyRef.current !== key || seq !== refreshSeq.current) return null;
           patch(key, { error: e.message || String(e) });
+          return false;
         }
       }, [key, patch]);
 
       useEffect(() => {
-        // Keep polling while globally off or locally paused: the quick toggle
-        // must remain available and reflect changes made from the settings page.
-        if (!key || !active) return undefined;
+        // Startup is a real connection attempt, even when DSH restored a
+        // collapsed/inactive sidebar or the page is in a background window.
+        // Keep polling while globally off or locally paused too: the quick
+        // toggle must stay available and reflect settings changed elsewhere.
+        // Once loaded, hidden pages use a slower heartbeat; a failure always
+        // retries (600ms → 6s) and never depends on the user pressing Retry.
+        if (!key) return undefined;
         let stopped = false;
         let timer = null;
-        const schedule = (ms) => { if (!stopped) timer = setTimeout(tick, ms); };
+        let failures = 0;
+        let running = false;
+        let followUp = false;
+        const hiddenNow = () => typeof document !== 'undefined' && document.visibilityState === 'hidden';
+        const clearTimer = () => { if (timer !== null) { clearTimeout(timer); timer = null; } };
+        const schedule = (ms) => {
+          clearTimer();
+          if (!stopped) timer = setTimeout(() => { timer = null; tick(); }, ms);
+        };
         const tick = async () => {
           if (stopped) return;
-          const hidden = typeof document !== 'undefined' && document.visibilityState === 'hidden';
-          if (hidden) { schedule(6000); return; }
-          await refresh();
+          if (running) { followUp = true; return; }
+          running = true;
+          clearTimer();
+          const ok = await refresh();
+          running = false;
+          if (stopped) return;
+          if (followUp) { followUp = false; schedule(0); return; }
+          // A manual refresh superseded this read. Resume automatically with
+          // a short normal check instead of leaving the feed without a timer.
+          if (ok === null) { schedule(Math.max(1500, intervalMs)); return; }
+          failures = ok ? 0 : failures + 1;
+          if (!ok) { schedule(Math.min(6000, 600 * (2 ** Math.min(failures - 1, 4)))); return; }
           const away = typeof document !== 'undefined' && document.hasFocus && !document.hasFocus();
-          // Hidden, unfocused panels back off to 6 s; mutations and regaining
-          // focus refresh immediately. Identical snapshots never re-render.
-          schedule(away ? Math.max(intervalMs, 6000) : Math.max(1500, intervalMs));
+          // Hidden pages need no rapid polling after a successful read, but
+          // they still check periodically. Visible/focused pages use the
+          // normal interval; unfocused ones back off to at least 6 s.
+          schedule(hiddenNow() ? Math.max(intervalMs, 15000) : (away ? Math.max(intervalMs, 6000) : Math.max(1500, intervalMs)));
         };
-        const onVisible = () => { if (!stopped && document.visibilityState === 'visible') { clearTimeout(timer); tick(); } };
-        document.addEventListener('visibilitychange', onVisible);
-        window.addEventListener('focus', onVisible);
-        schedule(Math.min(intervalMs, 800));
-        return () => { stopped = true; clearTimeout(timer); document.removeEventListener('visibilitychange', onVisible); window.removeEventListener('focus', onVisible); };
-      }, [key, active, intervalMs, refresh]);
+        const wake = () => {
+          if (stopped || hiddenNow()) return;
+          if (running) { followUp = true; return; }
+          clearTimer();
+          tick();
+        };
+        const onVisibility = () => { if (!hiddenNow()) wake(); };
+        document.addEventListener('visibilitychange', onVisibility);
+        window.addEventListener('focus', wake);
+        window.addEventListener('online', wake);
+        window.addEventListener('pageshow', wake);
+        tick();
+        return () => {
+          stopped = true;
+          clearTimer();
+          document.removeEventListener('visibilitychange', onVisibility);
+          window.removeEventListener('focus', wake);
+          window.removeEventListener('online', wake);
+          window.removeEventListener('pageshow', wake);
+        };
+      }, [key, intervalMs, refresh]);
 
       useEffect(() => {
         if (!key || typeof window === 'undefined' || typeof window.addEventListener !== 'function') return undefined;
@@ -2775,7 +2814,7 @@ window.__ModuleLoader__.load({
       const sessionId = props.sessionId;
       const info = typeof props.useTabInfo === 'function' ? props.useTabInfo() : null;
       const visible = !info || !info.tab || info.tab.visible !== false;
-      const { view, error, refresh, busy, mutate, flash, setFlash } = useCodriveData(sessionId, visible, 4000);
+      const { view, error, refresh, busy, mutate, flash, setFlash } = useCodriveData(sessionId, 4000);
       const updateNotice = useUpdateStatus();
       const [tab, setTab] = useState(() => readTab(sessionId));
       const [attentionFocus, setAttentionFocus] = useState(0);
@@ -2979,10 +3018,10 @@ window.__ModuleLoader__.load({
             error &&
               h(
                 'div',
-                { className: 'cdv-banner cdv-banner-bad', role: 'alert' },
+                { className: 'cdv-banner cdv-banner-bad', role: 'alert', 'data-auto-reconnect': 'true' },
                 h(Icon, { name: 'alert', size: 13 }),
-                h('span', { className: 'cdv-grow' }, view ? `刷新失败：${error}` : error),
-                h('button', { type: 'button', 'data-testid': 'sidebar-retry', 'data-retrying': retrying ? 'true' : 'false', disabled: retrying, onClick: retryNow }, retrying ? '正在重试…' : '重试'),
+                h('span', { className: 'cdv-grow' }, view ? `刷新失败，正在自动重连：${error}` : error),
+                h('button', { type: 'button', 'data-testid': 'sidebar-retry', 'data-retrying': retrying ? 'true' : 'false', disabled: retrying, onClick: retryNow }, retrying ? '正在重试…' : '立即重试'),
               ),
             view &&
               view.warning &&
@@ -2996,7 +3035,7 @@ window.__ModuleLoader__.load({
           'div',
           { className: 'cdv-body', role: 'tabpanel', id: `${idBase}-tabpanel`, 'aria-labelledby': `${idBase}-tab-${tab}`, tabIndex: 0 },
           !view && !error && h('div', { className: 'cdv-empty' }, h('div', { className: 'cdv-empty-desc' }, '正在读取当前工作区的简报…')),
-          !view && error && h('div', { className: 'cdv-empty' }, h('div', { className: 'cdv-empty-icon' }, h(Icon, { name: 'alert', size: 20 })), h('div', { className: 'cdv-empty-title' }, '暂时读不到简报'), h('div', { className: 'cdv-empty-desc' }, '共驾台服务可能正在重启或响应超时。请点击重试；已保存的内容不会丢失。'), h('button', { type: 'button', className: 'cdv-btn cdv-btn-primary', disabled: retrying, 'data-testid': 'sidebar-retry-empty', onClick: retryNow }, retrying ? '正在重试…' : '重试连接')),
+          !view && error && h('div', { className: 'cdv-empty', 'data-auto-reconnect': 'true' }, h('div', { className: 'cdv-empty-icon' }, h(Icon, { name: 'alert', size: 20 })), h('div', { className: 'cdv-empty-title' }, '正在自动重连共驾台'), h('div', { className: 'cdv-empty-desc' }, `服务可能正在重启或响应超时，插件会自动重试，也可以立即重试。已保存的内容不会丢失。${error ? `（${error}）` : ''}`), h('button', { type: 'button', className: 'cdv-btn cdv-btn-primary', disabled: retrying, 'data-testid': 'sidebar-retry-empty', onClick: retryNow }, retrying ? '正在重试…' : '立即重试')),
           view && (() => {
             const tabViews = [
               tab === 'flow' && h(FlowTab, { key: sessionId, view, sessionId, busy, mutate, flash, setFlash, draft, setDraft, refresh, compact, onCompact: setCompact }),
@@ -3018,7 +3057,7 @@ window.__ModuleLoader__.load({
     // Composer shortcut: a compact launcher + pending badge for the SAME native
     // right-sidebar page. It no longer mounts a floating panel of its own.
     function EntryButton({ sessionId, open, useInput, inputActions }) {
-      const { view, error, busy, mutate, refresh } = useCodriveData(sessionId, Boolean(sessionId), 5000);
+      const { view, error, busy, mutate, refresh } = useCodriveData(sessionId, 5000);
       const nativeDraft = typeof useInput === 'function' ? useInput((state) => (state && typeof state.draft === 'string' ? state.draft : '')) : '';
       const nativePhase = typeof useInput === 'function' ? useInput((state) => (state && typeof state.phase === 'string' ? state.phase : 'plain')) : 'plain';
       const nativeDraftRev = typeof useInput === 'function' ? useInput((state) => (state && typeof state.draftRev === 'number' ? state.draftRev : 0)) : 0;
@@ -3211,11 +3250,11 @@ window.__ModuleLoader__.load({
       // the "retry" text in the page without any way to get back in. Keep an
       // actionable entry while the sidebar says it cannot connect.
       if (!view && error) {
-        return h(React.Fragment, null, h('style', null, CSS), h('div', { className: 'cdv-entry-group', 'data-state': 'error', 'data-testid': 'codrive-entry-error' },
+        return h(React.Fragment, null, h('style', null, CSS), h('div', { className: 'cdv-entry-group', 'data-state': 'error', 'data-auto-reconnect': 'true', 'data-testid': 'codrive-entry-error' },
           h('button', {
             type: 'button', className: 'cdv-entry-btn', 'data-testid': 'codrive-entry-retry', 'data-retrying': entryRetrying ? 'true' : 'false',
-            disabled: entryRetrying, title: error || '暂时无法连接共驾台', 'aria-label': error || '暂时无法连接共驾台', onClick: retryEntry,
-          }, h(Icon, { name: 'retry', size: 12 }), h('span', null, entryRetrying ? '正在重试…' : '共驾台 · 重试')),
+            disabled: entryRetrying, title: `${error || '暂时无法连接共驾台'}；插件正在自动重连`, 'aria-label': `${error || '暂时无法连接共驾台'}；插件正在自动重连`, onClick: retryEntry,
+          }, h(Icon, { name: 'retry', size: 12 }), h('span', null, entryRetrying ? '正在重试…' : '共驾台 · 自动重连中')),
         ));
       }
       if (!view) return null;

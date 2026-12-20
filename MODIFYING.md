@@ -1,6 +1,6 @@
-# dsh-codrive 修改地图（v0.25.0）
+# dsh-codrive 修改地图（v0.26.0）
 
-> 基线：2026-12-20，`package.json` 0.25.0，Node v26.15.0。第一节和 `3.3 v0.25.0` 的行号是当前源码的 1-based 实测锚点；v0.24 及更早的正文是当时的设计/修改记录，新增代码会让旧行号漂移，改动后重新 grep 符号。当前行为以本段、源码和测试为准。分隔线以下是 0.22.2 及更早的历史地图，只用于追溯；其中「低置信度先拦住」「中等歧义也签收」等策略已被 0.23.0 取代。
+> 基线：2026-12-20，`package.json` 0.26.0，Node v26.15.0。第一节和下面 `v0.26.0：启动即自动读取，断线自动重连` 的行号是当前源码的 1-based 实测锚点；v0.25 及更早的正文是当时的设计/修改记录，新增代码会让旧行号漂移，改动后重新 grep 符号。当前行为以本段、源码和测试为准。分隔线以下是 0.22.2 及更早的历史地图，只用于追溯；其中「低置信度先拦住」「中等歧义也签收」等策略已被 0.23.0 取代。
 
 ## 1. 一分钟定位
 
@@ -9,6 +9,7 @@
 | 协作工具 / RPC / 提示注入 / 派发逻辑 / 更新检查调度接线 | `index.js`（宿主 + 编排） |
 | 输入模型提示、词典与引用保护、结果校验、自动采用与输入审核账本 | `lib/input-review.js` |
 | 原生回车预审、拦不拦、自动提交、红警示、审核卡与侧栏刷新 | `client.js` |
+| 启动立即读取、后台心跳、失败退避自动重连、入口独立连接 | `client.js` 的 `useCodriveData`、`CodrivePage` 错误横幅、`EntryButton` 错误入口；`scripts/ui-smoke.mjs` v0.26 回归 |
 | 原话解析、引用提取、目标/约束/任务草案 | `lib/intake.js` |
 | 用户词典与其他偏好 | `lib/prefs.js`（消费在 `lib/input-review.js` 与 `index.js`） |
 | 共享简报、目标、条目、状态与迁移 | `lib/core.js` |
@@ -26,7 +27,7 @@
 | 按需翻译、版本检查 | `lib/translate.js`、`lib/update.js` |
 | 测试与真实 UI 回归 | `test/*.test.mjs`、`scripts/ui-smoke.mjs` |
 
-行数（`wc -l` 实测）：`index.js` 2086、`client.js` 3645、`lib/core.js` 1888、`lib/acceptance.js` 246、`lib/attention.js` 47、`lib/progress.js` 359、`lib/journal.js` 338、`lib/coordinator.js` 191、`lib/queue.js` 148、`lib/update.js` 236、`lib/intake.js` 282、`lib/input-review.js` 613、`lib/prefs.js` 105、`lib/translate.js` 46、`scripts/ui-smoke.mjs` 1346；`test/acceptance.test.mjs` 145、`test/progress.test.mjs` 178、`test/input-review.test.mjs` 293、`test/host.test.mjs` 1381、`test/core.test.mjs` 765、`test/attention.test.mjs` 40、`test/orchestration.test.mjs` 537。文件大小变化后同步本段。
+行数（`wc -l` 实测）：`index.js` 2086、`client.js` 3684、`lib/core.js` 1888、`lib/acceptance.js` 246、`lib/attention.js` 47、`lib/progress.js` 359、`lib/journal.js` 338、`lib/coordinator.js` 191、`lib/queue.js` 148、`lib/update.js` 236、`lib/intake.js` 282、`lib/input-review.js` 613、`lib/prefs.js` 105、`lib/translate.js` 46、`scripts/ui-smoke.mjs` 1367；`test/acceptance.test.mjs` 145、`test/progress.test.mjs` 178、`test/input-review.test.mjs` 293、`test/host.test.mjs` 1381、`test/core.test.mjs` 765、`test/attention.test.mjs` 40、`test/orchestration.test.mjs` 537。文件大小变化后同步本段。
 
 ## 2. 运行形态与数据流
 
@@ -38,7 +39,27 @@
 - 数据在 `<DSH_HOME>/state/codrive/workspaces`（`defaultStateRoot`，`lib/core.js:389`）：`<hash>.json` 状态、`collab-journal/<hash>.jsonl` 账本、`settings.json` 全局设置、`input-reviews/<hash>.json` 输入审核账本。写操作只走对应 store / reviews / prefs，不直接改真实文件。
 - 纯客户端改动刷新页面；宿主改动需重载插件宿主进程或重启 DSH Desktop。测试和诊断不写真实用户状态，UI smoke 使用临时 stateDir。
 
-## 3.3 v0.25.0：逐项验收与证据对应（当前修改先读这一节）
+## v0.26.0：启动即自动读取，断线自动重连（当前修改先读这一节）
+
+### 要解决的问题与不变量
+
+- 用户原话 m09356：DSH 启动／恢复时，侧栏就应默认连接共驾台，不要等用户再点重试。旧版 `useCodriveData` 要等 `tab.active && sidebarExpanded`（原生页签必须活跃且侧栏展开）才轮询；DSH 重开时侧栏可能未激活或折叠，页面不读数据，只留重试按钮。
+- 行为分三层，都不能破坏：**启动立即尝试**（侧栏和入口独立读取，不管是否可见）；**失败清楚说明、保留已有内容并自动退避重试**；**服务恢复后自己清除重连态并恢复正常实时刷新**。不要用清空上次视图或假装成功来“简化”错误态，也不要只把旧按钮文案改成自动。
+- 持续「实时更新」仍是硬约束：正常可见且聚焦保持 4／5 秒的调用者周期（最低 1.5 秒）；失焦可放松到至少 6 秒，页面隐藏至少 15 秒；`focus`、`visibilitychange`（真正变为可见时）、`online`、`pageshow` 立即唤醒。页面只是原生 tab 未激活但文档可见时，按正常周期继续读取；真正 hidden 时不可狂刷。
+
+### 源码锚点与实现要点（v0.26 当前行号）
+
+1. `client.js:1659 useCodriveData(sessionId, intervalMs)` 是唯一轮询／恢复实现：`key` 为空就不发请求；`refresh(manual)` 捕获当前请求序号，成功时仅当 mounted、key 未变且是最新请求才写 view、清 error；失败同理才写 error、保留 view；过期响应甚至被后来手动刷新取代的请求返回 `null`，不能把新状态写旧。`seq`、`keyRef` 和手动 `refresh` 保持原契约。两处调用为 `CodrivePage:2817 useCodriveData(sessionId,4000)` 与 `EntryButton:3060 useCodriveData(sessionId,5000)`。
+2. effect 里启动就 `tick()`，不再检查原生 tab active／文档可见；用 `running`、`followUp`、`failures` 和单个 timer 防重入。失败时 `failures++`，延迟 `Math.min(6000, 600 * 2 ** Math.min(failures - 1, 4))` → 600、1200、2400、4800、6000 ms；成功 `failures=0`，隐藏时 `Math.max(intervalMs,15000)`、失焦时 `Math.max(intervalMs,6000)`、其他 `Math.max(1500,intervalMs)`。运行中 wake/focus 只置 `followUp`，完成再立刻补一次；若这次刷新返回 `null`（被更新的手动刷新取代）需安排一次正常短检查，不能停掉定时链。cleanup 置 stopped、清 timer、移除 `visibilitychange`/`focus`/`online`/`pageshow` 监听；修改 hook 必须保留这些清理和请求序号保护。
+3. 视图与按钮：`client.js:3021` 的旧视图错误横幅 `role=alert[data-auto-reconnect=true]` 写 `刷新失败，正在自动重连：${error}`，`[data-testid=sidebar-retry]` 请求中 `data-retrying=true`、disabled、文案「正在重试…」，空闲为「立即重试」。`:3038` 无视图错误的空态 `.cdv-empty[data-auto-reconnect=true]` 写「正在自动重连共驾台」，按钮 `sidebar-retry-empty`。`:3253` 的入口错误 `.cdv-entry-group[data-state=error][data-auto-reconnect=true]` + `[data-testid=codrive-entry-retry]`，title/aria 说明插件正在自动重连，忙态「正在重试…」，闲态「共驾台 · 自动重连中」。重连成功必须移除对应提示且保留旧／恢复后的真实 state，不出现“已恢复仍报错”或加载完成后又被旧失败覆盖。
+4. 真实 UI 回归在 `scripts/ui-smoke.mjs:1270–1331`（大约 `// v0.26 connectivity regression` 起）：故障注入通过 `stateUnavailable/stateDelayMs`，覆盖旧视图断线保留 + 手动立即重试忙态；第二次断线不点击，等真实自动请求并恢复；随后在后端仍不可用时整页 reload，再模拟 DSH 恢复折叠／未激活侧栏，等状态自动出现、未点击而自行清错。核心 selector：恢复前 `.cdv-empty[data-auto-reconnect="true"]` 内 `sidebar-retry-empty`，入口 `codrive-entry-error`；恢复后 `.cdv-page[data-visible="false"]` 仍有 `progress-step-impl[data-status="needs_review"]`、入口 `progressReviewCount===1`、无错误，再 setVisible(true) 仍即时可用。测试通过临时 stateDir，不改真实数据。
+5. 运行环境：smoke 需 `DSH_REACT_LIB` 指到已解包 React 运行库，本机 `D:/TRAE_B~1/Temp/codrive-react-assets`。命令：`DSH_REACT_LIB='D:/TRAE_B~1/Temp/codrive-react-assets' node scripts/ui-smoke.mjs`。`client.js` 保留仓库 CRLF；检查空白用 `git -c core.whitespace=cr-at-eol diff --check`，不要把整文件另存成 LF 造成全文件 diff。此功能无需改宿主 `index.js`；它是纯客户端轮询和状态消费，服务端原本每会话可被各客户端独立查询。
+
+### 验证（v0.26.0）
+
+- 2026-12-20 实测：`npm test` **107 pass / 0 fail**，`npm run check` 通过；真实 React DOM smoke 输出 `UI smoke OK v0.26.0`。逻辑无新服务端 API；回归重点是实际浏览器里首次读取、断线、自动恢复、隐藏/未激活页与入口。`package.json`、README、本文件同步到 0.26.0。
+
+## 3.3 v0.25.0：逐项验收与证据对应（历史锚点）
 
 ### 模型与不变量
 
@@ -70,7 +91,7 @@
 
 ## 3.4 v0.24.0：历史默认收起，待办只有一个权威投影（历史锚点）
 
-> 本小节记录的 `:行号` 是 v0.24.0 当时的快照；v0.25.0 新增了验收 helper/后端代码，当前定位请用第一节和 3.3 的实测锚点。
+> 本小节记录的 `:行号` 是 v0.24.0 当时的快照；后续版本的定位请用第一节和上面的 v0.26.0 实测锚点。
 
 ### 用户要的行为
 - 用户不想让侧栏一直铺满历史决策等旧记录。把「有效/需要你处理的内容」放主视图，把历史资料放可展开折叠区；折叠是显示默认，不是删除，也不能迁移成确认或丢弃任何旧草稿。
