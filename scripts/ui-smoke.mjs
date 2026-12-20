@@ -172,9 +172,11 @@ ${['client.rolldown-runtime.js', 'client.react.js', 'client.react-dom.js', 'clie
 let stateUnavailable = false;
 let stateDelayMs = 0;
 let stateRequests = 0;
+const rpcRequestCounts = new Map();
 const server = createServer(async (req, res) => {
   const pathname = new URL(req.url, 'http://127.0.0.1').pathname;
   if (req.method === 'POST' && pathname.startsWith('/codrive/api/')) {
+    rpcRequestCounts.set(pathname, (rpcRequestCounts.get(pathname) || 0) + 1);
     if (pathname === '/codrive/api/state') {
       stateRequests += 1;
       const delay = stateDelayMs;
@@ -513,7 +515,9 @@ try {
   // Design history is visible to the human and restore creates a NEW version;
   // it never erases the correction or silently flips the accepted result back.
   await evaluate(`T.click('活设计', T.panel())`);
-  await waitFor('design tab lists both immutable versions and tombstones', () => evaluate(`!!document.querySelector('[data-testid="design-current"]') && document.querySelector('[data-testid="design-current"]').textContent.includes('spec-v2') && T.text().includes('spec-v1') && !!document.querySelector('[data-testid="restore-design-spec-v1"]')`));
+  await waitFor('old design versions and history are tucked away by default', () => evaluate(`(() => { const b=document.querySelector('[data-testid="design-fold-versions"]'); const sec=document.querySelector('[data-testid="design-section-versions"]'); return document.querySelector('[data-testid="design-current"]').textContent.includes('spec-v2') && b.dataset.folded==='true' && sec.childElementCount===0; })()`));
+  await evaluate(`document.querySelector('[data-testid="design-fold-versions"]').click()`);
+  await waitFor('design history expands on demand with both immutable versions and tombstones', () => evaluate(`!!document.querySelector('[data-testid="design-current"]') && T.text().includes('spec-v1') && !!document.querySelector('[data-testid="restore-design-spec-v1"]')`));
   await evaluate(`document.querySelector('[data-testid="restore-design-spec-v1"]').click()`);
   await waitFor('restore becomes spec-v3 and keeps the revision history', async () => { const s = await apiState(); return s.design.current.id === 'spec-v3' && s.design.versions.length === 3 && s.utterances.length === 2 && s.utterances[1].text === idea2 && await evaluate(`document.querySelector('[data-testid="design-current"]').textContent.includes('spec-v3') && T.text().includes('恢复')`); });
   st = await apiState();
@@ -556,6 +560,7 @@ try {
   const beforeFoldMutations = JSON.stringify(await apiState());
   await evaluate(`T.click('活设计', T.panel())`);
   await waitFor('design exposes separate folds for each content block', () => evaluate(`!!document.querySelector('[data-testid="design-folds"]') && ['summary','goals','requirements','versions'].every((id)=>!!document.querySelector('[data-testid="design-fold-'+id+'"]')) && !document.querySelector('[data-testid^="page-fold-"]')`));
+  await waitFor('the explicit expansion from earlier remains a human preference after remount', () => evaluate(`document.querySelector('[data-testid="design-fold-versions"]').dataset.folded==='false' && document.querySelector('[data-testid="design-section-versions"]').childElementCount>0`));
   await evaluate(`document.querySelector('[data-testid="design-fold-goals"]').click()`);
   await waitFor('folding design goals does not fold summary, requirements or versions', () => evaluate(`(() => { const b=document.querySelector('[data-testid="design-fold-goals"]'); const s=document.querySelector('[data-testid="design-section-goals"]'); return b.dataset.folded==='true' && b.getAttribute('aria-expanded')==='false' && s.dataset.folded==='true' && s.childElementCount===0 && document.querySelector('[data-testid="design-section-summary"]').textContent.includes('spec-v3') && document.querySelector('[data-testid="design-section-requirements"]').childElementCount>0 && document.querySelector('[data-testid="design-section-versions"]').childElementCount>0; })()`));
   await evaluate(`document.querySelector('[data-testid="design-fold-goals"]').click()`);
@@ -564,7 +569,10 @@ try {
   await waitFor('design version history can be folded independently', () => evaluate(`document.querySelector('[data-testid="design-section-versions"]').childElementCount===0 && document.querySelector('[data-testid="design-section-requirements"]').childElementCount>0`));
   await evaluate(`T.click('共享简报', T.panel())`);
   await waitFor('brief exposes separate folds for goal, each consensus kind, add and activity', () => evaluate(`['goal','kind-decision','kind-constraint','add','activity'].every((id)=>!!document.querySelector('[data-testid="brief-fold-'+id+'"]'))`));
+  await waitFor('recent activity and unconfirmed residue start folded instead of crowding the brief', () => evaluate(`(() => { const a=document.querySelector('[data-testid="brief-fold-activity"]'); const sec=document.querySelector('[data-testid="brief-section-activity"]'); const shelf=document.querySelector('[data-testid="brief-drafts"]'); return a.dataset.folded==='true' && sec.childElementCount===0 && (!shelf || (!shelf.open && /未确认/.test(shelf.querySelector('summary').textContent))); })()`));
   await waitFor('workspace goal is visibly distinguished from the current task and steps', () => evaluate(`document.querySelector('[data-testid="goal-title"]').textContent === '工作区长期目标' && document.querySelector('[data-testid="goal-help"]').textContent.includes('不随每条消息更新') && document.querySelector('[data-testid="goal-help"]').textContent.includes('任务进度')`));
+  await evaluate(`document.querySelector('[data-testid="brief-fold-activity"]').click()`);
+  await waitFor('expanding recent activity reveals the audit trail', () => evaluate(`document.querySelector('[data-testid="brief-fold-activity"]').dataset.folded==='false' && document.querySelector('[data-testid="brief-section-activity"]').textContent.includes('最近动态')`));
   await evaluate(`document.querySelector('[data-testid="brief-fold-kind-decision"]').click()`);
   await waitFor('folding decided items leaves constraints, add box and activity visible', () => evaluate(`(() => { const off=document.querySelector('[data-testid="brief-section-kind-decision"]'); const con=document.querySelector('[data-testid="brief-section-kind-constraint"]'); const add=document.querySelector('[data-testid="brief-section-add"]'); const act=document.querySelector('[data-testid="brief-section-activity"]'); return document.querySelector('[data-testid="brief-fold-kind-decision"]').dataset.folded==='true' && off.childElementCount===0 && con.textContent.includes('不要改动其他项目目录') && add.childElementCount>0 && act.textContent.includes('最近动态'); })()`));
   await evaluate(`document.querySelector('[data-testid="brief-fold-add"]').click()`);
@@ -577,6 +585,9 @@ try {
   await waitFor('version history reopens after tab remount', () => evaluate(`document.querySelector('[data-testid="design-section-versions"]').childElementCount>0 && document.querySelector('[data-testid="design-section-versions"]').textContent.includes('spec-v1')`));
   await evaluate(`T.click('决策收件箱', T.panel())`);
   await waitFor('inbox exposes separate folds for pending and finished questions', () => evaluate(`!!document.querySelector('[data-testid="inbox-fold-open"]') && !!document.querySelector('[data-testid="inbox-fold-closed"]') && !!document.querySelector('.cdv-qcard')`));
+  await waitFor('finished question history starts folded and out of the way', () => evaluate(`document.querySelector('[data-testid="inbox-fold-closed"]').dataset.folded==='true' && document.querySelector('[data-testid="inbox-section-closed"]').childElementCount===0`));
+  await evaluate(`document.querySelector('[data-testid="inbox-fold-closed"]').click()`);
+  await waitFor('finished history expands on demand', () => evaluate(`document.querySelector('[data-testid="inbox-fold-closed"]').dataset.folded==='false' && document.querySelector('[data-testid="inbox-section-closed"]').textContent.includes('折叠验证：已自动放行')`));
   await evaluate(`document.querySelector('[data-testid="inbox-fold-open"]').click()`);
   await waitFor('folding pending questions leaves finished history readable', () => evaluate(`document.querySelector('[data-testid="inbox-section-open"]').childElementCount===0 && !document.querySelector('.cdv-qcard') && document.querySelector('[data-testid="inbox-section-closed"]').textContent.includes('折叠验证：已自动放行')`));
   await evaluate(`document.querySelector('[data-testid="inbox-fold-open"]').click()`);
@@ -665,8 +676,11 @@ try {
   const nativeDraftBeforePause = await evaluate(`window.__ui.nativeInputs.get('sess-ui').state.draft`);
   await evaluate(`window.__ui.setNativeDraft('sess-ui', '暂停前保留的原生草稿')`);
   await waitFor('draft is shared before pausing', () => evaluate(`document.querySelector('[data-testid="utterance-input"]').value === '暂停前保留的原生草稿'`));
-  await evaluate(`document.querySelector('[data-testid="codrive-quick-toggle"]').click()`);
-  await waitFor('composer quick pause switches both entrances immediately', async () => { const r = await rpc('settings', { sessionId: 'sess-ui' }); return r.json.settings.paused === true && r.json.settings.enabled === true && await evaluate(`document.querySelector('[data-testid="codrive-quick-toggle"]').dataset.state === 'paused' && document.querySelector('[data-testid="sidebar-quick-toggle"]').dataset.state === 'paused' && !!document.querySelector('[data-testid="session-paused"]') && !!document.querySelector('[data-testid="session-paused-resume"]') && !document.querySelector('[data-testid="codrive-entry"]') && document.querySelector('[data-testid="codrive-quick-toggle"]').textContent.includes('恢复共驾台')`); });
+  const pauseRequestsBefore = rpcRequestCounts.get('/codrive/api/set_session_paused') || 0;
+  // Two clicks in one task can both run before React paints `disabled`.
+  await evaluate(`(() => { const b=document.querySelector('[data-testid="codrive-quick-toggle"]'); b.click(); b.click(); })()`);
+  await waitFor('composer quick pause coalesces a rapid double click into one request, then switches both entrances immediately', async () => { const r = await rpc('settings', { sessionId: 'sess-ui' }); return r.json.settings.paused === true && r.json.settings.enabled === true && await evaluate(`document.querySelector('[data-testid="codrive-quick-toggle"]').dataset.state === 'paused' && document.querySelector('[data-testid="sidebar-quick-toggle"]').dataset.state === 'paused' && !!document.querySelector('[data-testid="session-paused"]') && !!document.querySelector('[data-testid="session-paused-resume"]') && !document.querySelector('[data-testid="codrive-entry"]') && document.querySelector('[data-testid="codrive-quick-toggle"]').textContent.includes('恢复共驾台')`); });
+  assert.equal(rpcRequestCounts.get('/codrive/api/set_session_paused') || 0, pauseRequestsBefore + 1, 'the second click joins the first action instead of posting again');
   assert.match(await tool('codrive_brief', { action: 'read' }, 'sess-ui'), /暂时关闭/);
   const pausedAfter = await apiState();
   assert.equal(pausedAfter.policy.mode, pausedBefore.policy.mode);
@@ -988,7 +1002,8 @@ try {
   }
   // An explicit option click sends the chosen corrected copy and records the
   // human decision. It also tells the active main conversation what was chosen.
-  await evaluate(`document.querySelector('[data-testid="input-review-option-0"]').click()`);
+  const recordRequestsBefore = rpcRequestCounts.get('/codrive/api/intake_record') || 0;
+  await evaluate(`(() => { const b=document.querySelector('[data-testid="input-review-option-0"]'); b.click(); b.click(); })()`);
   await waitFor('v0.23 chosen interpretation is sent, signed by the user, and the main session is clarified', async () => {
     const s = await apiState();
     const native = await v23Native();
@@ -1010,6 +1025,7 @@ try {
     assert.equal((await submittedTexts()).filter((text) => text === v23RawConflict).length, 0);
     assert.equal(s.utterances.filter((u) => u.text === v23RawConflict).length, v23BeforeConflict.utterances.filter((u) => u.text === v23RawConflict).length + 1);
   }
+  assert.equal(rpcRequestCounts.get('/codrive/api/intake_record') || 0, recordRequestsBefore + 1, 'double-clicking an interpretation records and submits only once');
   await waitFor('v0.23 no attention badge remains after the user chooses', async () => evaluate(`(() => {
     const alert = document.querySelector('[data-testid="input-review-conflict-alert"]');
     const entry = document.querySelector('[data-testid="codrive-entry"]');
@@ -1217,7 +1233,7 @@ try {
       })();
   })()`));
 
-  console.log(`UI smoke OK v0.23.2: unconfirmed automatic and agent drafts stay in a default-closed shelf and move live when confirmed; repeated ordinary messages no longer accumulate task-note drafts; ordinary typo and low-confidence wording fixes are auto-adopted and submitted with one native Enter, with system (not human) sign-off and a quiet audit log; the busy hint waits about a second and disappears on native take-over or edit; dictionary protection preserves the original fragment; only a concrete plan-changing ambiguity stops submission behind a high-contrast alert with explicit interpretations; choosing sends once with human sign-off; slow-review and edited-draft paths withdraw late results without duplicate sends or overwrites. Task progress keeps human-only verify/reopen, evidence/blockers and live attention routing; cancelling a finished checklist archives its steps without stale pending labels or a badge; failed refresh/entry retry remains actionable; plus update reminder on both sidebar and settings, shared forced-check refresh, persisted auto-check interval choices and live reschedule; stable adaptive polling and persisted active tab; composer + sidebar quick pause/resume; fresh-session guidance; consistent policy colours; native settings with bounded persisted recent-activity count; on-demand clearly labelled machine translation preserving original; keyboard/toggle folding without data loss; real folder detection plus reversible override warning; semantic colour hierarchy; native-composer draft sync; native right-sidebar page; unique-main identity and explicit takeover; read-only sibling UI; untruncated raw words only to main; living design versions/tombstones/restore; scoped worker; checkpoint; quiet self-report vs main-verified acceptance; stale acceptance; persistent revocable policy; cross-workspace isolation.`);
+  console.log(`UI smoke OK v0.24.0: superseded decisions, old versions, retired requirements, resolved questions, recent activity and unconfirmed drafts start folded but stay expandable; the server attention projection supplies the same live actionable counts to the sidebar and entry, with zero for read-only siblings; stale real edits are rejected and refreshed, while send/pause/review flow actions are not blocked by concurrent writes; rapid duplicate clicks make one RPC and one native submission. v0.23.2: unconfirmed automatic and agent drafts stay in a default-closed shelf and move live when confirmed; repeated ordinary messages no longer accumulate task-note drafts; ordinary typo and low-confidence wording fixes are auto-adopted and submitted with one native Enter, with system (not human) sign-off and a quiet audit log; the busy hint waits about a second and disappears on native take-over or edit; dictionary protection preserves the original fragment; only a concrete plan-changing ambiguity stops submission behind a high-contrast alert with explicit interpretations; choosing sends once with human sign-off; slow-review and edited-draft paths withdraw late results without duplicate sends or overwrites. Task progress keeps human-only verify/reopen, evidence/blockers and live attention routing; cancelling a finished checklist archives its steps without stale pending labels or a badge; failed refresh/entry retry remains actionable; plus update reminder on both sidebar and settings, shared forced-check refresh, persisted auto-check interval choices and live reschedule; stable adaptive polling and persisted active tab; composer + sidebar quick pause/resume; fresh-session guidance; consistent policy colours; native settings with bounded persisted recent-activity count; on-demand clearly labelled machine translation preserving original; keyboard/toggle folding without data loss; real folder detection plus reversible override warning; semantic colour hierarchy; native-composer draft sync; native right-sidebar page; unique-main identity and explicit takeover; read-only sibling UI; untruncated raw words only to main; living design versions/tombstones/restore; scoped worker; checkpoint; quiet self-report vs main-verified acceptance; stale acceptance; persistent revocable policy; cross-workspace isolation.`);
   console.log(`Final fixture v${st.version}: raw words=${(await apiState()).journal.rawCount}, design versions=${st.design.versions.length}, lanes=${st.lanes.length}, policy=${st.policy.mode}; ${prompts.length} prompts queued to main only.`);
 } catch (error) {
   console.error('UI smoke FAILED:', error.stack || error);

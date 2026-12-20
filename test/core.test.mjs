@@ -18,6 +18,7 @@ import {
 
 const AGENT_A = { role: 'agent', name: '探索者', sessionId: 'sess-a' };
 const AGENT_B = { role: 'agent', name: '执行者', sessionId: 'sess-b' };
+const HUMAN = { role: 'human', name: '用户' };
 
 function setup() {
   const base = mkdtempSync(join(tmpdir(), 'codrive-test-'));
@@ -80,20 +81,27 @@ test('brief entries: add, update, retire keep history but drop out of active vie
   const { entry: d } = store.addEntry(wsA, 'decision', '数据放 DSH_HOME', '', AGENT_B);
   const { entry: n } = store.addEntry(wsA, 'note', '这是一条不会进简报的备注', '', AGENT_B);
   assert.match(c.id, /^e-\d+$/);
+  // Agent proposals are drafts until the human confirms them. Only confirmed
+  // entries enter prompts; notes remain out of the digest in either state.
+  assert.equal(renderDigest(store.load(wsA)).includes('不改全局 profile'), false, 'an unconfirmed proposal is not an instruction');
+  store.confirmEntry(wsA, c.id, HUMAN);
+  store.confirmEntry(wsA, d.id, HUMAN);
   let digest = renderDigest(store.load(wsA));
   assert.match(digest, /共享简报（工作区：项目甲/);
   assert.match(digest, /目标：交付可用的共驾台/);
   assert.match(digest, /不改全局 profile/);
   assert.match(digest, /数据放 DSH_HOME/);
   assert.equal(digest.includes('不会进简报'), false, 'notes stay out of the prompt digest');
-  store.updateEntry(wsA, c.id, { text: '只改 dsh-codrive', rationale: '隔离写域' }, AGENT_B);
-  store.retireEntry(wsA, d.id, AGENT_B);
+  // A confirmed entry is human-protected, so the human alone edits/retires it.
+  store.updateEntry(wsA, c.id, { text: '只改 dsh-codrive', rationale: '隔离写域' }, HUMAN);
+  store.retireEntry(wsA, d.id, HUMAN);
   digest = renderDigest(store.load(wsA));
   assert.match(digest, /只改 dsh-codrive（隔离写域）/);
   assert.equal(digest.includes('数据放 DSH_HOME'), false, 'retired decision leaves the digest');
-  const brief = renderBrief(store.load(wsA));
+  const brief = renderBrief(store.load(wsA), { includeDrafts: true });
   assert.match(brief, /已移除 1 条/);
-  assert.match(brief, new RegExp(`\\[${n.id}\\] 这是一条不会进简报的备注`));
+  assert.match(brief, /未确认草稿/);
+  assert.match(brief, new RegExp(`\\[${n.id}\\]（备注，执行者，未经用户确认）这是一条不会进简报的备注`));
   throwsCode(() => store.updateEntry(wsA, d.id, { text: 'x' }, AGENT_B), 'RETIRED');
   throwsCode(() => store.retireEntry(wsA, d.id, AGENT_B), 'RETIRED');
   throwsCode(() => store.retireEntry(wsA, 'e-999', AGENT_B), 'NOT_FOUND');
@@ -188,9 +196,9 @@ test('answering writes a decision back to the brief and renders the message for 
 test('digest is bounded and brief lists everything active', () => {
   const { wsA, store } = setup();
   store.setGoal(wsA, '目标'.repeat(200), AGENT_A);
-  for (let i = 0; i < 9; i++) store.addEntry(wsA, 'constraint', `约束 ${i} ` + '长'.repeat(300), '', AGENT_A);
-  for (let i = 0; i < 7; i++) store.addEntry(wsA, 'decision', `决策 ${i}`, `理由 ${i}`, AGENT_A);
-  store.addEntry(wsA, 'artifact', 'lib/core.js', '', AGENT_A);
+  for (let i = 0; i < 9; i++) store.confirmEntry(wsA, store.addEntry(wsA, 'constraint', `约束 ${i} ` + '长'.repeat(300), '', AGENT_A).entry.id, HUMAN);
+  for (let i = 0; i < 7; i++) store.confirmEntry(wsA, store.addEntry(wsA, 'decision', `决策 ${i}`, `理由 ${i}`, AGENT_A).entry.id, HUMAN);
+  store.confirmEntry(wsA, store.addEntry(wsA, 'artifact', 'lib/core.js', '', AGENT_A).entry.id, HUMAN);
   const state = store.load(wsA);
   const digest = renderDigest(state);
   assert.ok(digest.length < 1800, `digest should stay compact, was ${digest.length}`);

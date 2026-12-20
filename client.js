@@ -8,6 +8,10 @@ window.__ModuleLoader__.load({
 
     const KIND_ORDER = ['constraint', 'decision', 'contract', 'artifact', 'note'];
     const RISK_LABEL = { low: '低风险', medium: '中风险', high: '高风险' };
+    // Only human edits to the displayed brief/progress carry the viewed version.
+    // Flow-control RPCs (input intake, delivery, pause, ownership) are not edits to
+    // that snapshot and must never fail just because collaboration moved on.
+    const UI_VERSIONED_METHODS = new Set(['add_entry', 'answer', 'clear_goal', 'confirm_entry', 'confirm_goal', 'progress_review', 'restore_entry', 'restore_spec', 'retire_entry', 'retry_delivery', 'set_goal', 'set_policy', 'supersede_decision', 'update_entry']);
 
     // Drafts live outside Panel so Escape / closing the drawer never discards
     // unfinished typing. They are keyed by session id and never cross sessions.
@@ -819,7 +823,8 @@ window.__ModuleLoader__.load({
       const [replacementId, setReplacementId] = useState('');
       const [replacementReason, setReplacementReason] = useState('');
       const [confirmClearGoal, setConfirmClearGoal] = useState(false);
-      const [folds, toggleFold] = useSectionFolds('brief', sessionId);
+      // Historical trails are reference material, not the default view.
+      const [folds, toggleFold] = useSectionFolds('brief', sessionId, ['superseded', 'activity']);
       const limits = view.limits || {};
       // One authority for every label, explanation and placeholder: the server's
       // KINDS metadata (publicState.kinds). Nothing here keeps a second copy.
@@ -1363,7 +1368,7 @@ window.__ModuleLoader__.load({
         drafts.length > 0 && h(
           'details',
           { className: 'cdv-card cdv-draft-shelf', 'data-testid': 'brief-drafts' },
-          h('summary', null, '自动草稿 · 默认收起'),
+          h('summary', null, `历史草稿 · ${drafts.length} 条未确认 · 默认收起`),
           h('div', { className: 'cdv-hint' }, `这里收起了 ${drafts.length} 条尚未确认的自动或 Agent 条目。它们不代表你的决定，也不会占满主视图；需要时可展开确认、编辑或忽略。`),
           KIND_ORDER.map((k) => {
             const list = drafts.filter((e) => e.kind === k).slice().reverse();
@@ -1537,7 +1542,7 @@ window.__ModuleLoader__.load({
     }
 
     function InboxTab({ view, sessionId, busy, mutate, setFlash }) {
-      const [folds, toggleFold] = useSectionFolds('inbox', sessionId);
+      const [folds, toggleFold] = useSectionFolds('inbox', sessionId, ['closed']);
       const queueById = Object.fromEntries((view.questionQueue || []).map((row) => [row.id, row]));
       const open = view.questions.filter((q) => q.status === 'open').sort((a, b) => (queueById[a.id]?.rank ?? 999) - (queueById[b.id]?.rank ?? 999));
       const closed = view.questions.filter((q) => q.status !== 'open').slice(-8).reverse();
@@ -1631,6 +1636,7 @@ window.__ModuleLoader__.load({
       const keyRef = useRef(key);
       keyRef.current = key;
       const refreshSeq = useRef(0);
+      const inFlight = useRef(new Map());
       const patch = useCallback((forKey, next) => {
         setState((prev) => {
           if (!mounted.current || keyRef.current !== forKey) return prev;
@@ -1715,26 +1721,40 @@ window.__ModuleLoader__.load({
         async (method, payload, busyKey) => {
           const forKey = key;
           if (!forKey) return null;
-          patch(forKey, { busy: busyKey || method, flash: null });
-          try {
-            const data = await call(forKey, method, payload);
-            if (!mounted.current || keyRef.current !== forKey) return data;
-            refreshSeq.current += 1;
-            if (data.state) {
-              patch(forKey, { view: data.state, error: '', busy: '' });
-              try {
-                window.dispatchEvent(new CustomEvent('codrive:state', { detail: { sessionId: forKey, state: data.state } }));
-              } catch {}
-            } else {
-              patch(forKey, { busy: '' });
+          const lock = busyKey || method;
+          // One submit per action, even if a click or keypress lands twice
+          // before React paints the disabled button. The duplicate must stop
+          // before its own post-await effects (for example native submit).
+          if (inFlight.current.has(lock)) return undefined;
+          const task = (async () => {
+            patch(forKey, { busy: lock, flash: null });
+            try {
+              const expected = UI_VERSIONED_METHODS.has(method) && state.key === forKey && state.view && Number.isInteger(state.view.version)
+                ? { expectedVersion: state.view.version } : {};
+              const data = await call(forKey, method, { ...(payload || {}), ...(payload && payload.expectedVersion !== undefined ? {} : expected) });
+              if (!mounted.current || keyRef.current !== forKey) return data;
+              refreshSeq.current += 1;
+              if (data.state) {
+                patch(forKey, { view: data.state, error: '', busy: '' });
+                try {
+                  window.dispatchEvent(new CustomEvent('codrive:state', { detail: { sessionId: forKey, state: data.state } }));
+                } catch {}
+              } else {
+                patch(forKey, { busy: '' });
+              }
+              return data;
+            } catch (e) {
+              if (mounted.current && keyRef.current === forKey) {
+                patch(forKey, { busy: '', flash: { tone: 'bad', text: e.message || String(e) } });
+                refresh();
+              }
+              return null;
             }
-            return data;
-          } catch (e) {
-            if (mounted.current && keyRef.current === forKey) patch(forKey, { busy: '', flash: { tone: 'bad', text: e.message || String(e) } });
-            return null;
-          }
+          })();
+          inFlight.current.set(lock, task);
+          try { return await task; } finally { if (inFlight.current.get(lock) === task) inFlight.current.delete(lock); }
         },
-        [key, patch],
+        [key, patch, state, refresh],
       );
       const setFlash = useCallback((flash) => patch(key, { flash }), [key, patch]);
       const live = state.key === key ? state : { key, view: null, error: '', flash: null, busy: '' };
@@ -1770,6 +1790,23 @@ window.__ModuleLoader__.load({
       if (!(review.ambiguity && review.ambiguity.planImpact === true)) return false;
       if (review.signoff && ['signed', 'auto'].includes(review.signoff.status)) return false;
       return true;
+    }
+    // All side surfaces consume the host projection. This fallback is only for
+    // older hosts: it mirrors lib/attention.js and never persists another list.
+    function attentionOf(view, isMain) {
+      if (view && view.attention && view.attention.schema === 1) return view.attention;
+      const canAct = isMain !== false;
+      const byKind = { questions: 0, inputReviews: 0, progressSteps: 0 };
+      if (canAct && view) {
+        const reviews = (Array.isArray(view.inputReviews) ? view.inputReviews : []).filter(reviewNeedsAttention);
+        byKind.inputReviews = reviews.length;
+        byKind.questions = Array.isArray(view.questions) ? view.questions.filter((q) => q && q.status === 'open').length : 0;
+        byKind.progressSteps = view.progress?.status === 'active' && Array.isArray(view.progress.steps)
+          ? view.progress.steps.filter((s) => s && s.status === 'needs_review').length : 0;
+        const ids = reviews.map((r) => r.id);
+        return { schema: 1, canAct, byKind, total: byKind.questions + byKind.inputReviews + byKind.progressSteps, reviewIds: ids };
+      }
+      return { schema: 1, canAct: false, byKind, total: 0, reviewIds: [] };
     }
     function reviewAutomaticallyApplied(review) {
       return Boolean(review && review.status === 'applied' && review.signoff?.status === 'auto'
@@ -1812,7 +1849,9 @@ window.__ModuleLoader__.load({
       const lanes = Array.isArray(view.lanes) ? view.lanes : [];
       const utterances = Array.isArray(view.utterances) ? view.utterances : [];
       const inputReviews = Array.isArray(view.inputReviews) ? view.inputReviews : [];
-      const attentionReviews = inputReviews.filter(reviewNeedsAttention);
+      const attention = attentionOf(view, true);
+      const attentionIds = new Set(attention.reviewIds || []);
+      const attentionReviews = inputReviews.filter((review) => attentionIds.has(review.id));
       const autoReviews = inputReviews.filter(reviewAutomaticallyApplied).slice(0, 3);
       const statuses = view.laneStatuses || {};
       const laneQueue = view.laneQueue || { items: {}, capacities: {}, policy: view.queuePolicy?.lanes };
@@ -2409,7 +2448,7 @@ window.__ModuleLoader__.load({
       const spec = design.current;
       const versions = Array.isArray(design.versions) ? design.versions : [];
       const isMain = !view.identity || view.identity.role === 'main';
-      const [folds, toggleFold] = useSectionFolds('design', sessionId);
+      const [folds, toggleFold] = useSectionFolds('design', sessionId, ['retired', 'versions']);
       if (!spec) {
         return h('div', { className: 'cdv-flow', 'data-testid': 'design-tab' },
           h('div', { className: 'cdv-empty' },
@@ -2424,8 +2463,8 @@ window.__ModuleLoader__.load({
       const hasQualifiers = (spec.assumptions || []).length > 0 || (spec.unknowns || []).length > 0;
       const foldItems = [['summary', '版本概览'], ['goals', '目标与约束'], ['requirements', '有效需求']];
       if (hasQualifiers) foldItems.push(['qualifiers', '假设与待确认']);
-      if (retired.length > 0) foldItems.push(['retired', '已撤回需求']);
-      if (versions.length > 0) foldItems.push(['versions', '版本历史']);
+      if (retired.length > 0) foldItems.push(['retired', `已撤回需求（${retired.length}）`]);
+      if (versions.length > 0) foldItems.push(['versions', `旧版本（${Math.max(0, versions.length - 1)}）`]);
       const restore = async (id) => {
         const data = await mutate('restore_spec', { version: id, reason: '用户从设计文档界面恢复此版本' }, `restore_spec:${id}`);
         if (data) setFlash({ tone: 'ok', text: `已把 ${id} 恢复为新的活设计版本 ${data.restored || ''}${data.stale && data.stale.length ? `；受影响的旧验收已失效：${data.stale.join('、')}` : ''}。旧版本全部保留。` });
@@ -2499,9 +2538,17 @@ window.__ModuleLoader__.load({
 
     // Each content block has its own persistent switch. Folding never deletes
     // data or draft text; it only hides that block until expanded again.
-    function useSectionFolds(namespace, sessionId) {
+    function useSectionFolds(namespace, sessionId, defaultFolded = []) {
       const key = `codrive.sections.v2:${sessionId}:${namespace}`;
-      const [folds, setFolds] = useState(() => { try { return JSON.parse(window.localStorage.getItem(key) || '{}') || {}; } catch { return {}; } });
+      const [folds, setFolds] = useState(() => {
+        let saved = {};
+        try { saved = JSON.parse(window.localStorage.getItem(key) || '{}') || {}; } catch { /* private mode */ }
+        // Only an explicit user choice overrides these defaults. Old data does
+        // not grow the initial view just because nobody has confirmed it.
+        const next = { ...saved };
+        for (const id of defaultFolded) if (typeof next[id] !== 'boolean') next[id] = true;
+        return next;
+      });
       const toggle = (id) => setFolds((prev) => {
         const next = { ...prev, [id]: !prev[id] };
         try { window.localStorage.setItem(key, JSON.stringify(next)); } catch { /* private mode */ }
@@ -2684,12 +2731,13 @@ window.__ModuleLoader__.load({
         switchTab(next);
         if (tabRefs[next].current) tabRefs[next].current.focus();
       };
-      const openCount = view ? view.questions.filter((q) => q.status === 'open').length : 0;
       const label = view ? workspaceTrail(view.workspace) : '';
       const identity = view?.identity || { role: 'main', isPrimary: true };
       const isMain = identity.role === 'main';
-      const inputReviewCount = view && isMain ? (Array.isArray(view.inputReviews) ? view.inputReviews : []).filter(reviewNeedsAttention).length : 0;
-      const progressReviewCount = view && isMain && view.progress?.status === 'active' && Array.isArray(view.progress.steps) ? view.progress.steps.filter((step) => step.status === 'needs_review').length : 0;
+      const attention = attentionOf(view, isMain);
+      const openCount = attention.byKind.questions;
+      const inputReviewCount = attention.byKind.inputReviews;
+      const progressReviewCount = attention.byKind.progressSteps;
       const readOnlyText = identity.role === 'worker'
         ? '这是执行子会话：它只处理自己的任务切片，不能查看总需求、改设计文档或替用户拍板。请回到本工作区的唯一主会话继续。'
         : '这个工作区已有唯一主会话。本页只读展示当前版本，避免多个顶层对话同时替用户拍板；需要由你接管时，可在下方显式切换。';
@@ -3067,12 +3115,13 @@ window.__ModuleLoader__.load({
         ));
       }
       if (!view) return null;
-      const openCount = view.questions.filter((q) => q.status === 'open').length;
-      // Only the primary session can act on input reviews. A worker or a
-      // read-only sibling must not see a yellow number it has no card to clear.
-      const inputReviewCount = isMain ? (Array.isArray(view.inputReviews) ? view.inputReviews : []).filter(reviewNeedsAttention).length : 0;
-      const progressReviewCount = isMain && view.progress?.status === 'active' && Array.isArray(view.progress.steps) ? view.progress.steps.filter((step) => step.status === 'needs_review').length : 0;
-      const attentionCount = openCount + inputReviewCount + progressReviewCount;
+      // Only the primary session can act. Workers and read-only siblings get
+      // a zeroed projection, so they never see a badge with no card to clear.
+      const attention = attentionOf(view, isMain);
+      const openCount = attention.byKind.questions;
+      const inputReviewCount = attention.byKind.inputReviews;
+      const progressReviewCount = attention.byKind.progressSteps;
+      const attentionCount = attention.total;
       const toggle = async () => {
         if (toggleBusy) return;
         setToggleBusy(true);

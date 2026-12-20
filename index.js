@@ -32,6 +32,7 @@ import {
 } from './lib/coordinator.js';
 import { explainLanes, orderedLanes } from './lib/queue.js';
 import { analyzeRequest } from './lib/intake.js';
+import { deriveAttention } from './lib/attention.js';
 import { createInputReviews, requestInputReview } from './lib/input-review.js';
 import {
   createJournal, currentSpec, diffSpecs, renderDiff, renderSpec,
@@ -875,12 +876,16 @@ async function rpc(ctx, prefs, store, journal, method, body, onUpdateIntervalCha
     const state = store.view(workspace);
     const c = journal.load(workspace);
     const fresh = identifyIn(ctx, store, journal, workspace, body.sessionId);
+    const inputReviews = reviews ? reviews.list(workspace) : [];
+    const canAct = fresh.role === 'main' && prefs.enabled === true && !isSessionPaused(ctx, body.sessionId);
     return {
       state: {
         ...state, laneQueue: laneQueueFor(ctx, state),
         eventLimit: prefs.eventLimit,
         userDictionary: prefs.userDictionary.slice(),
-        inputReviews: reviews ? reviews.list(workspace) : [],
+        inputReviews,
+        // Projection over the live records, never another stored to-do list.
+        attention: deriveAttention({ state, reviews: inputReviews, canAct }),
         // The untruncated append-only journal is the sole source for what the
         // human actually said and for design versions shown to the user.
         utterances: c.raw,
@@ -893,6 +898,15 @@ async function rpc(ctx, prefs, store, journal, method, body, onUpdateIntervalCha
       },
     };
   };
+  // Human-side edits carry the version the person was looking at. Never let
+  // a late click in another tab silently overwrite newer work; ask for a
+  // fresh view instead. Agent tools have their own domain guards below.
+  if (Number.isInteger(body.expectedVersion) && UI_VERSIONED_METHODS.has(method)) {
+    const currentVersion = store.load(workspace).version;
+    if (body.expectedVersion !== currentVersion) {
+      throw new CoDriveError('STALE_VIEW', '共驾台已更新为更新版本，刚才的操作基于旧内容，未执行。请根据最新内容再试。');
+    }
+  }
   switch (method) {
     case 'state':
       return persisted();
@@ -1269,8 +1283,13 @@ async function rpc(ctx, prefs, store, journal, method, body, onUpdateIntervalCha
   }
 }
 
+// Optimistic concurrency applies to explicit human edits of the displayed
+// brief and progress only. Intake, delivery, pause and ownership are flow
+// controls: rejecting those as a stale edit would drop messages/choices.
+const UI_VERSIONED_METHODS = new Set(['add_entry', 'answer', 'clear_goal', 'confirm_entry', 'confirm_goal', 'progress_review', 'restore_entry', 'restore_spec', 'retire_entry', 'retry_delivery', 'set_goal', 'set_policy', 'supersede_decision', 'update_entry']);
+
 function statusFor(error) {
-  if (['SESSION_NOT_LIVE', 'NOT_FOUND', 'NOT_OPEN', 'RETIRED', 'HUMAN_PROTECTED', 'ALREADY_ACTIVE', 'NOT_ANSWERED', 'SESSION_PAUSED'].includes(error.code)) return 409;
+  if (['SESSION_NOT_LIVE', 'NOT_FOUND', 'NOT_OPEN', 'RETIRED', 'HUMAN_PROTECTED', 'ALREADY_ACTIVE', 'NOT_ANSWERED', 'SESSION_PAUSED', 'STALE_VIEW'].includes(error.code)) return 409;
   return 400;
 }
 
@@ -1358,6 +1377,7 @@ const briefParameters = {
     replacementId: { type: 'string' },
     reason: { type: 'string' },
     include_retired: { type: 'boolean' },
+    include_drafts: { type: 'boolean' },
   },
   required: ['action'],
   additionalProperties: false,
@@ -1400,7 +1420,7 @@ const textOutput = {
 };
 
 const BRIEF_DESCRIPTION =
-  '共驾台共享简报：同工作区人与 Agent 共读，自动隔离。开工或接手前先 action=read 读取目标、约束、决策、契约、产物、问题与任务（include_retired=true 含已移除）。' +
+  '共驾台共享简报：同工作区人与 Agent 共读，自动隔离。开工或接手前先 action=read 读取目标、约束、决策、契约、产物、问题与任务（include_retired=true 含已移除；include_drafts=true 才显示未经确认的草稿，草稿不是执行指令）。' +
   'set_goal 只用于用户明确要求设定/更新工作区长期目标（text，可选scope：turn本次/session本会话/shared共享库；不要从普通任务、问题或临时请求自动提取并覆盖目标）。add 新增（kind：constraint 硬约束不可绕过 / decision 已定决策避免重复讨论 / contract 接口字段约定 / artifact 关键产物 / note 备注；text 正文、rationale 理由、scope可选）；update 修订（id+text/rationale/scope/decision）；retire 移除 id（可恢复，不物理删除）；supersede 挂失效链（id 旧决策+replacementId 新决策+reason）。decision 仅已定决策可填背景 background、备选方案 alternatives、代价 cost、适用边界 boundary；来源、确认态与编辑态由系统留痕，agent 新写的条目只是未确认稿。' +
   '影响协作的变化及时记入并立即同步界面；写具体、可核对、简洁，勿写密码令牌。不得绕过硬约束或代替用户推翻已定决策，需变动用 codrive_ask；用户手写目标/条目受保护，agent 改写会被拒绝，应保留原文并提问。';
 
@@ -1760,7 +1780,7 @@ export function apply(ctx, config = {}) {
         switch (args.action) {
           case 'read': {
             const state = store.load(workspace);
-            let out = renderBrief(state);
+            let out = renderBrief(state, { includeDrafts: args.include_drafts === true });
             if (args.include_retired === true) out += `\n\n${renderRetired(state)}`;
             return out;
           }

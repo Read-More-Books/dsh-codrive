@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, mkdirSync, readFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, readdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Readable } from 'node:stream';
@@ -91,7 +91,7 @@ test('tool schemas stay compact while keeping every public action, field and bou
   const expectedNames = ['codrive_ask', 'codrive_brief', 'codrive_dispatch', 'codrive_history', 'codrive_lane', 'codrive_progress', 'codrive_spec', 'codrive_verify'];
   assert.deepEqual([...h.tools.keys()].sort(), expectedNames);
   const expectedKeys = {
-    codrive_brief: ['action', 'kind', 'id', 'text', 'rationale', 'scope', 'decision', 'replacementId', 'reason', 'include_retired'],
+    codrive_brief: ['action', 'kind', 'id', 'text', 'rationale', 'scope', 'decision', 'replacementId', 'reason', 'include_retired', 'include_drafts'],
     codrive_spec: ['action', 'parentVersion', 'title', 'goals', 'constraints', 'requirements', 'assumptions', 'unknowns', 'changeKind', 'changeSummary', 'sourceUtteranceIds', 'version', 'reason'],
     codrive_ask: ['action', 'id', 'question', 'context', 'options', 'recommended', 'rationale', 'risk', 'reversible', 'impact'],
     codrive_dispatch: ['utteranceId', 'action', 'targetLaneId', 'title', 'brief', 'priority', 'dependsOn', 'specVersion', 'requirementIds', 'acceptance', 'text', 'detail'],
@@ -1319,4 +1319,62 @@ test('codrive_progress: main agents report evidence; only the sidebar RPC can ha
   assert.match(out, /待核对/);
   out = await progress.execute({ action: 'status' }, h.execFor('sess-a'));
   assert.match(out, /补测后通过/);
+});
+
+
+test('brief prompt excludes unconfirmed drafts by default and exposes them only on explicit audit read', async () => {
+  const h = harness();
+  const brief = h.tools.get('codrive_brief');
+  await brief.execute({ action: 'add', kind: 'decision', text: '自动提案：不要进入执行指令' }, h.execFor('sess-a'));
+  const compact = await brief.execute({ action: 'read' }, h.execFor('sess-a'));
+  assert.equal(compact.includes('自动提案：不要进入执行指令'), false);
+  const audit = await brief.execute({ action: 'read', include_drafts: true }, h.execFor('sess-a'));
+  assert.match(audit, /未确认草稿/);
+  assert.match(audit, /自动提案：不要进入执行指令/);
+});
+
+test('attention is projected by the host from live items only, never persisted as another list', async () => {
+  const h = harness();
+  const ask = h.tools.get('codrive_ask');
+  const progress = h.tools.get('codrive_progress');
+  const brief = h.tools.get('codrive_brief');
+  await ask.execute({ action: 'ask', question: '选哪个', options: [{ label: '甲' }, { label: '乙' }] }, h.execFor('sess-a'));
+  await progress.execute({ action: 'plan', title: '临时计划', steps: [{ title: '等用户核对' }] }, h.execFor('sess-a'));
+  await progress.execute({ action: 'start', stepId: 'p1' }, h.execFor('sess-a'));
+  await progress.execute({ action: 'complete', stepId: 'p1', evidence: '实测结果' }, h.execFor('sess-a'));
+  await brief.execute({ action: 'add', kind: 'decision', text: '只是一条未确认草稿' }, h.execFor('sess-a'));
+  const main = await post(h.routes[0], 'state', { sessionId: 'sess-a' });
+  assert.equal(main.status, 200);
+  assert.equal(main.json.state.attention.total, 2);
+  assert.deepEqual(main.json.state.attention.byKind, { questions: 1, inputReviews: 0, progressSteps: 1 });
+  const saved = readdirSync(h.stateDir).filter((file) => file.endsWith('.json') && file !== 'settings.json').map((file) => JSON.parse(readFileSync(join(h.stateDir, file), 'utf8')));
+  assert.ok(saved.length > 0, 'the projection must come from persisted source records');
+  assert.equal(saved.some((record) => record && Object.prototype.hasOwnProperty.call(record, 'attention')), false, 'attention is never stored as a second to-do list');
+  const worker = await post(h.routes[0], 'state', { sessionId: 'sess-a-worker' });
+  assert.equal(worker.json.state.attention.total, 0);
+  assert.equal(worker.json.state.attention.canAct, false);
+});
+
+test('human UI mutations reject a stale view instead of overwriting newer content', async () => {
+  const h = harness();
+  const brief = h.tools.get('codrive_brief');
+  await brief.execute({ action: 'add', kind: 'constraint', text: '保留这条' }, h.execFor('sess-a'));
+  const first = await post(h.routes[0], 'state', { sessionId: 'sess-a' });
+  const oldVersion = first.json.state.version;
+  assert.equal((await post(h.routes[0], 'set_goal', { sessionId: 'sess-a', text: '新目标', expectedVersion: oldVersion })).status, 200);
+  const stale = await post(h.routes[0], 'set_goal', { sessionId: 'sess-a', text: '过期页面写的目标', expectedVersion: oldVersion });
+  assert.equal(stale.status, 409);
+  assert.equal(stale.json.code, 'STALE_VIEW');
+  const fresh = await post(h.routes[0], 'state', { sessionId: 'sess-a' });
+  assert.equal(fresh.json.state.goal.text, '新目标');
+  assert.equal(fresh.json.state.version, oldVersion + 1);
+  // Pausing, intake and ownership are flow controls, not edits of the viewed
+  // brief. A late click must still act even if background collaboration moved on;
+  // otherwise a stop button or a typed-choice send would silently be dropped.
+  const pause = await post(h.routes[0], 'set_session_paused', { sessionId: 'sess-a', paused: true, expectedVersion: oldVersion });
+  assert.equal(pause.status, 200);
+  const pauseSettings = await post(h.routes[0], 'settings', { sessionId: 'sess-a' });
+  assert.equal(pauseSettings.json.settings.paused, true);
+  const later = await post(h.routes[0], 'state', { sessionId: 'sess-a' });
+  assert.equal(later.json.state.goal.text, '新目标', 'flow controls never touch the edited goal');
 });
