@@ -318,11 +318,13 @@ test('main-only update, design revision invalidation, restore-as-new-version and
     { text: '圆角 8px', acceptance: '检查样式', kind: 'requirement', sources: ['u-2'] },
   ] };
   const out2 = await saveDesign(h, v2, { parentVersion: 'spec-v1', changeKind: 'amend', changeSummary: '蓝改红并补圆角', sourceUtteranceIds: ['u-2'] });
-  assert.match(out2, /旧验收已失效/);
+  assert.match(out2, /旧验收证据精准失效/);
   assert.match(out2, /l-1/);
   let st = await h.stateOf();
   assert.equal(st.lanes[0].verificationStatus, 'stale');
   assert.equal(st.lanes[0].resultStatus, 'needs_regression');
+  assert.equal(st.lanes[0].verification.evidence, '截图蓝色像素', 'a legacy whole-task verdict keeps its actual evidence when invalidated');
+  assert.equal(st.lanes[0].verification.invalidated.bySpecVersion, 'spec-v2');
   const req = st.design.current.requirements.find((r) => r.id === 'r-1');
   assert.equal(req.status, 'active');
   assert.equal(req.text, '按钮红');
@@ -358,6 +360,109 @@ test('main-only update, design revision invalidation, restore-as-new-version and
   st = await h.stateOf();
   assert.equal(st.lanes.find((l) => l.id === 'l-2').status, 'cancelled');
   assert.notEqual(st.lanes.find((l) => l.id === 'l-1').status, 'cancelled');
+});
+
+test('item acceptance records evidence per criterion, invalidates only affected evidence, and carries verified items on reverify', async () => {
+  const h = harness();
+  await h.post('state', { sessionId: 'sess-a' });
+  await h.post('utterance', { sessionId: 'sess-a', text: '打磨设置页改色交付，并按验收项逐条核对。' });
+  const design1 = { title: '按钮改色', goals: ['主按钮改蓝'], requirements: [
+    { id: 'r-1', text: '主按钮改蓝', acceptance: '真实截图按钮为蓝色', kind: 'requirement', sources: ['u-1'] },
+    { id: 'r-2', text: '更新使用文档', acceptance: 'README 有改色说明', kind: 'requirement', sources: ['u-1'] },
+  ] };
+  await saveDesign(h, design1, { parentVersion: null, changeKind: 'initial', sourceUtteranceIds: ['u-1'] });
+  const dispatch = h.tools.get('codrive_dispatch');
+  const items = [
+    { id: 'color', requirementId: 'r-1', text: '真实新截图主按钮为蓝色' },
+    { id: 'docs', requirementId: 'r-2', text: 'README 有改色参数与示例' },
+    { id: 'independent', text: '验收不依赖缓存的旧截图' },
+  ];
+  assert.match(await dispatch.execute({ utteranceId: 'u-1', action: 'create', title: '设置页改色', brief: '只修改设置页主按钮，目标色 #2563eb。', acceptance: '整体可验收', acceptanceItems: items, requirementIds: ['r-1', 'r-2'] }, h.execFor('sess-a')), /已创建 l-1/);
+  await h.waitFor(() => h.activations.length === 1, 'worker activation');
+  const prompt = h.activations[0].text;
+  assert.match(prompt, /逐项验收条件/);
+  assert.match(prompt, /\[color\]/);
+  assert.match(prompt, /真实新截图主按钮为蓝色/);
+  assert.match(prompt, /验收不依赖缓存的旧截图/);
+
+  const verify = h.tools.get('codrive_verify');
+  assert.match(await verify.execute({ laneId: 'l-1', verdict: 'accepted', summary: '未完成不能验收' }, h.execFor('sess-a')), /只能验收已完成/);
+  h.end(h.activations[0].childId, 'completed', '改色与文档均已完成，请按清单实测。');
+  await h.waitFor(async () => (await h.stateOf()).lanes[0].status === 'done', 'lane self-report');
+  let message = await verify.execute({ laneId: 'l-1', verdict: 'accepted', summary: '尝试整包通过', evidence: '整体看起来不错', checks: [{ itemId: 'color', verdict: 'accepted', evidence: '截图蓝色' }] }, h.execFor('sess-a'));
+  assert.match(message, /逐条验收必须覆盖|未记录验收/);
+  assert.equal((await h.stateOf()).lanes[0].verificationStatus, 'pending', 'incomplete checklist must not record an accepted verdict');
+  message = await verify.execute({ laneId: 'l-1', verdict: 'rejected', summary: '证据未覆盖', checks: [{ itemId: 'color', verdict: 'rejected', evidence: '实际是灰色' }] }, h.execFor('sess-a'));
+  assert.match(message, /逐条验收必须覆盖|未记录验收/);
+  assert.equal((await h.stateOf()).lanes[0].verificationStatus, 'pending');
+  message = await verify.execute({ laneId: 'l-1', verdict: 'accepted', summary: '实际核对全部通过', evidence: '见逐项原始证据', checks: [
+    { itemId: 'color', verdict: 'accepted', evidence: '截图 pixel(24,36) = #2563eb' },
+    { itemId: 'docs', verdict: 'accepted', evidence: 'README 第 8 节有改色示例' },
+    { itemId: 'independent', verdict: 'accepted', evidence: '清空截图缓存后重跑' },
+  ] }, h.execFor('sess-a'));
+  assert.match(message, /验收通过/);
+  assert.match(message, /逐项验收/);
+  assert.match(message, /pixel\(24,36\) = #2563eb/);
+  let state = await h.stateOf();
+  let lane = state.lanes[0];
+  assert.equal(lane.verificationStatus, 'accepted');
+  assert.equal(lane.resultStatus, 'accepted');
+  assert.deepEqual(lane.verification.checks.map((c) => [c.itemId, c.verdict]), [['color', 'accepted'], ['docs', 'accepted'], ['independent', 'accepted']]);
+  assert.equal(lane.verification.checks.length, 3);
+  const oldColor = lane.verification.checks[0];
+  const oldDocs = lane.verification.checks[1];
+  assert.ok(oldColor.basis.digest && oldDocs.basis.digest);
+  assert.ok(oldColor.basis.acceptanceDigest && oldColor.basis.textDigest);
+  assert.notEqual(oldColor.basis.digest, oldColor.basis.acceptanceDigest);
+  // A new raw sentence and design revision change only r-1's wording and
+  // criterion. The lane's old verdict and evidence remain readable.
+  await h.post('utterance', { sessionId: 'sess-a', text: '按钮还是改红色，验收看红色新截图；再补移动端适配。' });
+  const design2 = { title: '改红并适配移动端', goals: ['主按钮改红', '移动端可用'], requirements: [
+    { id: 'r-1', text: '主按钮改红', acceptance: '真实截图按钮为红色', kind: 'requirement', sources: ['u-2'] },
+    { id: 'r-2', text: '更新使用文档', acceptance: 'README 有改色说明', kind: 'requirement', sources: ['u-2'] },
+    { text: '窄屏可操作', acceptance: '375px 宽下按钮不溢出', kind: 'requirement', sources: ['u-2'] },
+  ] };
+  const revised = await saveDesign(h, design2, { parentVersion: 'spec-v1', changeKind: 'amend', changeSummary: '按钮蓝改红，并新增移动端适配', sourceUtteranceIds: ['u-2'] });
+  assert.match(revised, /旧验收证据精准失效/);
+  assert.match(revised, /l-1/);
+  state = await h.stateOf();
+  lane = state.lanes[0];
+  assert.equal(lane.verificationStatus, 'stale');
+  assert.equal(lane.resultStatus, 'needs_regression');
+  assert.equal(lane.verification.checks[0].invalidated.reason, 'requirement_changed');
+  assert.equal(lane.verification.checks[0].invalidated.bySpecVersion, 'spec-v2');
+  assert.equal(lane.verification.checks[0].evidence, oldColor.evidence, 'old evidence is kept for audit');
+  assert.equal(lane.verification.checks[1].invalidated, null, 'unchanged docs requirement keeps its verdict');
+  assert.equal(lane.verification.checks[2].invalidated, null, 'standalone check is not tied to a revised requirement');
+  assert.equal(lane.verification.evidence, '见逐项原始证据', 'old aggregate evidence survives invalidation');
+  let history = await h.tools.get('codrive_history').execute({ type: 'verification', laneId: 'l-1' }, h.execFor('sess-a'));
+  assert.match(history, /pixel\(24,36\) = #2563eb/);
+  assert.match(history, /真实新截图主按钮为蓝色/);
+  message = await verify.execute({ laneId: 'l-1', verdict: 'accepted', summary: '只重新验证改色项', evidence: '按新版截图核对', checks: [
+    { itemId: 'color', verdict: 'accepted', evidence: '新截图像素 RGB(220,38,38)' },
+  ] }, h.execFor('sess-a'));
+  assert.match(message, /验收通过/, 'already verified docs and independence can be carried without re-testing');
+  state = await h.stateOf();
+  lane = state.lanes[0];
+  assert.equal(lane.verificationStatus, 'accepted');
+  assert.equal(lane.resultStatus, 'accepted');
+  assert.deepEqual(lane.verification.checks.map((c) => c.itemId), ['color', 'docs', 'independent']);
+  const newColor = lane.verification.checks[0];
+  const carriedDocs = lane.verification.checks[1];
+  const carriedStandalone = lane.verification.checks[2];
+  assert.equal(newColor.evidence, '新截图像素 RGB(220,38,38)');
+  assert.notEqual(newColor.basis.digest, oldColor.basis.digest);
+  assert.equal(newColor.basis.specVersion, 'spec-v2');
+  assert.deepEqual(carriedDocs, oldDocs, 'valid unchanged checks are carried with original evidence and timestamp');
+  assert.equal(carriedStandalone.checkedAt, oldColor.checkedAt);
+  assert.equal(lane.verificationHistory.length, 1);
+  const archived = lane.verificationHistory[0];
+  assert.equal(archived.checks[0].invalidated.reason, 'requirement_changed');
+  assert.equal(archived.checks[0].evidence, oldColor.evidence);
+  assert.equal(archived.checks[1].evidence, oldDocs.evidence);
+  history = await h.tools.get('codrive_history').execute({ type: 'verification', laneId: 'l-1' }, h.execFor('sess-a'));
+  assert.match(history, /新截图像素 RGB\(220,38,38\)/);
+  assert.match(history, /pixel\(24,36\) = #2563eb/, 'previous verification journal entry is not overwritten');
 });
 
 test('policy stays explicit per workspace and persistent; when auto is enabled recommended asks continue without blocking', async () => {

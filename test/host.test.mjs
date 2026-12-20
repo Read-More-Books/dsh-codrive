@@ -94,11 +94,11 @@ test('tool schemas stay compact while keeping every public action, field and bou
     codrive_brief: ['action', 'kind', 'id', 'text', 'rationale', 'scope', 'decision', 'replacementId', 'reason', 'include_retired', 'include_drafts'],
     codrive_spec: ['action', 'parentVersion', 'title', 'goals', 'constraints', 'requirements', 'assumptions', 'unknowns', 'changeKind', 'changeSummary', 'sourceUtteranceIds', 'version', 'reason'],
     codrive_ask: ['action', 'id', 'question', 'context', 'options', 'recommended', 'rationale', 'risk', 'reversible', 'impact'],
-    codrive_dispatch: ['utteranceId', 'action', 'targetLaneId', 'title', 'brief', 'priority', 'dependsOn', 'specVersion', 'requirementIds', 'acceptance', 'text', 'detail'],
+    codrive_dispatch: ['utteranceId', 'action', 'targetLaneId', 'title', 'brief', 'priority', 'dependsOn', 'specVersion', 'requirementIds', 'acceptance', 'acceptanceItems', 'text', 'detail'],
     codrive_lane: ['action', 'reason', 'summary', 'verified', 'open', 'next'],
     codrive_history: ['query', 'type', 'id', 'laneId', 'limit'],
     codrive_progress: ['action', 'title', 'note', 'reset', 'steps', 'stepId', 'detail', 'evidence', 'status', 'blockedReason', 'reason'],
-    codrive_verify: ['laneId', 'verdict', 'summary', 'evidence'],
+    codrive_verify: ['laneId', 'verdict', 'summary', 'evidence', 'checks'],
   };
   for (const [name, keys] of Object.entries(expectedKeys)) {
     const tool = h.tools.get(name);
@@ -123,9 +123,10 @@ test('tool schemas stay compact while keeping every public action, field and bou
     const { description = '', parameters } = h.tools.get(name);
     return sum + (description.length + JSON.stringify(parameters).length);
   }, 0);
-  // v0.22 adds the codrive_progress action surface; keep the fixed per-turn
-  // schema bytes bounded (7584 measured) instead of silently drifting upward.
-  assert.ok(schemaChars < 7800, `tool schemas grew back to ${schemaChars} chars (v0.17 baseline 9374; v0.22 budget 7800)`);
+  // v0.25 adds structured per-item acceptance and evidence fields; keep the
+  // fixed per-turn schema bytes bounded (8548 measured) instead of silently
+  // drifting upward.
+  assert.ok(schemaChars < 8600, `tool schemas grew back to ${schemaChars} chars (v0.17 baseline 9374; v0.25 budget 8600)`);
   assert.ok(h.tools.get('codrive_spec').parameters.properties.requirements.items.properties.status.enum.includes('removed'));
   assert.equal(h.tools.get('codrive_ask').parameters.properties.options.minItems, 2);
   assert.equal(h.tools.get('codrive_ask').parameters.properties.options.maxItems, 8);

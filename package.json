@@ -1,8 +1,8 @@
 {
   "name": "dsh-codrive",
-  "version": "0.24.0",
+  "version": "0.25.0",
   "private": true,
-  "description": "共驾台：嵌入 DeepSeek Harness 原生右侧栏与设置页的人机共驾层——可随时启停、输入草稿实时同步、一句话交付、语义配色、可解释任务队列、验收式交接与按会话文件夹隔离的共享共识。v0.24.0 把“此刻真正需要用户处理的事”统一为服务端实时投影：只计未决问题、尚未发送且会改变计划的理解冲突、活动计划中的人工待核对步骤；历史决策、旧版本、取消计划、已结束记录与未确认草稿不再占待办或徽标。侧栏把版本历史、旧版本、已失效决策、最近动态、旧草稿、已撤回需求、已结束收件箱默认折叠且保留可展开历史，普通条目与未确认草稿不冒充有效共识；真实界面修改携带所读版本避免跨标签页静默覆盖、不误拦发送/暂停/审核，重复点击只生效一次，迟到消息在服务端冲突时不执行并刷新到最新状态。v0.23.2 将未确认的自动草稿与历史决策默认收进可展开的草稿架，不再持续占满共享简报，普通消息也不再反复写入请求任务草稿；v0.23.1 让正常回车不闪忙碌提示，预审明显变慢时才显示可被用户接管立即隐藏的“正在自动校对…”；取消的任务清单只留历史，不再占待处理计数或入口徽标。v0.23 让输入预审自行处理错别字、措辞、低置信度与非计划歧义，以一次原生回车直接发送并保留系统自动采用的审计；只有会实质改变执行计划的具体二义性才停住本次发送并让用户选择理解，系统自动采用不冒充用户签收。任务进度与人工核对、慢预审撤回保护、目标作用域、用户词典、决策失效链、自动更新和缓存友好按需上下文均保留。",
+  "description": "共驾台：嵌入 DeepSeek Harness 原生右侧栏与设置页的人机共驾层——可随时启停、输入草稿实时同步、一句话交付、语义配色、可解释任务队列、验收式交接与按会话文件夹隔离的共享共识。v0.25.0 完善逐条验收与证据对应：派发任务可把验收口径拆成带稳定编号与需求绑定的条目，子 Agent 按同一编号提交实际证据；主会话验收逐项判定，总体通过必须所有项通过，不能用一段总结替代。右侧栏显示每项口径、对应证据、核对版本/时间/指纹；设计变更只为真正受影响的旧证据标记失效并保留历史，未受影响项继续有效，复验只需补未通过或失效项，不能借旧通过自动放行。v0.24.0 把“此刻真正需要用户处理的事”统一为服务端实时投影，历史决策、旧版本、取消计划、已结束记录与未确认草稿默认折叠且不占待办或徽标；真实界面修改防跨标签页静默覆盖、不误拦发送/暂停/审核，重复点击只生效一次。v0.23.2 将未确认草稿收进默认收起的草稿架，普通消息不再反复写入请求任务草稿；v0.23.1 让正常回车不闪忙碌提示，慢预审时才显示可立即接管的提示；取消的清单只留历史，不占待处理计数或入口徽标。v0.23 让输入预审自行处理错别字、措辞、低置信度与非计划歧义，以一次原生回车直接发送；只有会实质改变执行计划的二义性才停住本次发送并让用户选择理解，系统自动采用不冒充用户签收。任务进度与人工核对、目标作用域、用户词典、决策失效链、自动更新和缓存友好按需上下文均保留。",
   "type": "module",
   "license": "MIT",
   "engines": {
@@ -26,7 +26,7 @@
   ],
   "scripts": {
     "test": "node --test test/*.test.mjs",
-    "check": "node --check index.js && node --check lib/core.js && node --check lib/progress.js && node --check lib/coordinator.js && node --check lib/queue.js && node --check lib/prefs.js && node --check lib/journal.js && node --check lib/translate.js && node --check lib/intake.js && node --check lib/update.js && node --check lib/input-review.js && node --check lib/attention.js && node --check client.js && node --check scripts/ui-smoke.mjs && node --check scripts/ui-boot.js",
+    "check": "node --check index.js && node --check lib/core.js && node --check lib/progress.js && node --check lib/acceptance.js && node --check lib/coordinator.js && node --check lib/queue.js && node --check lib/prefs.js && node --check lib/journal.js && node --check lib/translate.js && node --check lib/intake.js && node --check lib/update.js && node --check lib/input-review.js && node --check lib/attention.js && node --check client.js && node --check scripts/ui-smoke.mjs && node --check scripts/ui-boot.js",
     "ui-smoke": "node scripts/ui-smoke.mjs"
   },
   "dsh": {

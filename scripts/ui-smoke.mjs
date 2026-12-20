@@ -389,7 +389,10 @@ try {
   await waitFor('living design text rendered', () => evaluate(`document.querySelector('[data-testid="design-current"]').textContent.includes('设置页改蓝并留验收证据') && !!document.querySelector('[data-testid="design-req-r-1"]') && T.text().includes('真实截图确认主按钮为蓝色')`));
 
   // Main now dispatches a real (contract-faked) child with only its slice.
-  out = await tool('codrive_dispatch', { utteranceId: 'u-1', action: 'create', title: '设置页按钮改蓝', brief: '只修改设置页主按钮颜色为 #2563eb，并补充验收截图。', acceptance: '真实截图确认主按钮为蓝色', requirementIds: ['r-1'], priority: 2 }, 'sess-ui');
+  out = await tool('codrive_dispatch', { utteranceId: 'u-1', action: 'create', title: '设置页按钮改蓝', brief: '只修改设置页主按钮颜色为 #2563eb，并补充验收截图。', acceptance: '真实截图确认主按钮为蓝色', requirementIds: ['r-1'], priority: 2, acceptanceItems: [
+    { id: 'color', requirementId: 'r-1', text: '真实新截图主按钮为蓝色' },
+    { id: 'independent', text: '验收不依赖缓存的旧截图' },
+  ] }, 'sess-ui');
   assert.match(out, /已创建 l-1/);
   await waitFor('child starts through real runtime contract', async () => { const s = await apiState(); return s.lanes.length === 1 && s.lanes[0].status === 'running' && !!s.lanes[0].ownerSessionId; });
   st = await apiState();
@@ -397,6 +400,7 @@ try {
   assert.ok(firstChild, 'runtime activation exists');
   assert.ok(firstChild.prompt.includes('改蓝') && firstChild.prompt.includes('#2563eb'), 'worker gets its scoped brief');
   assert.equal(firstChild.prompt.includes('998'), false, 'worker does not receive unrelated raw budget or full history');
+  assert.ok(firstChild.prompt.includes('逐项验收条件') && firstChild.prompt.includes('[color]') && firstChild.prompt.includes('验收不依赖缓存的旧截图'), 'worker receives the stable item ids and criteria');
   await evaluate(`T.click('协作台', T.panel())`);
   await waitFor('collab card shows scoped worker, P2, binding and explanation', () => evaluate(`(() => { const l = document.querySelector('[data-testid="lane-l-1"]'); const w = document.querySelector('[data-testid="lane-why-l-1"]'); return !!l && l.dataset.status === 'running' && l.textContent.includes('设置页按钮改蓝') && l.textContent.includes('P2') && l.textContent.includes('spec-v1') && l.textContent.includes('r-1') && !!w && w.dataset.code === 'running'; })()`));
 
@@ -424,9 +428,37 @@ try {
     await evaluate(`document.querySelector('[data-testid="translate-l-1"]').click()`);
     await waitFor('translation appears only after click, labelled machine translation and original stays intact', () => evaluate(`(() => { const l = document.querySelector('[data-testid="lane-l-1"]'); const tr = document.querySelector('[data-testid="translation-l-1"]'); return !!tr && tr.textContent.includes('机器翻译') && tr.textContent.includes('可能不准确') && tr.textContent.includes('机器翻译：实现完成') && l.querySelector('.cdv-lane-output').textContent.includes('实现完成：主按钮 #2563eb'); })()`));
   } finally { globalThis.fetch = realFetchForTranslate; }
-  out = await tool('codrive_verify', { laneId: 'l-1', verdict: 'accepted', summary: '按钮色值与截图符合 r-1', evidence: '检查 screenshot.png；组件测试 3/3 通过' }, 'sess-ui');
+  out = await tool('codrive_verify', { laneId: 'l-1', verdict: 'accepted', summary: '按钮色值与截图符合 r-1', evidence: '检查 screenshot.png；组件测试 3/3 通过', checks: [
+    { itemId: 'color', verdict: 'accepted', evidence: '真实截图 screenshot.png 主按钮像素 #2563eb', note: '重新截图，不采用历史缓存' },
+    { itemId: 'independent', verdict: 'accepted', evidence: '清空截图缓存后重跑，结果一致' },
+  ] }, 'sess-ui');
   assert.match(out, /验收通过/);
-  await waitFor('main acceptance is recorded and surfaced', async () => { const s = await apiState(); return s.lanes[0].verificationStatus === 'accepted' && await evaluate(`!!document.querySelector('[data-testid="lane-verified-l-1"]') && T.text().includes('已验收结果') && T.text().includes('检查 screenshot.png')`); });
+  assert.match(out, /逐项验收/);
+  assert.match(out, /真实截图 screenshot\.png 主按钮像素 #2563eb/);
+  await waitFor('main item checks are recorded and each criterion shows its matching evidence', async () => {
+    const s = await apiState();
+    const checks = s.lanes[0].verification?.checks || [];
+    return s.lanes[0].verificationStatus === 'accepted'
+      && s.lanes[0].acceptanceItems.length === 2
+      && checks.length === 2
+      && checks.every((check) => check.verdict === 'accepted' && !check.invalidated && check.basis?.digest && check.basis.specVersion === 'spec-v1')
+      && await evaluate(`(() => {
+        const box = document.querySelector('[data-testid="lane-acceptance-l-1"]');
+        const color = document.querySelector('[data-testid="acceptance-row-l-1-color"]');
+        const independent = document.querySelector('[data-testid="acceptance-row-l-1-independent"]');
+        const colorEvidence = document.querySelector('[data-testid="acceptance-evidence-l-1-color"]');
+        const colorMeta = document.querySelector('[data-testid="acceptance-meta-l-1-color"]');
+        const independentEvidence = document.querySelector('[data-testid="acceptance-evidence-l-1-independent"]');
+        return !!document.querySelector('[data-testid="lane-verified-l-1"]') && T.text().includes('已验收结果') && T.text().includes('检查 screenshot.png')
+          && !!box && box.dataset.status === 'accepted' && document.querySelector('[data-testid="lane-acceptance-count-l-1"]').textContent === '2/2 项通过'
+          && color?.dataset.status === 'accepted' && independent?.dataset.status === 'accepted'
+          && color.textContent.includes('color') && color.textContent.includes('需求 r-1') && color.textContent.includes('真实新截图主按钮为蓝色') && color.textContent.includes('重新截图，不采用历史缓存')
+          && colorEvidence?.textContent.includes('真实截图 screenshot.png 主按钮像素 #2563eb')
+          && colorMeta?.textContent.includes('对照 spec-v1') && /指纹 [0-9a-f]{10}/.test(colorMeta?.textContent || '')
+          && independent?.textContent.includes('任务级口径') && independent.textContent.includes('验收不依赖缓存的旧截图')
+          && independentEvidence?.textContent.includes('清空截图缓存后重跑，结果一致');
+      })()`);
+  });
   const verifiedStyle = await evaluate(`(() => { const chip = document.querySelector('[data-testid="lane-verified-l-1"]'); return { chipClass: chip.className, chipColor: getComputedStyle(chip).color }; })()`);
   assert.match(verifiedStyle.chipClass, /cdv-chip-certain/, 'main-verified outcome uses the crimson certain style');
   assert.equal(verifiedStyle.chipColor, 'rgb(254, 202, 202)');
@@ -509,8 +541,63 @@ try {
   ] };
   out = await tool('codrive_spec', { action: 'save', ...design2, parentVersion: 'spec-v1', changeKind: 'correct', changeSummary: '按用户纠错改暖蓝，旧验收失效', sourceUtteranceIds: ['u-2'] }, 'sess-ui');
   assert.match(out, /spec-v2/);
-  assert.match(out, /旧验收已失效/);
-  await waitFor('UI marks previous acceptance stale after design revision', async () => { const s = await apiState(); return s.design.current.id === 'spec-v2' && s.lanes[0].verificationStatus === 'stale' && await evaluate(`!!document.querySelector('[data-testid="lane-stale-l-1"]') && T.text().includes('设计已变更 · 待复核') && !document.querySelector('[data-testid="lane-verified-l-1"]')`); });
+  assert.match(out, /旧验收证据精准失效/);
+  assert.match(out, /l-1\/color（r-1·requirement_changed）/);
+  await waitFor('UI marks only the changed criterion stale after design revision and keeps the unaffected evidence readable', async () => {
+    const s = await apiState();
+    const color = s.lanes[0].verification?.checks?.find((check) => check.itemId === 'color');
+    const independent = s.lanes[0].verification?.checks?.find((check) => check.itemId === 'independent');
+    return s.design.current.id === 'spec-v2' && s.lanes[0].verificationStatus === 'stale'
+      && color?.invalidated?.reason === 'requirement_changed' && color.basis.specVersion === 'spec-v1'
+      && independent?.verdict === 'accepted' && !independent.invalidated
+      && await evaluate(`(() => {
+        const box = document.querySelector('[data-testid="lane-acceptance-l-1"]');
+        const colorRow = document.querySelector('[data-testid="acceptance-row-l-1-color"]');
+        const independentRow = document.querySelector('[data-testid="acceptance-row-l-1-independent"]');
+        const colorEvidence = document.querySelector('[data-testid="acceptance-evidence-l-1-color"]');
+        const invalid = document.querySelector('[data-testid="acceptance-invalid-l-1-color"]');
+        const oldVerification = document.querySelector('[data-testid="lane-verification-l-1"]');
+        return !!document.querySelector('[data-testid="lane-stale-l-1"]') && T.text().includes('设计已变更 · 待复核') && !document.querySelector('[data-testid="lane-verified-l-1"]')
+          && box?.dataset.status === 'stale' && document.querySelector('[data-testid="lane-acceptance-count-l-1"]').textContent === '1/2 项通过 · 1 项失效待复验'
+          && colorRow?.dataset.status === 'stale' && colorRow.textContent.includes('⚠ 已失效 · 待复验')
+          && colorEvidence?.textContent.includes('失效前的旧证据') && colorEvidence.textContent.includes('真实截图 screenshot.png 主按钮像素 #2563eb')
+          && invalid?.textContent.includes('失效原因：需求内容已变化') && invalid.textContent.includes('spec-v2') && invalid.textContent.includes('原判定「通过」只属于旧依据')
+          && independentRow?.dataset.status === 'accepted' && independentRow.textContent.includes('✓ 通过')
+          && document.querySelector('[data-testid="acceptance-evidence-l-1-independent"]')?.textContent.includes('清空截图缓存后重跑，结果一致')
+          && oldVerification?.dataset.status === 'stale' && oldVerification.textContent.includes('旧证据已失效，待复验');
+      })()`);
+  });
+
+  // Re-verifying after the design change needs fresh evidence only for the
+  // changed item. The unchanged task-level check carries its original proof.
+  out = await tool('codrive_verify', { laneId: 'l-1', verdict: 'accepted', summary: '暖蓝新截图已核对，独立可复现证据沿用', evidence: '只复验验收口径变化的 color；independent 未变，保留原证据', checks: [
+    { itemId: 'color', verdict: 'accepted', evidence: '新截图 screenshot-warm.png 暖蓝主按钮像素 #3b82f6', note: '对照 spec-v2 的新口径重新截图' },
+  ] }, 'sess-ui');
+  assert.match(out, /验收通过/);
+  assert.match(out, /逐项验收/);
+  assert.match(out, /清空截图缓存后重跑，结果一致/);
+  await waitFor('selective re-verification replaces only changed evidence while the unchanged item keeps its original proof', async () => {
+    const s = await apiState();
+    const checks = s.lanes[0].verification?.checks || [];
+    const color = checks.find((check) => check.itemId === 'color');
+    const independent = checks.find((check) => check.itemId === 'independent');
+    return s.lanes[0].verificationStatus === 'accepted'
+      && color?.verdict === 'accepted' && !color.invalidated && color.basis.specVersion === 'spec-v2' && color.evidence.includes('screenshot-warm.png')
+      && independent?.verdict === 'accepted' && !independent.invalidated && independent.basis.specVersion === 'spec-v1' && independent.evidence.includes('清空截图缓存后重跑')
+      && await evaluate(`(() => {
+        const box = document.querySelector('[data-testid="lane-acceptance-l-1"]');
+        const colorRow = document.querySelector('[data-testid="acceptance-row-l-1-color"]');
+        const independentRow = document.querySelector('[data-testid="acceptance-row-l-1-independent"]');
+        return !!document.querySelector('[data-testid="lane-verified-l-1"]')
+          && box?.dataset.status === 'accepted' && document.querySelector('[data-testid="lane-acceptance-count-l-1"]').textContent === '2/2 项通过'
+          && colorRow?.dataset.status === 'accepted' && !document.querySelector('[data-testid="acceptance-invalid-l-1-color"]')
+          && document.querySelector('[data-testid="acceptance-evidence-l-1-color"]').textContent.includes('新截图 screenshot-warm.png 暖蓝主按钮像素 #3b82f6')
+          && document.querySelector('[data-testid="acceptance-meta-l-1-color"]').textContent.includes('对照 spec-v2')
+          && independentRow?.dataset.status === 'accepted'
+          && document.querySelector('[data-testid="acceptance-evidence-l-1-independent"]').textContent.includes('清空截图缓存后重跑，结果一致')
+          && document.querySelector('[data-testid="acceptance-meta-l-1-independent"]').textContent.includes('对照 spec-v1');
+      })()`);
+  });
 
   // Design history is visible to the human and restore creates a NEW version;
   // it never erases the correction or silently flips the accepted result back.
@@ -522,6 +609,15 @@ try {
   await waitFor('restore becomes spec-v3 and keeps the revision history', async () => { const s = await apiState(); return s.design.current.id === 'spec-v3' && s.design.versions.length === 3 && s.utterances.length === 2 && s.utterances[1].text === idea2 && await evaluate(`document.querySelector('[data-testid="design-current"]').textContent.includes('spec-v3') && T.text().includes('恢复')`); });
   st = await apiState();
   assert.equal(st.lanes[0].verificationStatus, 'stale', 'restoring changed requirements requires re-verification');
+  {
+    const color = st.lanes[0].verification.checks.find((check) => check.itemId === 'color');
+    const independent = st.lanes[0].verification.checks.find((check) => check.itemId === 'independent');
+    assert.equal(color.invalidated?.reason, 'requirement_changed', 'evidence for the warm-blue criterion is stale again under the restored blue baseline');
+    assert.equal(color.invalidated?.bySpecVersion, 'spec-v3');
+    assert.equal(independent.verdict, 'accepted', 'the task-level criterion is independent of the changed requirement');
+    assert.ok(!independent.invalidated, 'unrelated evidence is not invalidated when another requirement changes');
+    assert.equal(independent.basis.specVersion, 'spec-v1', 'carried evidence keeps the version it was actually checked against');
+  }
 
   // Exclusive ownership is visible and actionable: another top-level session
   // in the same workspace gets a read-only page, and only explicit human-style
@@ -1233,7 +1329,7 @@ try {
       })();
   })()`));
 
-  console.log(`UI smoke OK v0.24.0: superseded decisions, old versions, retired requirements, resolved questions, recent activity and unconfirmed drafts start folded but stay expandable; the server attention projection supplies the same live actionable counts to the sidebar and entry, with zero for read-only siblings; stale real edits are rejected and refreshed, while send/pause/review flow actions are not blocked by concurrent writes; rapid duplicate clicks make one RPC and one native submission. v0.23.2: unconfirmed automatic and agent drafts stay in a default-closed shelf and move live when confirmed; repeated ordinary messages no longer accumulate task-note drafts; ordinary typo and low-confidence wording fixes are auto-adopted and submitted with one native Enter, with system (not human) sign-off and a quiet audit log; the busy hint waits about a second and disappears on native take-over or edit; dictionary protection preserves the original fragment; only a concrete plan-changing ambiguity stops submission behind a high-contrast alert with explicit interpretations; choosing sends once with human sign-off; slow-review and edited-draft paths withdraw late results without duplicate sends or overwrites. Task progress keeps human-only verify/reopen, evidence/blockers and live attention routing; cancelling a finished checklist archives its steps without stale pending labels or a badge; failed refresh/entry retry remains actionable; plus update reminder on both sidebar and settings, shared forced-check refresh, persisted auto-check interval choices and live reschedule; stable adaptive polling and persisted active tab; composer + sidebar quick pause/resume; fresh-session guidance; consistent policy colours; native settings with bounded persisted recent-activity count; on-demand clearly labelled machine translation preserving original; keyboard/toggle folding without data loss; real folder detection plus reversible override warning; semantic colour hierarchy; native-composer draft sync; native right-sidebar page; unique-main identity and explicit takeover; read-only sibling UI; untruncated raw words only to main; living design versions/tombstones/restore; scoped worker; checkpoint; quiet self-report vs main-verified acceptance; stale acceptance; persistent revocable policy; cross-workspace isolation.`);
+  console.log(`UI smoke OK v0.25.0: task acceptance criteria keep stable ids and requirement bindings in worker and main context; checks carry item-specific evidence, reviewer, time, baseline version and fingerprint; a design change invalidates only affected evidence with reason and preserves old evidence, independent criteria keep their old evidence, and re-verifying one item cannot revive or overwrite unaffected results. superseded decisions, old versions, retired requirements, resolved questions, recent activity and unconfirmed drafts start folded but stay expandable; the server attention projection supplies the same live actionable counts to the sidebar and entry, with zero for read-only siblings; stale real edits are rejected and refreshed, while send/pause/review flow actions are not blocked by concurrent writes; rapid duplicate clicks make one RPC and one native submission. v0.23.2: unconfirmed automatic and agent drafts stay in a default-closed shelf and move live when confirmed; repeated ordinary messages no longer accumulate task-note drafts; ordinary typo and low-confidence wording fixes are auto-adopted and submitted with one native Enter, with system (not human) sign-off and a quiet audit log; the busy hint waits about a second and disappears on native take-over or edit; dictionary protection preserves the original fragment; only a concrete plan-changing ambiguity stops submission behind a high-contrast alert with explicit interpretations; choosing sends once with human sign-off; slow-review and edited-draft paths withdraw late results without duplicate sends or overwrites. Task progress keeps human-only verify/reopen, evidence/blockers and live attention routing; cancelling a finished checklist archives its steps without stale pending labels or a badge; failed refresh/entry retry remains actionable; plus update reminder on both sidebar and settings, shared forced-check refresh, persisted auto-check interval choices and live reschedule; stable adaptive polling and persisted active tab; composer + sidebar quick pause/resume; fresh-session guidance; consistent policy colours; native settings with bounded persisted recent-activity count; on-demand clearly labelled machine translation preserving original; keyboard/toggle folding without data loss; real folder detection plus reversible override warning; semantic colour hierarchy; native-composer draft sync; native right-sidebar page; unique-main identity and explicit takeover; read-only sibling UI; untruncated raw words only to main; living design versions/tombstones/restore; scoped worker; checkpoint; quiet self-report vs main-verified acceptance; persistent revocable policy; cross-workspace isolation.`);
   console.log(`Final fixture v${st.version}: raw words=${(await apiState()).journal.rawCount}, design versions=${st.design.versions.length}, lanes=${st.lanes.length}, policy=${st.policy.mode}; ${prompts.length} prompts queued to main only.`);
 } catch (error) {
   console.error('UI smoke FAILED:', error.stack || error);

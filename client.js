@@ -584,6 +584,33 @@ window.__ModuleLoader__.load({
 .cdv-checkpoint{border-left-color:#8b5cf6;background:rgba(139,92,246,.075);}
 .cdv-verification{border:1px solid rgba(229,72,77,.36);border-left:4px solid #e5484d;background:linear-gradient(100deg,rgba(229,72,77,.11),rgba(229,72,77,.025));}
 .cdv-verification b{color:#fca5a5;}
+.cdv-acceptance{display:flex;flex-direction:column;gap:7px;padding:9px 10px;border:1px solid rgba(96,165,250,.32);border-left:3px solid #60a5fa;border-radius:9px;background:rgba(59,130,246,.06);}
+.cdv-acceptance-head{display:flex;align-items:center;flex-wrap:wrap;gap:6px;font-size:12px;line-height:1.5;}
+.cdv-acceptance-head b{font-weight:650;color:#93c5fd;}
+.cdv-acceptance-count{color:#cbd5e1;font-size:11.5px;overflow-wrap:anywhere;}
+.cdv-acceptance-list{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:6px;}
+.cdv-acceptance-item{display:flex;flex-direction:column;gap:4px;padding:8px 9px;border:1px solid rgba(148,163,184,.22);border-radius:7px;background:rgba(15,23,42,.20);}
+.cdv-acceptance-item[data-status="accepted"]{border-color:rgba(34,197,94,.34);}
+.cdv-acceptance-item[data-status="rejected"]{border-color:rgba(248,113,113,.45);}
+.cdv-acceptance-item[data-status="stale"]{border-color:rgba(245,158,11,.48);}
+.cdv-acceptance-top{display:flex;align-items:center;flex-wrap:wrap;gap:5px 7px;line-height:1.4;}
+.cdv-acceptance-state{font-size:11.5px;font-weight:700;white-space:nowrap;color:#cbd5e1;}
+.cdv-acceptance-item[data-status="accepted"] .cdv-acceptance-state{color:#86efac;}
+.cdv-acceptance-item[data-status="rejected"] .cdv-acceptance-state{color:#fca5a5;}
+.cdv-acceptance-item[data-status="stale"] .cdv-acceptance-state{color:#fcd34d;}
+.cdv-acceptance-id{font:600 11.5px/1.4 ui-monospace,SFMono-Regular,Consolas,monospace;padding:1px 5px;border-radius:4px;color:#bfdbfe;background:rgba(59,130,246,.15);overflow-wrap:anywhere;}
+.cdv-acceptance-req{font-size:11.5px;color:#94a3b8;overflow-wrap:anywhere;}
+.cdv-acceptance-criterion{font-size:12.5px;line-height:1.6;color:#e2e8f0;white-space:pre-wrap;overflow-wrap:anywhere;}
+.cdv-acceptance-evidence{display:flex;align-items:flex-start;gap:5px;font-size:12px;line-height:1.6;color:#bfdbfe;}
+.cdv-acceptance-evidence-label{flex:0 0 auto;font-weight:650;color:#93c5fd;}
+.cdv-acceptance-item[data-status="stale"] .cdv-acceptance-evidence-label{color:#fcd34d;}
+.cdv-acceptance-evidence-text{min-width:0;white-space:pre-wrap;overflow-wrap:anywhere;}
+.cdv-acceptance-meta{font-size:11px;line-height:1.55;color:#94a3b8;overflow-wrap:anywhere;}
+.cdv-acceptance-note{font-size:11.5px;line-height:1.55;color:#cbd5e1;white-space:pre-wrap;overflow-wrap:anywhere;}
+.cdv-acceptance-invalid{font-size:11.5px;line-height:1.6;padding:5px 7px;border-radius:5px;color:#fde68a;background:rgba(245,158,11,.12);overflow-wrap:anywhere;}
+.cdv-acceptance-pending{font-size:11.5px;line-height:1.55;color:#94a3b8;}
+.cdv-verification[data-status="stale"]{border-color:rgba(245,158,11,.42);border-left-color:#f59e0b;background:linear-gradient(100deg,rgba(245,158,11,.11),rgba(245,158,11,.025));}
+.cdv-verification[data-status="stale"] b{color:#fcd34d;}
 .cdv-lane-update-mark{color:#5eead4;}
 .cdv-reco{border-color:rgba(139,92,246,.30);background:rgba(139,92,246,.08);}
 .cdv-reco b{color:#c4b5fd;}
@@ -688,6 +715,7 @@ window.__ModuleLoader__.load({
 .cdv-page[data-compact="true"] .cdv-lane>.cdv-lane-text,
 .cdv-page[data-compact="true"] .cdv-lane>.cdv-hint,
 .cdv-page[data-compact="true"] .cdv-lane>.cdv-queue-reason,
+.cdv-page[data-compact="true"] .cdv-lane>.cdv-acceptance,
 .cdv-page[data-compact="true"] .cdv-lane>.cdv-checkpoint,
 .cdv-page[data-compact="true"] .cdv-lane>.cdv-lane-note,
 .cdv-page[data-compact="true"] .cdv-lane>.cdv-lane-updates{display:none;}
@@ -1781,6 +1809,81 @@ window.__ModuleLoader__.load({
       const s = String(value || '');
       return s.length > max ? `${s.slice(0, max)}…（完整内容见共享简报或原会话）` : s;
     }
+    function acceptanceInvalidReason(reason) {
+      return reason === 'requirement_removed' ? '需求已撤回'
+        : reason === 'criterion_changed' ? '验收口径已变化'
+          : reason === 'requirement_changed' ? '需求内容已变化'
+            : reason === 'item_changed' ? '任务验收口径已变化' : '验收依据已变化';
+    }
+    function acceptanceRows(lane) {
+      const items = Array.isArray(lane?.acceptanceItems) ? lane.acceptanceItems : [];
+      const checks = Array.isArray(lane?.verification?.checks) ? lane.verification.checks : [];
+      const byId = new Map();
+      for (const check of checks) if (check && typeof check.itemId === 'string') byId.set(check.itemId, check);
+      const rows = items.map((item) => {
+        const check = byId.get(item.id) || null;
+        const status = !check ? 'pending' : check.invalidated ? 'stale' : check.verdict === 'accepted' ? 'accepted' : 'rejected';
+        return { item, check, status };
+      });
+      const counts = { total: rows.length, accepted: 0, rejected: 0, stale: 0, pending: 0 };
+      for (const row of rows) counts[row.status] += 1;
+      const status = counts.stale ? 'stale' : counts.rejected ? 'rejected' : counts.total > 0 && counts.accepted === counts.total ? 'accepted' : 'pending';
+      return { rows, counts, status };
+    }
+    function acceptanceStateLabel(status) {
+      return status === 'accepted' ? '✓ 通过' : status === 'rejected' ? '✕ 退回' : status === 'stale' ? '⚠ 已失效 · 待复验' : '○ 待验收';
+    }
+    function acceptanceCountText(counts) {
+      const parts = [`${counts.accepted}/${counts.total} 项通过`];
+      if (counts.rejected) parts.push(`${counts.rejected} 项退回`);
+      if (counts.stale) parts.push(`${counts.stale} 项失效待复验`);
+      if (counts.pending) parts.push(`${counts.pending} 项待验收`);
+      return parts.join(' · ');
+    }
+    function verificationHeadline(lane) {
+      if (lane.verificationStatus === 'stale') return '主会话验收记录 · 旧证据已失效，待复验';
+      if (lane.verificationStatus === 'accepted') return '主会话验收记录 · 通过';
+      if (lane.verificationStatus === 'rejected') return '主会话验收记录 · 退回';
+      return '主会话验收记录';
+    }
+    function renderAcceptance(lane) {
+      const { rows, counts, status } = acceptanceRows(lane);
+      if (!rows.length) return null;
+      return h(
+        'section',
+        { className: 'cdv-acceptance', 'data-testid': `lane-acceptance-${lane.id}`, 'data-status': status, 'aria-label': `${lane.id} 逐项验收` },
+        h('div', { className: 'cdv-acceptance-head' },
+          h('b', null, '逐项验收'),
+          h('span', { className: 'cdv-acceptance-count', 'data-testid': `lane-acceptance-count-${lane.id}` }, acceptanceCountText(counts)),
+        ),
+        h('ol', { className: 'cdv-acceptance-list' },
+          rows.map(({ item, check, status: rowStatus }) => h(
+            'li',
+            { key: item.id, className: 'cdv-acceptance-item', 'data-status': rowStatus, 'data-testid': `acceptance-row-${lane.id}-${item.id}` },
+            h('div', { className: 'cdv-acceptance-top' },
+              h('span', { className: 'cdv-acceptance-state' }, acceptanceStateLabel(rowStatus)),
+              h('code', { className: 'cdv-acceptance-id' }, item.id),
+              h('span', { className: 'cdv-acceptance-req' }, item.requirementId ? `需求 ${item.requirementId}` : '任务级口径'),
+            ),
+            h('div', { className: 'cdv-acceptance-criterion' }, item.text),
+            check && h('div', { className: 'cdv-acceptance-evidence', 'data-testid': `acceptance-evidence-${lane.id}-${item.id}` },
+              h('span', { className: 'cdv-acceptance-evidence-label' }, check.invalidated ? '失效前的旧证据：' : '证据：'),
+              h('span', { className: 'cdv-acceptance-evidence-text' }, check.evidence || '（未填写证据）'),
+            ),
+            check && h('div', {
+              className: 'cdv-acceptance-meta',
+              title: check.basis?.digest ? `验收依据指纹（SHA-256）：${check.basis.digest}` : undefined,
+              'data-testid': `acceptance-meta-${lane.id}-${item.id}`,
+            }, `对照 ${check.basis?.specVersion || '未知基线'} · ${whoLabel(check.checkedBy)} · ${fullTime(check.checkedAt)}${check.basis?.digest ? ` · 指纹 ${check.basis.digest.slice(0, 10)}` : ''}`),
+            check?.note && h('div', { className: 'cdv-acceptance-note' }, `说明：${check.note}`),
+            check?.invalidated && h('div', { className: 'cdv-acceptance-invalid', 'data-testid': `acceptance-invalid-${lane.id}-${item.id}` },
+              `失效原因：${acceptanceInvalidReason(check.invalidated.reason)}。随 ${check.invalidated.bySpecVersion || '新版设计'} 变更后不再有效；原判定「${check.verdict === 'accepted' ? '通过' : '退回'}」只属于旧依据，需要重新验收。`,
+            ),
+            !check && h('div', { className: 'cdv-acceptance-pending' }, '尚未提交针对这一项的证据，不能算通过。'),
+          )),
+        ),
+      );
+    }
     // Only an executable plan-changing disagreement stops native submission.
     // Spelling, punctuation and wording preferences are adopted automatically;
     // their audit entries stay in the review tab instead of becoming chores.
@@ -2351,6 +2454,7 @@ window.__ModuleLoader__.load({
                   ),
                   (lane.text || lane.brief) && h('div', { className: 'cdv-lane-text', title: [lane.text, lane.brief].filter(Boolean).join('\n\n') }, excerpt(lane.brief || lane.text, 280)),
                   lane.acceptance && h('div', { className: 'cdv-hint' }, `验收条件：${lane.acceptance}`),
+                  renderAcceptance(lane),
                   queueInfo && h('div', { className: 'cdv-queue-reason', 'data-code': queueInfo.code, 'data-testid': `lane-why-${lane.id}` }, h('b', null, '为什么排在这里'), h('span', null, queueInfo.reason)),
                   lane.checkpoint && h('div', { className: 'cdv-checkpoint', 'data-testid': `lane-checkpoint-${lane.id}` },
                     h('b', null, `阶段交接点 v${lane.checkpoint.revision}`, lane.relayRequested ? ' · 正在换新执行者接力' : ''),
@@ -2359,8 +2463,8 @@ window.__ModuleLoader__.load({
                     lane.checkpoint.open && h('span', null, `遗留/风险：${lane.checkpoint.open}`),
                     lane.checkpoint.next && h('span', null, `下一步：${lane.checkpoint.next}`),
                   ),
-                  lane.verification && h('div', { className: 'cdv-checkpoint cdv-verification', 'data-testid': `lane-verification-${lane.id}` },
-                    h('b', null, lane.verification.verdict === 'accepted' ? '主会话验收记录 · 通过' : '主会话验收记录 · 退回'),
+                  lane.verification && h('div', { className: 'cdv-checkpoint cdv-verification', 'data-testid': `lane-verification-${lane.id}`, 'data-status': lane.verificationStatus || 'pending' },
+                    h('b', null, verificationHeadline(lane)),
                     h('span', null, `结论：${lane.verification.summary}`),
                     lane.verification.evidence && h('span', null, `证据：${lane.verification.evidence}`),
                     lane.verification.specVersion && h('span', null, `对照基线：${lane.verification.specVersion}`),

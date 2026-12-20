@@ -40,6 +40,7 @@ import {
 } from './lib/journal.js';
 import { createPrefs, EVENT_LIMITS } from './lib/prefs.js';
 import { renderProgress, progressLine } from './lib/progress.js';
+import { AcceptanceError, buildChecks, normalizeAcceptanceItems, renderChecks, summarize as summarizeAcceptance } from './lib/acceptance.js';
 import { translateText } from './lib/translate.js';
 import {
   createUpdateChecker, createUpdateScheduler, UPDATE_CHECK_MINUTES, UPDATE_CHECK_OPTIONS,
@@ -193,32 +194,22 @@ function identifyIn(ctx, store, journal, workspace, sessionId, { bind = false } 
 }
 
 function scopedWorkerText(lane) {
+  const acceptanceItems = Array.isArray(lane.acceptanceItems) ? lane.acceptanceItems : [];
   return [
     `【你的任务切片】${lane.id}「${lane.title}」`,
     lane.specVersion ? `对应设计基线：${lane.specVersion}；需求：${(lane.requirementIds || []).join('、') || '未绑定'}` : '',
     `任务说明：${lane.brief || lane.text}`,
+    acceptanceItems.length ? `逐项验收条件（主会话会逐项对照实际证据验收，不会用整体结论代替）：\n${acceptanceItems.map((item) => `- [${item.id}]${item.requirementId ? ` 需求 ${item.requirementId}：` : ' '}${item.text}`).join('\n')}` : '',
     lane.acceptance ? `验收条件：${lane.acceptance}` : '验收条件：由主会话在验收时对照需求版本检查。',
     '你是执行子会话，只获得本任务切片；全局简报、其他任务、用户总需求与决策策略由主会话管理，不能读取或修改。',
   ].filter(Boolean).join('\n');
 }
 
-/** A changed/removed requirement invalidates earlier acceptance for every lane bound to it. */
-function invalidateSpecLanes(store, workspace, spec, diff, why = '') {
-  const touched = new Set([...diff.added, ...diff.modified, ...diff.removed, ...diff.restored].map((r) => r.id));
-  const core = store.load(workspace);
-  const stale = [];
-  for (const lane of core.lanes) {
-    if (lane.status === 'cancelled') continue;
-    if ((lane.requirementIds || []).some((id) => touched.has(id)) && ['pending', 'accepted'].includes(lane.verificationStatus)) {
-      store.patchLane(workspace, lane.id, {
-        verificationStatus: 'stale',
-        resultStatus: lane.resultStatus === 'accepted' ? 'needs_regression' : lane.resultStatus,
-        verification: null,
-      }, `${lane.id} 绑定的需求在 ${spec.id} 有变化，旧验收失效${why ? `（${why}）` : ''}，等待复核或重做`);
-      stale.push(lane.id);
-    }
-  }
-  return stale;
+/** Reconcile evidence by its own requirement/criterion fingerprint, never by blanket lane reset. */
+function reconcileSpecLanes(store, workspace, spec, diff, why = '', by = { role: 'system', name: '共驾台' }) {
+  const touched = [...new Set([...diff.added, ...diff.modified, ...diff.removed, ...diff.restored].map((r) => r.id))];
+  const result = store.reconcileAcceptance(workspace, spec, { touched, why, by });
+  return { stale: result.stale, staleItems: result.staleItems, changed: result.changed };
 }
 
 /**
@@ -601,6 +592,7 @@ function newLaneInput(workspace, agent, utterance, extra = {}) {
     specVersion: extra.specVersion || '',
     requirementIds: Array.isArray(extra.requirementIds) ? extra.requirementIds : [],
     acceptance: extra.acceptance || '',
+    acceptanceItems: Array.isArray(extra.acceptanceItems) ? extra.acceptanceItems : [],
   };
 }
 
@@ -965,8 +957,8 @@ async function rpc(ctx, prefs, store, journal, method, body, onUpdateIntervalCha
     }
     case 'restore_spec': {
       const restored = journal.restoreSpec(workspace, body.version, body.reason || '用户从界面恢复', HUMAN, Array.isArray(body.sourceUtteranceIds) ? body.sourceUtteranceIds : []);
-      const stale = invalidateSpecLanes(store, workspace, restored.spec, restored.diff, '用户恢复版本');
-      return { ...persisted(), restored: restored.spec.id, stale };
+      const reconciled = reconcileSpecLanes(store, workspace, restored.spec, restored.diff, '用户恢复版本', HUMAN);
+      return { ...persisted(), restored: restored.spec.id, stale: reconciled.stale, staleItems: reconciled.staleItems };
     }
     case 'set_goal': {
       store.setGoal(workspace, body.text, HUMAN, body.scope === undefined ? {} : { scope: body.scope });
@@ -1433,7 +1425,7 @@ const ASK_DESCRIPTION =
 
 const DISPATCH_DESCRIPTION =
   '共驾台主会话专属协调工具：读懂原话、先用 codrive_spec 保存活设计，再把受影响切片分派给执行子 Agent；执行子会话禁调。' +
-  'create：给专属 title、brief（具体、忠于原话、不加要求）、绑定最新 specVersion、requirementIds（覆盖的有效需求）和可检查的 acceptance；可选 dependsOn（依赖任务 id，挂起至上游完成）、priority（1–9，1 最高）；独立交付分开 create。' +
+  'create：给专属 title、brief（具体、忠于原话、不加要求）、绑定最新 specVersion、requirementIds（覆盖的有效需求）和可检查的 acceptance；若交付有多个独立验收口径，传 acceptanceItems（最多 30 条，建议带稳定 id、text 验收口径，可用 requirementId 精确绑定到本任务覆盖的一条需求）。后续 codrive_verify 必须用 checks 逐项提交这些 id 的 verdict、evidence（可选 note），不能用一整段总结代替。可选 dependsOn（依赖任务 id，挂起至上游完成）、priority（1–9，1 最高）；独立交付分开 create。' +
   'update：给原执行者定向指示（targetLaneId 目标任务；text 缺省为原话；多目标写清切片），原话仍完整留 u 编号。veto：真正中断并取消目标任务；仅改方案用 update。priority：调整待启动顺序。clarify：记录需用户澄清什么（detail），不改原话。所有动作带本轮 utteranceId。';
 
 const dispatchParameters = {
@@ -1449,6 +1441,14 @@ const dispatchParameters = {
     specVersion: { type: 'string' },
     requirementIds: { type: 'array', items: { type: 'string' }, maxItems: 30 },
     acceptance: { type: 'string' },
+    acceptanceItems: {
+      type: 'array', maxItems: 30,
+      items: {
+        type: 'object',
+        properties: { id: { type: 'string' }, requirementId: { type: 'string' }, text: { type: 'string' } },
+        required: ['text'], additionalProperties: false,
+      },
+    },
     text: { type: 'string' },
     detail: { type: 'string' },
   },
@@ -1525,6 +1525,19 @@ const verifyParameters = {
     verdict: { type: 'string', enum: ['accepted', 'rejected'] },
     summary: { type: 'string' },
     evidence: { type: 'string' },
+    checks: {
+      type: 'array', maxItems: 30,
+      items: {
+        type: 'object',
+        properties: {
+          itemId: { type: 'string' },
+          verdict: { type: 'string', enum: ['accepted', 'rejected'] },
+          evidence: { type: 'string' },
+          note: { type: 'string' },
+        },
+        required: ['itemId', 'verdict', 'evidence'], additionalProperties: false,
+      },
+    },
   },
   required: ['laneId', 'verdict', 'summary'],
   additionalProperties: false,
@@ -1621,39 +1634,22 @@ export function apply(ctx, config = {}) {
         if (args.action === 'save') {
           const saved = journal.saveSpec(workspace, args, by);
           const { diff, spec } = saved;
-          const touched = new Set([...diff.added, ...diff.modified, ...diff.removed, ...diff.restored].map((r) => r.id));
-          const core = store.load(workspace);
-          const stale = [];
-          for (const lane of core.lanes) {
-            if (['cancelled'].includes(lane.status)) continue;
-            if ((lane.requirementIds || []).some((id) => touched.has(id)) && ['pending', 'accepted'].includes(lane.verificationStatus)) {
-              store.patchLane(workspace, lane.id, { verificationStatus: 'stale', resultStatus: lane.resultStatus === 'accepted' ? 'needs_regression' : lane.resultStatus, verification: null }, `${lane.id} 绑定的需求在 ${spec.id} 有变化，旧验收失效，等待复核/重做`);
-              stale.push(lane.id);
-            }
-          }
+          const reconciled = reconcileSpecLanes(store, workspace, spec, diff, '活设计修订', by);
           const active = spec.requirements.filter((r) => r.status === 'active');
+          const staleDetail = reconciled.staleItems.map((row) => `${row.laneId}/${row.itemId}（${row.requirementId || '任务级'}·${row.reason}）`).join('、');
           return [
             `已保存活设计 ${spec.id}（${spec.change.kind}：${spec.change.summary}）。原话没有被改写；旧版本永久保留。`,
             renderDiff(diff),
             `当前有效需求：${active.length ? active.map((r) => r.id).join('、') : '（无）'}`,
-            stale.length ? `以下任务的旧验收已失效，需重新验证：${stale.join('、')}` : '没有旧任务因本次变化直接失效。',
+            reconciled.stale.length ? `以下任务有旧验收证据精准失效，只需复验失效项，原证据仍保留：${reconciled.stale.join('、')}${staleDetail ? `（${staleDetail}）` : ''}` : '没有旧任务的验收证据因本次变化失效。',
             '请据此判断哪些现有任务需要 update、哪些新任务要 create，并绑定最新基线；不必打扰未受影响的子 Agent。',
           ].join('\n');
         }
         if (args.action === 'restore') {
           const restored = journal.restoreSpec(workspace, args.version, args.reason, by, Array.isArray(args.sourceUtteranceIds) ? args.sourceUtteranceIds : []);
           const { diff, spec } = restored;
-          const touched = new Set([...diff.added, ...diff.modified, ...diff.removed, ...diff.restored].map((r) => r.id));
-          const core = store.load(workspace);
-          const stale = [];
-          for (const lane of core.lanes) {
-            if (['cancelled'].includes(lane.status)) continue;
-            if ((lane.requirementIds || []).some((id) => touched.has(id)) && ['pending', 'accepted'].includes(lane.verificationStatus)) {
-              store.patchLane(workspace, lane.id, { verificationStatus: 'stale', resultStatus: lane.resultStatus === 'accepted' ? 'needs_regression' : lane.resultStatus, verification: null }, `${lane.id} 绑定的需求随恢复 ${spec.id} 变化，旧验收失效`);
-              stale.push(lane.id);
-            }
-          }
-          return `已恢复为新的活设计 ${spec.id}（恢复自 ${args.version}）。\n${renderDiff(diff)}\n${stale.length ? `旧验收失效并需重新验证：${stale.join('、')}` : '没有旧任务因恢复直接失效。'}\n请检查受影响任务并下发新的切片。`;
+          const reconciled = reconcileSpecLanes(store, workspace, spec, diff, '恢复旧版设计', by);
+          return `已恢复为新的活设计 ${spec.id}（恢复自 ${args.version}）。\n${renderDiff(diff)}\n${reconciled.stale.length ? `以下任务有旧验收证据精准失效，只需复验失效项，原证据仍保留：${reconciled.stale.join('、')}` : '没有旧任务的验收证据因恢复而失效。'}\n请检查受影响任务并下发新的切片。`;
         }
         return 'codrive_spec 失败：action 必须是 read / save / restore / versions。';
       } catch (error) {
@@ -1696,7 +1692,7 @@ export function apply(ctx, config = {}) {
 
   ctx.tools.register({
     name: 'codrive_verify',
-    description: '共驾台验收（仅唯一主会话）。子 Agent 完成只是自报待验收，lastOutput 不是已证实事实；须对照任务绑定基线的有效需求与验收条件实际运行检查或读产物，再记 accepted（证据入库）或 rejected（退回可返工）。summary 写哪些满足/未满足，evidence 写实际依据并注明未验证项。绑定需求被新版修改后旧验收失效，不能沿用。',
+    description: '共驾台验收（仅唯一主会话）。子 Agent 完成只是自报待验收，lastOutput 不是已证实事实；须对照任务绑定基线的有效需求与验收条件实际运行检查或读产物，再记 accepted（证据入库）或 rejected（退回可返工）。summary 写哪些满足/未满足，evidence 写实际依据并注明未验证项。若任务创建时带 acceptanceItems，必须额外传 checks：每个仍需验证的验收项一条 {itemId,verdict,evidence,note?}，首次需覆盖全部项，之后可只提交未通过或已失效项并逐项给实际证据；未变化且已通过的项保留原证据，整体 accepted 仅当所有项通过。新版设计只让指纹确实变化的旧验收项失效，保留历史与未受影响结论。',
     parameters: verifyParameters,
     output: textOutput,
     async execute(rawArgs, exec) {
@@ -1712,21 +1708,39 @@ export function apply(ctx, config = {}) {
         const lane = state.lanes.find((l) => l.id === args.laneId);
         if (!lane) return `codrive_verify 失败：找不到任务 ${String(args.laneId || '').slice(0, 40)}。`;
         if (lane.ownerSessionId && lane.ownerSessionId === exec?.agent?.id) return 'codrive_verify 失败：验收者不能是结果的作者。';
-        if (args.verdict === 'accepted') {
+        const structured = Array.isArray(lane.acceptanceItems) && lane.acceptanceItems.length > 0;
+        if (!structured && args.verdict === 'accepted') {
           if (lane.status !== 'done') return `codrive_verify：${lane.id} 当前${LANE_STATUSES[lane.status] || lane.status}，只能验收已完成自报的任务。`;
           if (lane.verificationStatus === 'stale') return `codrive_verify：${lane.id} 的需求基线已被新版设计修改，旧结果不能直接通过；请通知其按新验收条件重新验证/返工。`;
           if (lane.verificationStatus === 'accepted') return `codrive_verify：${lane.id} 已经验收通过，没有重复记账。`;
         }
+        if (structured && args.verdict === 'accepted') {
+          if (lane.status !== 'done') return `codrive_verify：${lane.id} 当前${LANE_STATUSES[lane.status] || lane.status}，只能验收已完成自报的任务。`;
+          if (lane.verificationStatus === 'accepted' && summarizeAcceptance(lane).status === 'accepted') return `codrive_verify：${lane.id} 已经验收通过，没有重复记账。`;
+        }
         if (args.verdict === 'rejected' && ['cancelled'].includes(lane.status)) return `codrive_verify：${lane.id} 已被取消，无需验收。`;
         const c = journal.load(workspace);
-        const verification = { laneId: lane.id, verdict: args.verdict, specVersion: lane.specVersion || c.currentSpecId || null, summary: args.summary, evidence: args.evidence || '', by: actorOf(exec) };
+        const spec = currentSpec(c);
+        const by = actorOf(exec);
+        const at = new Date().toISOString();
+        let checks = [];
+        if (structured) {
+          try { checks = buildChecks(lane, spec, args.checks, by, at); }
+          catch (error) { if (error instanceof AcceptanceError) return `codrive_verify 失败：${error.message}`; throw error; }
+          const tally = summarizeAcceptance({ ...lane, verification: { checks } });
+          if (args.verdict === 'accepted' && tally.status !== 'accepted') {
+            return `codrive_verify 未记录：不能把整单标为通过；逐项校验结果仍为${tally.status === 'rejected' ? '有退回项' : '有失效/待复验项'}（通过 ${tally.counts.accepted}/${tally.counts.total}，退回 ${tally.counts.rejected}，失效 ${tally.counts.stale}，未覆盖 ${tally.counts.pending}）。`;
+          }
+          if (args.verdict === 'rejected' && tally.status === 'accepted') return 'codrive_verify 未记录：所有逐项验收都已通过，不能用 rejected 整体退回；如确需重验请指出具体未满足项的证据。';
+        }
+        const verification = { laneId: lane.id, verdict: args.verdict, specVersion: spec?.id || lane.specVersion || c.currentSpecId || null, summary: args.summary, evidence: args.evidence || '', by, ...(structured ? { checks } : {}) };
         journal.addVerification(workspace, verification, actorOf(exec));
         if (args.verdict === 'accepted') {
-          store.patchLane(workspace, lane.id, { verificationStatus: 'accepted', resultStatus: 'accepted', verification: { ...verification, at: new Date().toISOString() } }, `${lane.id} 已验收通过：${String(args.summary).slice(0, 120)}`);
-          return `已记录 ${lane.id} 验收通过，并保存实际检查依据。只有当结果确实满足 ${lane.specVersion || c.currentSpecId || '对应基线'} 的需求与验收条件时才算有效；若之后相关需求修改，这次验收会自动失效。`;
+          store.patchLane(workspace, lane.id, { verificationStatus: 'accepted', resultStatus: 'accepted', verification: { ...verification, at } }, `${lane.id} 已验收通过：${String(args.summary).slice(0, 120)}`);
+          return `已记录 ${lane.id} 验收通过，并保存实际检查依据。${structured ? `${renderChecks(verification, { detailed: false })}\n` : ''}只有当结果确实满足对应基线的需求与验收条件时才算有效；若之后某项需求或验收口径改变，只有相关验收项会失效，未变化项的证据保留。`;
         }
-        store.patchLane(workspace, lane.id, { status: 'failed', verificationStatus: 'rejected', resultStatus: 'rejected', verification: { ...verification, at: new Date().toISOString() }, lastError: `验收退回：${String(args.summary).slice(0, 500)}`, endedAt: new Date().toISOString() }, `${lane.id} 验收退回：${String(args.summary).slice(0, 120)}`);
-        return `已记录 ${lane.id} 验收退回。可用 codrive_dispatch update 将具体缺陷发给原执行者返工，或在修正后通过原名话要求主会话重新分派；被退回的交付不能算完成。`;
+        store.patchLane(workspace, lane.id, { status: 'failed', verificationStatus: 'rejected', resultStatus: 'rejected', verification: { ...verification, at }, lastError: `验收退回：${String(args.summary).slice(0, 500)}`, endedAt: at }, `${lane.id} 验收退回：${String(args.summary).slice(0, 120)}`);
+        return `已记录 ${lane.id} 验收退回。${structured ? `${renderChecks(verification, { detailed: false })}\n` : ''}可用 codrive_dispatch update 将具体缺陷发给原执行者返工，或在修正后通过原名话要求主会话重新分派；被退回的交付不能算完成。`;
       } catch (error) {
         return `codrive_verify 失败：${error instanceof CoDriveError ? error.message : '内部错误'}`;
       }
@@ -1929,7 +1943,10 @@ export function apply(ctx, config = {}) {
             if (req.status !== 'active') return `codrive_dispatch 失败：需求 ${rid} 已在 ${spec.id} 撤回，不能继续下发；请核对墓碑与当前设计。`;
           }
           if (!Array.isArray(args.requirementIds) || !requirementIds.length) return 'codrive_dispatch 失败：create 必须声明本任务覆盖的 requirementIds（可结合基线中的需求编号）；若只是准备性工作，也请明确关联需求。';
-          const laneInput = newLaneInput(workspace, liveAgent(ctx, utterance.rootSessionId), utterance, { title: args.title, brief: args.brief, priority: args.priority, dependsOn: args.dependsOn, acceptance: args.acceptance, requirementIds, specVersion });
+          let acceptanceItems;
+          try { acceptanceItems = normalizeAcceptanceItems(args.acceptanceItems, requirementIds); }
+          catch (error) { if (error instanceof AcceptanceError) return `codrive_dispatch 失败：${error.message}`; throw error; }
+          const laneInput = newLaneInput(workspace, liveAgent(ctx, utterance.rootSessionId), utterance, { title: args.title, brief: args.brief, priority: args.priority, dependsOn: args.dependsOn, acceptance: args.acceptance, acceptanceItems, requirementIds, specVersion });
           const { lane } = store.addLane(workspace, laneInput, actor);
           const detail = `P${lane.priority}${lane.dependsOn.length ? `，依赖 ${lane.dependsOn.join('、')}` : ''}`;
           store.recordDispatch(workspace, utterance.id, 'create', lane.id, detail);

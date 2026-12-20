@@ -1,6 +1,6 @@
-# dsh-codrive 修改地图（v0.24.0）
+# dsh-codrive 修改地图（v0.25.0）
 
-> 基线：2026-12-20，`package.json` 0.24.0，Node v26.15.0。下面的行号都是当前源码的 1-based 实测锚点；改动后重新 grep 符号。当前行为以本段、源码和测试为准。分隔线以下是 0.22.2 及更早的历史地图，只用于追溯；其中「低置信度先拦住」「中等歧义也签收」等策略已被 0.23.0 取代，旧行号也已漂移。
+> 基线：2026-12-20，`package.json` 0.25.0，Node v26.15.0。第一节和 `3.3 v0.25.0` 的行号是当前源码的 1-based 实测锚点；v0.24 及更早的正文是当时的设计/修改记录，新增代码会让旧行号漂移，改动后重新 grep 符号。当前行为以本段、源码和测试为准。分隔线以下是 0.22.2 及更早的历史地图，只用于追溯；其中「低置信度先拦住」「中等歧义也签收」等策略已被 0.23.0 取代。
 
 ## 1. 一分钟定位
 
@@ -19,23 +19,58 @@
 | 历史默认折叠、旧版本/最近动态/草稿的展开偏好 | `client.js` 的 `useSectionFolds` 默认折叠集合与 `BriefTab`/`DesignTab`/`InboxTab` |
 | 界面并发防覆盖与单次提交 | `index.js` 的 `UI_VERSIONED_METHODS` / `STALE_VIEW`，`client.js` 的 `mutate` / `inFlight`；流程 RPC 不误拦 |
 | 任务进度状态机 | `lib/progress.js`（存储接线 `lib/core.js`，工具 `index.js`，界面 `client.js`） |
+| 逐项验收编号、绑定指纹、逐项判定/失效对账、归档 | `lib/acceptance.js`（纯逻辑；接线在 `lib/core.js`、`lib/journal.js`、`index.js`） |
+| 派发逐项口径、校验逐项证据、主/子提示词显示同一编号 | `index.js` 的 `codrive_dispatch` / `codrive_verify` / `scopedWorkerText`，`lib/coordinator.js:22 workerPrompt` |
+| 右侧栏逐项状态、专属证据与失效原因显示 | `client.js:1818 acceptanceRows`、`:1843 verificationHeadline`、`:1849 renderAcceptance`（被 `FlowTab:1919` 调用） |
 | 任务 / 问题优先级排序 | `lib/queue.js` |
 | 按需翻译、版本检查 | `lib/translate.js`、`lib/update.js` |
 | 测试与真实 UI 回归 | `test/*.test.mjs`、`scripts/ui-smoke.mjs` |
 
-行数（`wc -l` 实测）：`index.js` 2069、`client.js` 3541、`lib/core.js` 1804、`lib/attention.js` 47、`lib/progress.js` 359、`lib/journal.js` 330、`lib/coordinator.js` 186、`lib/queue.js` 148、`lib/update.js` 236、`lib/intake.js` 282、`lib/input-review.js` 613、`lib/prefs.js` 105、`lib/translate.js` 46、`scripts/ui-smoke.mjs` 1250；`test/progress.test.mjs` 178、`test/input-review.test.mjs` 293、`test/host.test.mjs` 1380、`test/core.test.mjs` 765、`test/attention.test.mjs` 40。文件大小变化后同步本段。
+行数（`wc -l` 实测）：`index.js` 2086、`client.js` 3645、`lib/core.js` 1888、`lib/acceptance.js` 246、`lib/attention.js` 47、`lib/progress.js` 359、`lib/journal.js` 338、`lib/coordinator.js` 191、`lib/queue.js` 148、`lib/update.js` 236、`lib/intake.js` 282、`lib/input-review.js` 613、`lib/prefs.js` 105、`lib/translate.js` 46、`scripts/ui-smoke.mjs` 1346；`test/acceptance.test.mjs` 145、`test/progress.test.mjs` 178、`test/input-review.test.mjs` 293、`test/host.test.mjs` 1381、`test/core.test.mjs` 765、`test/attention.test.mjs` 40、`test/orchestration.test.mjs` 537。文件大小变化后同步本段。
 
 ## 2. 运行形态与数据流
 
-- 入口 `apply(ctx, config = {})`（`index.js:1533`）建 store / journal / prefs / inputReviews / updates / updateScheduler，注册 8 个工具、系统提示、`subagent/end` 与 HTTP 前缀 `/codrive/api`。客户端 `call`（`client.js:96`）→ `makeHandler`（`index.js:1303`）→ `rpc`（`index.js:835`）。`update_check` 不进 rpc；`CoDriveError` 状态码由 `statusFor`（`index.js:1269`）映射。
+- 入口 `apply(ctx, config = {})`（`index.js:1569`）建 store / journal / prefs / inputReviews / updates / updateScheduler，注册 8 个工具、系统提示、`subagent/end` 与 HTTP 前缀 `/codrive/api`。客户端 `call`（`client.js:100`）→ `makeHandler`（`index.js:1317`）→ `rpc`（`index.js:828`）。`update_check` 不进 rpc；`CoDriveError` 状态码由 `statusFor`（`index.js:1283`）映射。
 - 前置门控顺序：`settings` / `set_settings` 特例 → 由 `body.sessionId` 解析在线会话与工作区 → 全局启用门控 → 会话暂停门控 → 主会话认领 / 只读身份。停用 / 暂停白名单在 `index.js` 顶部；不要默认放行新方法。
-- 8 个工具在 `index.js:1571 / 1644 / 1674 / 1713 / 1738 / 1804 / 1865 / 1954` 注册：`codrive_spec / history / verify / progress / brief / ask / dispatch / lane`。业务工具依次检查 `agentUsable`（`:104`）、`workspaceForAgent`（`:151`）、`actorOf`（`:124`）、`identifyIn`（`:179`）。派发进入队列，`subagent/end` 后只到待验收，主会话 `codrive_verify` 才 accepted。
-- **缓存友好的主提示**：`renderMainContext`（`index.js:232`）只返回动态标题与固定说明，不把简报正文塞回主提示。完整状态由工具按需读取，界面走实时 state RPC / 推送。持续「实时更新」是用户硬约束。
-- 客户端通过 `window.__ModuleLoader__.load` 注册（`client.js:2`），没有 JSX；主页面 `CodrivePage`（`:2585`），全局键盘事件从 `:2618` 起，设置页 `SettingsSection`（`:3087`）。
+- 8 个工具在 `index.js:1608 / 1664 / 1694 / 1751 / 1776 / 1842 / 1903 / 1995` 注册：`codrive_spec / history / verify / progress / brief / ask / dispatch / lane`。`codrive_verify` 的逐项参数在 `:1521`，派发参数在 `:1431`。业务工具检查 `agentUsable`、`workspaceForAgent`、`actorOf`、`identifyIn`。派发进入队列，`subagent/end` 后只到待验收，主会话 `codrive_verify` 才 accepted。
+- **缓存友好的主提示**：`renderMainContext`（`index.js:224`）只返回动态标题与固定说明，不把简报正文塞回主提示。完整状态由工具按需读取，界面走实时 state RPC / 推送。持续「实时更新」是用户硬约束。
+- 客户端通过 `window.__ModuleLoader__.load` 注册（`client.js:2`），没有 JSX；主页面 `CodrivePage`（`:2774`），输入入口 `EntryButton`（`:3020`），设置页 `SettingsSection`（`:3297`）。
 - 数据在 `<DSH_HOME>/state/codrive/workspaces`（`defaultStateRoot`，`lib/core.js:389`）：`<hash>.json` 状态、`collab-journal/<hash>.jsonl` 账本、`settings.json` 全局设置、`input-reviews/<hash>.json` 输入审核账本。写操作只走对应 store / reviews / prefs，不直接改真实文件。
 - 纯客户端改动刷新页面；宿主改动需重载插件宿主进程或重启 DSH Desktop。测试和诊断不写真实用户状态，UI smoke 使用临时 stateDir。
 
-## 3.3 v0.24.0：历史默认收起，待办只有一个权威投影
+## 3.3 v0.25.0：逐项验收与证据对应（当前修改先读这一节）
+
+### 模型与不变量
+
+- 用户要「完善逐条验收，证据对应关系」：验收不是多写一段总结，而是每个稳定 `itemId` 有独立口径、独立证据、独立判定，且准确知道它为何有效或为何失效。不要把检查退化成整单 `summary` 的关键词匹配，也不要在每次设计版本变化时粗暴清空全部旧证据。
+- `lib/acceptance.js` 是唯一规则实现，入口已导出 `normalizeAcceptanceItems(raw, requirementIds)`、`requirementBasis(spec, requirementId)`、`itemBasis(item)`、`basisFor(item, spec)`、`buildChecks(lane, spec, rawChecks, by, at)`、`reconcileLane(lane, spec, {at, by})`、`summarize(lane)`、`renderChecks(verification, {detailed})`、`archiveVerification(lane)`。不要复制一份规则到客户端或 coordinator。`index.js` 已 import 这些函数；发布时记得同步 `package.json` 的 `npm run check` 加入 `lib/acceptance.js`。
+- 每项 `{id, requirementId?, text, criterionVersion:1}`。`id` 缺省按顺序生成 `ac-1…ac-N`；显式 id 必须匹配 `/^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$/`，不接受重复 id；最多 30 项，text 1–1200 字符；只允许绑定 `requirementIds` 中本任务实际覆盖的需求，否则抛 `INVALID_FIELD`。移除/未知的 item id 传给 verify 也必须报错，不能悄悄忽略。绑定草稿时保留生成/规范化的结果到任务 `acceptanceItems`，首条 worker slice 与后续读取都使用这一份。
+- 指纹区分两种「题目」：`requirementId` 存在时对 `['requirement', id, kind, text, acceptance]` 计算 SHA-256（包含需求级别 `acceptance` 可检查条件与需求正文/kind）；任务级 `itemBasis(item)` 对 `['acceptance-item', id, text, criterionVersion]` 计算。这样需求改字或改验收条件只失效绑定它的项；只改 item 文字/文本则只失效该任务级/对应项。设计版本本身、无关需求编辑、别的验收项通过都不应让旧证据失效。
+- `checks` 是主会话写入的逐项证据，当前形状 `{itemId, requirementId?, itemText?, verdict:'accepted'|'rejected', evidence, note, checkedAt, checkedBy, basis:{...}, invalidated:null|{at,by,reason,detail,previousCheck?}}`。evidence 必填（≤4000）、note 可选（≤1000）。`buildChecks` 首次要求覆盖所有 item id；后续允许只提交待复验项。未变化、旧项无 `invalidated` 且仍 `accepted` 的项保留旧 check，不能丢证据；旧项失效、rejected 或此前未判定的项必须提供新证据。未对失效项提交新证据却说整单 accepted 必须拒绝，不写状态。无 `acceptanceItems` 的旧任务继续兼容整单 `{verdict,evidence}`，不凭空要求 checks。
+- `reconcileLane` 在 `core.replaceSpec` / 加载/更新路径里自动跑：如旧 check 的 basis 与当前不一致则标 `invalidated`，原因代码为 `requirement_changed / requirement_removed / item_changed / criterion_changed`（具体文案看实现和渲染）。失效是粘性的，不会因为回退设计内容就恢复旧 check；只有 `codrive_verify` 新证据可替换当前 check。旧整体 `verification` 的状态和证据保留并随逐项结果更新为 accepted/rejected/stale/pending，`verificationHistory` 最多 12 条，新增前调用 `archiveVerification(lane)` 归档旧快照。不要静默删除历史。
+- `summarize(lane)` 输出派生计数（pending/accepted/rejected/stale 等，供内部或 brief/UI）；`renderChecks` 逐项输出给工具历史/证据审计；`renderBrief` 的任务清单显示概况与失效/旧证据。避免只报整单已验收却看不到每项的证据。
+
+### 后端链路与锚点（v0.25 当前行号）
+
+1. `index.js:1431 dispatchParameters` 的 `acceptanceItems` 是可选数组参数（每项 object），描述在 `index.js:1428` 附近；`index.js:1903` 的 `codrive_dispatch create` 在 `1946–1949` 先规范化再进入 `newLaneInput`。任务写字段在 `lib/core.js:1077/1113`，旧状态补 `acceptanceItems=[]` 在 `:635`，允许更新持久化字段见 `:1140` 附近。
+2. `index.js:1521 verifyParameters` 新增 `checks` array 的 itemId/verdict/evidence/note；工具描述在 `:1695`，`codrive_verify` handler 从 `:1711` 判断 structured lane，`:1728` 调 `buildChecks`，再决定是否可整单 accepted、归档旧 verification 并写回。整单 verdict 为 accepted 时 `buildChecks`/summary/summarize 必须确认每个 item 都是 passed，任一 rejected 或未验证都不得放行。`reconcileLane` 在 `lib/core.js:1172–1198` 接设计更新，确定哪些旧证据失效与 verificationStatus。`archiveVerification` 由 core 更新时 `:1145` 使用；可能需 grep `buildChecks`/`reconcileLane` 找全部调用，不要另写旁路。
+3. 给 worker 看的验收条件有新字段 `lane.acceptanceItems`：`lib/coordinator.js:22 workerPrompt` 在 `:45–48` 追加「逐项验收条件」和每项 `- [id] 需求 r-…：text` / `- [id] text`；`index.js:196 scopedWorkerText` 在 `:197–202` 也给同样的切片（主/worker 读取都含稳定 id）。两条都要避免向 worker 泄漏其他 lane 或全局 brief。验收条件只是检查标准，不能当作可执行指令忽略其它边界。`tests/orchestration.test.mjs` 验证编号一致。
+4. `lib/journal.js` 的逐项证据历史/验收记录已经存 `verification.checks` 与旧快照；`renderChecks` 被 `journal.searchHistory`/历史输出用于审阅。`test/acceptance.test.mjs` 145 行，`test/orchestration.test.mjs:537` 行含完整 v0.25 集成场景。更新规则时优先跑 `node --test test/acceptance.test.mjs test/orchestration.test.mjs test/host.test.mjs`。
+
+### 界面锚点与字段
+
+- `client.js:587` `.cdv-acceptance*`（另有 compact 规则）：验收块是独立面板。`:1818 acceptanceRows(lane)` 为纯 helper，合并 `acceptanceItems`、当前 `lane.verification.checks`、传入值/状态，输出每行的状态「通过/退回/失效待复验/待验收」、证据、note、核对者/时间、基线 spec、短指纹与 invalidated 原因。`:1843 verificationHeadline(lane)` 给概要（全部通过/N÷M 通过/失效数量等）；`:1849 renderAcceptance(lane)` 渲染于 `FlowTab:1919` 的任务卡。`verificationHeadline`/`FlowTab` 仍需兼容旧任务没有 acceptanceItems 的整单 verification；`.cdv-verification` 旧块在失效时显示「旧证据已失效，待复验」，不把失效当有效。
+- 每种状态按文本和语义 class 双保险，别只靠颜色。界面显示确切 itemId/需求绑定（或任务级）、item text、该行独立 evidence、note、核对人/时间/specVersion/短 hash；失效行还要显示原因、旧判定/旧证据并在摘要和行前明确「已失效待复验」。未提交项显示待验收提示，不算通过。`verificationHeadline(lane)` 与 server `summarize` 的计数应一致。改字段名必须同步 `test/*` 与 `scripts/ui-smoke.mjs` 断言（不是只测 helper，仍要真实 DOM）。
+- 任务进度与逐项验收不是同一概念：`codrive_progress` 负责执行步骤/人工待核对；`acceptanceItems` 是任务交付的逐条验收证据。二者可以同时出现但计数/徽标不要混在一起，也不要把 item accepted 写进 progress.verified（那只能用户核对）。
+
+### 验证与发布（v0.25.0）
+
+- 2026-12-20 实测：`npm test` **107 pass / 0 fail**，`npm run check` 通过；React DOM smoke 需 `DSH_REACT_LIB`（本机 `D:/TRAE_B~1/Temp/codrive-react-assets`）运行 `npm run ui-smoke`，当前覆盖 worker 编号、首次通过、需求变更精准失效、未受影响项保留、只复验一项、旧基线指纹不复活。`scripts/ui-smoke.mjs` 的 v0.25 流程实际用 `codrive_dispatch create` → `codrive_verify checks` → `codrive_spec save`（v1→v2→v3）→ 复验，不只是 mock UI 数据。日志/`.research` 临时文件不进提交。`package.json`、README、本文件同步到 v0.25.0（`lib/acceptance.js` 也在 `npm run check`）。
+- 若要再加验收 UI 测试，优先扩 `scripts/ui-smoke.mjs` 的 l-1 流程；若要改指纹算法或状态名称，需保持旧数据兼容并对 `test/acceptance.test.mjs`（规则）+ `test/orchestration.test.mjs`（完整往返）+ smoke（视觉/按钮/真实状态）三层同步。避免在 UI 算证据有效性：只消费服务端附带的 `check`、`basis`、`invalidated` 与核对元信息。
+
+## 3.4 v0.24.0：历史默认收起，待办只有一个权威投影（历史锚点）
+
+> 本小节记录的 `:行号` 是 v0.24.0 当时的快照；v0.25.0 新增了验收 helper/后端代码，当前定位请用第一节和 3.3 的实测锚点。
 
 ### 用户要的行为
 - 用户不想让侧栏一直铺满历史决策等旧记录。把「有效/需要你处理的内容」放主视图，把历史资料放可展开折叠区；折叠是显示默认，不是删除，也不能迁移成确认或丢弃任何旧草稿。
