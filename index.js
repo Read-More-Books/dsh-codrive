@@ -1185,7 +1185,10 @@ async function rpc(ctx, prefs, store, journal, method, body, onUpdateIntervalCha
         for (const text of tasks) store.addEntry(workspace, 'note', `请求任务：${text}`, `来自 ${utterance.id} 用户确认的解析`, HUMAN, sourceMeta);
       } else {
         for (const text of constraints) store.addEntry(workspace, 'constraint', text, autoParseRationale(utterance.id), REQUEST_PARSER, autoMeta);
-        for (const text of tasks) store.addEntry(workspace, 'note', `请求任务：${text}`, autoParseRationale(utterance.id), REQUEST_PARSER, autoMeta);
+        // Ordinary input already keeps its raw utterance and returns its
+        // parser suggestions for the optional preview. Do not persist one
+        // automatic 「请求任务」 note per message as an unconfirmed draft: it
+        // would pile up in the brief without ever being a decision to review.
       }
       try { store.addUtterance(workspace, original, { role: 'human', name: '用户', sessionId: body.sessionId }); } catch (error) { logWarn(ctx, '[codrive] mirror utterance:', errText(error)); }
       if (existingReview) {

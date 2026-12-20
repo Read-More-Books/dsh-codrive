@@ -1,6 +1,6 @@
-# dsh-codrive 修改地图（v0.23.1）
+# dsh-codrive 修改地图（v0.23.2）
 
-> 基线：2026-12-20，`package.json` 0.23.1，Node v26.15.0。下面的行号都是当前源码的 1-based 实测锚点；改动后重新 grep 符号。当前行为以本段、源码和测试为准。分隔线以下是 0.22.2 及更早的历史地图，只用于追溯；其中「低置信度先拦住」「中等歧义也签收」等策略已被 0.23.0 取代，旧行号也已漂移。
+> 基线：2026-12-20，`package.json` 0.23.2，Node v26.15.0。下面的行号都是当前源码的 1-based 实测锚点；改动后重新 grep 符号。当前行为以本段、源码和测试为准。分隔线以下是 0.22.2 及更早的历史地图，只用于追溯；其中「低置信度先拦住」「中等歧义也签收」等策略已被 0.23.0 取代，旧行号也已漂移。
 
 ## 1. 一分钟定位
 
@@ -14,12 +14,13 @@
 | 共享简报、目标、条目、状态与迁移 | `lib/core.js` |
 | 原话流水账、活设计版本、回执、验收重放 | `lib/journal.js` |
 | 子 Agent 提示词、更新/恢复消息、路由提示 | `lib/coordinator.js` |
+| 未确认草稿的收起/确认归位、普通消息不写任务草稿 | `client.js` 的 `isBriefDraft` / `BriefTab` 草稿架、`index.js` 的 `intake_record` 普通分支 |
 | 任务进度状态机 | `lib/progress.js`（存储接线 `lib/core.js`，工具 `index.js`，界面 `client.js`） |
 | 任务 / 问题优先级排序 | `lib/queue.js` |
 | 按需翻译、版本检查 | `lib/translate.js`、`lib/update.js` |
 | 测试与真实 UI 回归 | `test/*.test.mjs`、`scripts/ui-smoke.mjs` |
 
-行数（`wc -l` 实测）：`index.js` 2046、`client.js` 3461、`lib/core.js` 1799、`lib/progress.js` 359、`lib/journal.js` 330、`lib/coordinator.js` 186、`lib/queue.js` 148、`lib/update.js` 236、`lib/intake.js` 282、`lib/input-review.js` 613、`lib/prefs.js` 105、`lib/translate.js` 46、`scripts/ui-smoke.mjs` 1187；`test/progress.test.mjs` 178、`test/input-review.test.mjs` 293、`test/host.test.mjs` 1317、`test/core.test.mjs` 757。文件大小变化后同步本段。
+行数（`wc -l` 实测）：`index.js` 2049、`client.js` 3492、`lib/core.js` 1799、`lib/progress.js` 359、`lib/journal.js` 330、`lib/coordinator.js` 186、`lib/queue.js` 148、`lib/update.js` 236、`lib/intake.js` 282、`lib/input-review.js` 613、`lib/prefs.js` 105、`lib/translate.js` 46、`scripts/ui-smoke.mjs` 1234；`test/progress.test.mjs` 178、`test/input-review.test.mjs` 293、`test/host.test.mjs` 1322、`test/core.test.mjs` 757。文件大小变化后同步本段。
 
 ## 2. 运行形态与数据流
 
@@ -55,7 +56,7 @@
 - `reviewNeedsAttention`（`client.js:1736`）只承认未签收的 `needs_choice + needsChoice + planImpact=true`；`reviewAutomaticallyApplied`（`:1743`）只认 applied + auto + 确有校订变更。入口 `data-input-review-count` 和红色标签只计 attention，不把已自动处理的小错再挂徽标。
 - `FlowTab`（`:1748`）的 `renderInputReview`（`renderInputReview` 定义在其内部，约 `:1990`）：自动采用卡显示「已自动采用 · 无需确认」及原文→修正稿，系统自动采用行不给接受/忽略/签收按钮；普通待处理也不阻发送。计划冲突显示 `.cdv-conflict-alert[role=alert][data-testid=input-review-conflict-alert]`，显示问题、`planDifference` 和选项，隐藏通用发送按钮。
 - 自动留痕是折叠区 `details[data-testid=input-review-auto-log]`（约 `:2164`），摘要「已自动处理 N 条输入 · 无需你确认（查看留痕）」；只列确自动采用的记录，不把没改字的 clean 记录计入。人工签收文案与 `signoff.status: 'auto'` 分开。
-- `EntryButton`（`:2837`）是原生输入关键路径：`attempt` 记录草稿版本与所有权，`attemptRef` / `preparingRef` 防重复进入。`intake_prepare` 返回冲突 → 保留草稿、什么也不提交，打开侧栏并派发 `codrive:focus-attention`（detail sessionId + tab:'flow'）；否则把 `correctedText` 写入原输入、`actions.submit()` 一次、清空草稿，再 `intake_record autoApplied:true`，并派发 window `focus` 唤醒入口和已开侧栏的实时数据钩子。
+- `EntryButton`（`:2868`）是原生输入关键路径：`attempt` 记录草稿版本与所有权，`attemptRef` / `preparingRef` 防重复进入。`intake_prepare` 返回冲突 → 保留草稿、什么也不提交，打开侧栏并派发 `codrive:focus-attention`（detail sessionId + tab:'flow'）；否则把 `correctedText` 写入原输入、`actions.submit()` 一次、清空草稿，再 `intake_record autoApplied:true`，并派发 window `focus` 唤醒入口和已开侧栏的实时数据钩子。
 - 迟到结果只能撤回自己：预审等待期间用户改了草稿、原生已经直接发送或输入阶段已变化，`userTookOver()` 成立时不采用、不覆盖、不再发送；`intake_review_withdraw` 留下系统撤回原因。原输入直接提交时宿主已经发过原话，所以撤回不会再发修正稿。
 - 红色入口按钮 `button.cdv-entry-conflict[data-testid=codrive-entry-conflict]` 在 `:3093`；样式 `.cdv-entry-conflict` 约 `:627`（红底高对比脉冲、`prefers-reduced-motion` 关闭动画），冲突卡 `.cdv-conflict-alert` 约 `:690`。改提示文案需同步 UI smoke。
 - 侧栏草稿预览是独立只读入口，不替代 DSH 原生发送；不把原生路径改回直接调用 DSH 消息路由。测试通过 `window.__ui.nativeInputs` / `actions.submit` 走真正的输入动作。
@@ -72,6 +73,20 @@
 - `lib/progress.js` 的 `renderProgress`（`:338`）在 `:341` 特判 `status === 'cancelled'`：只回标题「已取消」、最近 `plan_cancelled.text`、旧步骤仅留历史且不再请求核对。不要再走通用逐条步骤渲染或 `待用户核对` 计数；底层 `steps` 与 `history` 不删除，新 `plan` 仍可建立。回归在 `test/progress.test.mjs:134`。
 - `client.js` 的 `ProgressTab`（`:2504`）对 `progress.status === 'cancelled'` 显示 `data-testid="progress-cancelled-note"`，取 `cancelEvent.text`（没有则兜底「这份旧计划已关闭」）；计数、步骤、核对/退回按钮仅在非 cancelled 时渲染（`:2542` 起）。`CodrivePage` 的待核对徽标计数（`:2661`）与 `EntryButton` 的 `attentionCount` 来源（`:3043`）都必须同时判断 `status === 'active'`，否则取消后会残留页签数或入口徽标。问题收件箱等独立待办仍应照常计数，别用“没有任何 badge”作通用断言。
 - 注意 `codrive_progress action=cancel` 是结束旧施工清单的工具动作，不是删除记录；取消只接受活动计划，取消后不能再 `start/update/complete`，`verified` 仍只能由人经右侧栏确认。UI smoke 的 `scripts/ui-smoke.mjs:1153` 起在已有 needs_review 步骤时取消，验证仅余归档说明、原因和独立待办计数；完整回归仍要求 `progress_review` 人工核对/退回的老场景通过。
+
+## 3.2 v0.23.2：未确认草稿默认收起，普通消息不再累积任务草稿
+
+### 为什么改
+
+- 用户反馈侧栏 accumulate 很多历史决策/记录，未确认就一直显示。确有两层来源：一是共享简报把所有 `status==='active'` 条目都渲染在主区，自动提取/Agent 写入的未确认备注、决策、约束越积越多；二是 `intake_record` 的普通原生输入分支把每轮解析器建议的「请求任务：…」写成未确认 `note`，长期累积还挤占 `MAX_ENTRIES`。本轮同时治理展示和写入源头，不删除已有历史。
+- 用户契约：未确认自动草稿不能冒充人的决定、不能参与有效决策取代；仍可逐条查看、编辑、确认或忽略。确认是用户动作，不是升级迁移自动补签。
+
+### 实现锚点
+
+1. `client.js:263` 的 `isBriefDraft(item)` 仅认 `status==='active' && confirmation?.status==='unconfirmed'`。`BriefTab`（`:803`）保留 `active` 用于空态；`effective`（`:828`）过滤掉 drafts，并驱动 `foldItems`、主 KIND_ORDER 分组、`supersedeCandidates`（未确认草稿不能取代正式决策）；`drafts`（`:829`）单列。已确认、策略确认、已忽略/retired/superseded 不归这个架，后者仍在既有的可恢复/已失效历史折叠区。
+2. `client.js:1365` 在「添加共识」之后渲染原生 `<details class="cdv-card cdv-draft-shelf" data-testid="brief-drafts">`，默认无 `open`；summary 明示「自动草稿 · 默认收起」及未确认条数/不代表用户决定。展开后按 `KIND_ORDER` 分别显示草稿，仍复用 `entryView` 的确认/编辑/忽略按钮。CSS 从 `client.js:427` 起用低对比底和次要文字，不要把它做成与正式决策同样的强调卡。`BriefTab` 重挂载或再次进入默认关闭。用户确认后状态实时刷新，条目移入主已采用组；不要复制一份可变数组或伪造确认。
+3. `index.js:1135` 的 `intake_record`：confirmed 为真时仍在 `:1183-1185` 保存人工确认的约束/任务备注；普通原生输入进入 `else`（`:1186-1192`），只把显式解析出的自动约束写为未确认草案，**不再**对 `tasks` 调 `store.addEntry`。清理后的任务建议仍包含在 `res.json.intake.tasks`，原话在 append-only `utterances` 逐字保留，供主动预览。`intake_confirm` 的显式预览确认在 `:1227` 仍保存人工任务。旧未确认任务草稿不动，只收进草稿架。
+4. 测试：`test/host.test.mjs:786`（连续三轮普通请求 `state.entries===[]`、每次返回 tasks、原话三条入账；显式 `intake_confirm` 的「请求任务：整理开源项目调研结果」仍是 human）；`scripts/ui-smoke.mjs:446-493` 用真实 React DOM 验草稿架默认关闭、主 `.cdv-group` 不含草稿、展开显示 confirm 按钮、确认备注即时移入主 note 组且其他草稿仍留、重挂载仍默认关闭；摘要日志 `:1220`。以后改条目筛选/确认/布局，跑这两个回归。
 
 ## 4. 必须保留的不变量
 
@@ -100,7 +115,7 @@
 
 1. `npm run check`：语法覆盖 Node 文件与客户端。
 2. `npm test`：当前基线 **97 项通过 / 0 失败**。包括 core、intake、translate、update、progress（含取消归档）、input-review（自动采用状态 / 严格 planImpact / 旧稿迁移 / 词典片段 / 引用保护）与 host（普通小错同次走完 autoApplied、低置信度自动继续、计划冲突不发送且不写半账、人工选择后保留 human 签收）。
-3. `DSH_REACT_LIB=<解包后的 React 运行库目录> npm run ui-smoke`：真实 React DOM + Edge headless。本机资产目录 `D:/Trae_BackUp/Temp/codrive-react-assets`，不要写进仓库。若换机缺路径，从安装 app.asar 临时解包取 `dsh/node_modules/@deepseek-ai/dsh-client-ui-react/lib/client.{rolldown-runtime,react,react-dom,react-dom-client}.js`，不写进仓库。v0.23.1 场景已覆盖：快速路径不闪忙碌提示、慢等待约 1.2 秒后显示正在自动校对、原生发送/编辑立即隐藏且不重复、错字一次回车自动发送并系统审核、低置信度措辞自动继续、词典保护回退、计划歧义红 alert/不发送、选择后才发送并人工签收、迟到结果撤回、取消后无旧步骤或入口进度徽标而保留原因。保留任务进度人工核对/退回与重试回归；输出 `UI smoke OK v0.23.1`。
+3. `DSH_REACT_LIB=<解包后的 React 运行库目录> npm run ui-smoke`：真实 React DOM + Edge headless。本机资产目录 `D:/Trae_BackUp/Temp/codrive-react-assets`，不要写进仓库。若换机缺路径，从安装 app.asar 临时解包取 `dsh/node_modules/@deepseek-ai/dsh-client-ui-react/lib/client.{rolldown-runtime,react,react-dom,react-dom-client}.js`，不写进仓库。v0.23.2 场景已覆盖：未确认自动备注/决策在默认关闭的中立草稿架、展开后确认即时移入主简报、其余草稿不动、重挂载仍默认收起；v0.23.1 场景已覆盖：快速路径不闪忙碌提示、慢等待约 1.2 秒后显示正在自动校对、原生发送/编辑立即隐藏且不重复、错字一次回车自动发送并系统审核、低置信度措辞自动继续、词典保护回退、计划歧义红 alert/不发送、选择后才发送并人工签收、迟到结果撤回、取消后无旧步骤或入口进度徽标而保留原因。保留任务进度人工核对/退回与重试回归；输出 `UI smoke OK v0.23.2`。
 4. `git diff --check`、`git status --short`、检查跟踪文件无临时路径 / 解包目录 / 本机私密信息。版本改动同步 `package.json`、README 顶部与版本节、本文件；CHANGELOG 如存在则补。插件不发版 npm，远端仓库为 GitHub `Read-More-Books/dsh-codrive`，发布前核对 origin/main 与本地提交，别强推。
 
 ---

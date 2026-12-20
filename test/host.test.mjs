@@ -783,7 +783,7 @@ test('saving a new interval re-arms the live background scheduler instead of kee
   for (const dispose of h.effects) dispose();
 });
 
-test('intake_record keeps parser tasks as unconfirmed drafts and never turns an ordinary message into the workspace goal', async () => {
+test('intake_record returns parser task suggestions without piling up draft notes and never turns an ordinary message into the workspace goal', async () => {
   const h = harness();
   const route = h.routes[0];
   const brief = h.tools.get('codrive_brief');
@@ -794,18 +794,20 @@ test('intake_record keeps parser tasks as unconfirmed drafts and never turns an 
   assert.equal(res.json.recorded, true);
   let state = res.json.state;
   assert.deepEqual(state.entries.filter((e) => e.kind === 'constraint'), [], 'no hard constraint is invented');
-  assert.equal(state.entries.length, 1, 'the fluent request is kept as one task note');
-  let auto = state.entries[0];
-  assert.equal(auto.kind, 'note');
-  assert.equal(auto.text, '请求任务：搜集相关的开源项目，分析利弊，制作出插件思路，总结给我');
-  assert.equal(auto.text.includes('我你'), false);
-  assert.equal(auto.by.role, 'agent');
-  assert.equal(auto.by.name, '请求解析器');
-  assert.equal(auto.protectedByHuman, undefined);
-  assert.equal(auto.autoParsed, true);
-  assert.equal(auto.sourceUtteranceId, res.json.utteranceId);
-  assert.match(auto.rationale, /^自动提取（未经用户确认）/);
+  assert.deepEqual(state.entries, [], 'ordinary input does not leave an unconfirmed 请求任务 note on every message');
+  assert.deepEqual(res.json.intake.tasks, ['搜集相关的开源项目，分析利弊，制作出插件思路，总结给我'], 'the cleaned task suggestion is still available in the response for an optional preview');
+  assert.equal(state.utterances.at(-1).text, raw, 'the raw words remain in the append-only utterance ledger');
+  assert.equal(state.utterances.at(-1).text.includes('我你'), false);
   assert.equal(state.goal, null, 'a one-off request does not become the shared long-lived goal');
+  for (let turn = 0; turn < 2; turn += 1) {
+    res = await post(route, 'intake_record', { sessionId: 'sess-a', raw });
+    assert.equal(res.status, 200);
+    state = res.json.state;
+    assert.deepEqual(state.entries, [], 'repeated ordinary requests never accumulate unconfirmed task notes or hit the brief entry cap');
+    assert.equal(state.goal, null);
+    assert.deepEqual(res.json.intake.tasks, ['搜集相关的开源项目，分析利弊，制作出插件思路，总结给我']);
+  }
+  assert.equal(state.utterances.length, 3, 'every raw turn still lands in the append-only ledger');
   assert.deepEqual(state.kinds.constraint, {
     label: '硬约束',
     hint: '不能越过的边界：范围、预算、兼容性、验收口径…',
@@ -816,15 +818,8 @@ test('intake_record keeps parser tasks as unconfirmed drafts and never turns an 
   });
   assert.equal(typeof state.kinds.note.notFor, 'string');
 
-  // The auto-extracted note is still editable by an agent, because it is a draft.
-  let noteResult = await brief.execute({ action: 'update', id: auto.id, text: '请求任务：整理开源项目调研结果' }, h.execFor('sess-a'));
-  assert.match(noteResult, /已修订 \[e-1\].*请求任务：整理开源项目调研结果/);
-  res = await post(route, 'state', { sessionId: 'sess-a' });
-  auto = res.json.state.entries.find((e) => e.id === auto.id);
-  assert.equal(auto.editedAt.length > 0, true);
-  assert.equal(auto.by.role, 'agent');
-
-  // A real rule still parses and is likewise an unconfirmed parser draft.
+  // A real rule still parses into a reviewable parser draft; only the
+  // repetitive per-message task notes are kept out of the brief.
   const ruleRaw = '请实现导出功能，不要上传到服务器，最多 3 个文件。';
   res = await post(route, 'intake_record', { sessionId: 'sess-a', raw: ruleRaw });
   assert.equal(res.status, 200);
@@ -836,6 +831,16 @@ test('intake_record keeps parser tasks as unconfirmed drafts and never turns an 
   assert.equal(parsedRule.protectedByHuman, undefined);
   assert.equal(parsedRule.autoParsed, true);
   assert.equal(state.goal, null, 'later messages do not create or overwrite a goal either');
+
+  // Explicit preview confirmation still persists the task that the human reviewed.
+  res = await post(route, 'intake_confirm', {
+    sessionId: 'sess-a', raw: '整理开源项目调研结果', goal: '', constraints: [], tasks: ['整理开源项目调研结果'],
+  });
+  assert.equal(res.status, 200);
+  const confirmedTask = res.json.state.entries.find((e) => e.kind === 'note' && e.text === '请求任务：整理开源项目调研结果');
+  assert.ok(confirmedTask, 'explicit preview confirmation still keeps its reviewed task');
+  assert.equal(confirmedTask.by.role, 'human');
+  assert.equal(confirmedTask.autoParsed, undefined);
 
   // Human-written entries and explicitly confirmed drafts keep human ownership.
   res = await post(route, 'add_entry', { sessionId: 'sess-a', kind: 'constraint', text: '只改 alpha 目录' });

@@ -257,6 +257,12 @@ window.__ModuleLoader__.load({
     function isHumanOwned(item) {
       return item?.by?.role === 'human' || item?.protectedByHuman === true;
     }
+    // Unconfirmed agent/parser input is a draft, not settled consensus. Keep
+    // it out of the main brief so repeated automatic notes cannot bury what
+    // the user has actually adopted.
+    function isBriefDraft(item) {
+      return item?.status === 'active' && item?.confirmation?.status === 'unconfirmed';
+    }
     function fmtTime(value) {
       const d = new Date(value);
       if (Number.isNaN(d.getTime())) return '';
@@ -418,6 +424,13 @@ window.__ModuleLoader__.load({
 .cdv-archive{padding:0 4px;}
 .cdv-archive > summary{cursor:pointer;color:var(--dsw-alias-label-tertiary,#8a94a3);font-size:12.5px;font-weight:500;padding:6px 0;min-height:30px;user-select:none;list-style-position:inside;}
 .cdv-archive > summary:hover{color:var(--dsw-alias-label-primary,#1f2328);}
+.cdv-draft-shelf{padding:10px 13px;background:var(--dsw-alias-bg-layer-1,rgba(128,128,128,.04));}
+.cdv-draft-shelf>summary{cursor:pointer;color:var(--dsw-alias-label-tertiary,#8a94a3);font-size:12.5px;font-weight:500;line-height:1.5;min-height:28px;list-style-position:inside;user-select:none;}
+.cdv-draft-shelf>summary:hover,.cdv-draft-shelf[open]>summary{color:var(--dsw-alias-label-secondary,#5b6472);}
+.cdv-draft-shelf[open]>summary{margin-bottom:5px;}
+.cdv-draft-group{margin-top:10px;}
+.cdv-draft-kind{display:flex;align-items:center;gap:8px;padding:5px 0 3px;font-size:12px;font-weight:600;color:var(--dsw-alias-label-tertiary,#8a94a3);}
+.cdv-draft-group .cdv-entry{padding:8px 0;}
 .cdv-archived-item{display:flex;align-items:flex-start;gap:6px;padding:8px 2px;border-top:1px solid var(--dsw-alias-border-l1,rgba(128,128,128,.16));}
 .cdv-archived-text{flex:1;min-width:0;font-size:12.5px;line-height:1.55;color:var(--dsw-alias-label-secondary,#5b6472);word-break:break-word;white-space:pre-wrap;}
 .cdv-activity{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:7px;}
@@ -812,13 +825,15 @@ window.__ModuleLoader__.load({
       // KINDS metadata (publicState.kinds). Nothing here keeps a second copy.
       const kindMeta = (k) => view.kinds?.[k] || { label: k, hint: '', definition: '', useFor: '', notFor: '', placeholder: '' };
       const active = view.entries.filter((e) => e.status === 'active');
+      const effective = active.filter((e) => !isBriefDraft(e));
+      const drafts = active.filter(isBriefDraft);
       const retired = view.entries.filter((e) => e.status === 'retired');
       const supersededEntries = view.entries.filter((e) => e.status === 'superseded');
       const scopes = view.scopes || {};
       const confirmations = view.confirmationStates || {};
       const origins = view.provenanceOrigins || {};
       const foldItems = [['goal', '目标']];
-      KIND_ORDER.forEach((k) => { if (active.some((e) => e.kind === k)) foldItems.push([`kind-${k}`, kindMeta(k).label]); });
+      KIND_ORDER.forEach((k) => { if (effective.some((e) => e.kind === k)) foldItems.push([`kind-${k}`, kindMeta(k).label]); });
       if (supersededEntries.length) foldItems.push(['superseded', '已失效决策']);
       foldItems.push(['add', '添加共识']);
       if (view.events.length > 0) foldItems.push(['activity', '最近动态']);
@@ -1208,13 +1223,13 @@ window.__ModuleLoader__.load({
               e.status === 'active' && h('button', { type: 'button', className: 'cdv-actionbtn', disabled: !!busy, 'data-danger': 'true', 'data-testid': `entry-ignore-${e.id}`, onClick: () => retireEntry(e.id), title: '移除后不再生效，可在提示条撤销', 'aria-label': `移除 ${e.id}` }, e.confirmation?.status === 'confirmed' ? '移除' : '忽略'),
             ),
           ),
-          e.status === 'active' && e.kind === 'decision' && active.filter((it) => it.kind === 'decision' && it.id !== e.id).length > 0 && h('div', { style: { marginTop: 6 } },
+          e.status === 'active' && e.kind === 'decision' && effective.filter((it) => it.kind === 'decision' && it.id !== e.id).length > 0 && h('div', { style: { marginTop: 6 } },
             replacing === e.id
               ? h('div', { className: 'cdv-form', 'data-testid': `supersede-form-${e.id}` },
                   h('label', { className: 'cdv-field' }, h('span', { className: 'cdv-field-label' }, `取代它的新决策（使 ${e.id} 失效）`),
                     h('select', { className: 'cdv-input', value: replacementId, 'aria-label': '取代它的新决策', onChange: (ev) => setReplacementId(ev.target.value) },
                       h('option', { value: '' }, '选择生效中的决策…'),
-                      active.filter((it) => it.kind === 'decision' && it.id !== e.id).map((it) => h('option', { key: it.id, value: it.id }, `${it.id} · ${String(it.text).slice(0, 42)}`)))),
+                      effective.filter((it) => it.kind === 'decision' && it.id !== e.id).map((it) => h('option', { key: it.id, value: it.id }, `${it.id} · ${String(it.text).slice(0, 42)}`)))),
                   h('label', { className: 'cdv-field' }, h('span', { className: 'cdv-field-label' }, '取代原因 / 适用边界变化（可选）'),
                     h('input', { className: 'cdv-input', value: replacementReason, maxLength: limits.supersedeReason || 1000, onChange: (ev) => setReplacementReason(ev.target.value) })),
                   h('div', { className: 'cdv-row' },
@@ -1324,7 +1339,7 @@ window.__ModuleLoader__.load({
             h('div', { className: 'cdv-empty-desc' }, '硬约束、已定决策、接口契约和产物索引都会自动同步给同工作区的 agent，也会成为它们的系统提示简报。'),
           ),
         KIND_ORDER.map((k) => {
-          const list = active.filter((e) => e.kind === k);
+          const list = effective.filter((e) => e.kind === k);
           if (!list.length) return null;
           return h(
             FoldBlock,
@@ -1345,6 +1360,22 @@ window.__ModuleLoader__.load({
           ),
         ),
         h(FoldBlock, { namespace: 'brief', id: 'add', folds }, addBox),
+        drafts.length > 0 && h(
+          'details',
+          { className: 'cdv-card cdv-draft-shelf', 'data-testid': 'brief-drafts' },
+          h('summary', null, '自动草稿 · 默认收起'),
+          h('div', { className: 'cdv-hint' }, `这里收起了 ${drafts.length} 条尚未确认的自动或 Agent 条目。它们不代表你的决定，也不会占满主视图；需要时可展开确认、编辑或忽略。`),
+          KIND_ORDER.map((k) => {
+            const list = drafts.filter((e) => e.kind === k).slice().reverse();
+            if (!list.length) return null;
+            return h(
+              'div',
+              { className: 'cdv-draft-group', key: k, 'data-kind': k },
+              h('div', { className: 'cdv-draft-kind' }, h('span', null, kindMeta(k).label), h('span', { className: 'cdv-eyebrow-count', style: { marginLeft: 'auto' } }, list.length)),
+              list.map(entryView),
+            );
+          }),
+        ),
         retired.length > 0 &&
           h(
             'details',

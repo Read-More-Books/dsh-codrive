@@ -442,6 +442,53 @@ try {
   })()`);
   assert.equal(colors.decisionBorder, 'rgb(248, 113, 113)', 'settled decisions have a red accent');
   assert.equal(colors.constraintBorder, 'rgb(167, 139, 250)', 'constraints remain visually distinct from red decisions');
+
+  // v0.23.2: unconfirmed automatic/agent entries are not another pile of
+  // pending cards in the main brief. They stay available in a closed, neutral
+  // shelf; confirming one moves it live into the adopted groups.
+  const draftNote = '自动记录：未确认的进度草稿不应占满共享简报';
+  const draftDecision = '未确认决定：暂不采用这个方案';
+  await tool('codrive_brief', { action: 'add', kind: 'note', text: draftNote }, 'sess-ui');
+  await tool('codrive_brief', { action: 'add', kind: 'decision', text: draftDecision }, 'sess-ui');
+  const draftState = await apiState();
+  const draftNoteEntry = draftState.entries.find((e) => e.text === draftNote);
+  const draftDecisionEntry = draftState.entries.find((e) => e.text === draftDecision);
+  assert.equal(draftNoteEntry.confirmation.status, 'unconfirmed');
+  assert.equal(draftDecisionEntry.confirmation.status, 'unconfirmed');
+  await waitFor('unconfirmed drafts live in a default-closed shelf outside the adopted brief groups', () => evaluate(`(() => {
+    const shelf = document.querySelector('[data-testid="brief-drafts"]');
+    const groups = [...document.querySelectorAll('.cdv-group')];
+    return !!shelf && !shelf.open && shelf.querySelector('summary').textContent.includes('默认收起')
+      && groups.every((g) => !g.textContent.includes(${JSON.stringify(draftNote)}) && !g.textContent.includes(${JSON.stringify(draftDecision)}));
+  })()`));
+  await evaluate(`document.querySelector('[data-testid="brief-drafts"] summary').click()`);
+  await waitFor('opening the draft shelf reveals existing confirm/edit/ignore actions', () => evaluate(`(() => {
+    const shelf = document.querySelector('[data-testid="brief-drafts"]');
+    return shelf.open && shelf.textContent.includes(${JSON.stringify(draftNote)}) && shelf.textContent.includes(${JSON.stringify(draftDecision)})
+      && !!document.querySelector('[data-testid="entry-confirm-${draftNoteEntry.id}"]')
+      && !!document.querySelector('[data-testid="entry-confirm-${draftDecisionEntry.id}"]');
+  })()`));
+  await evaluate(`document.querySelector('[data-testid="entry-confirm-${draftNoteEntry.id}"]').click()`);
+  await waitFor('confirming a draft immediately moves it into the adopted brief and leaves the other draft tucked away', async () => {
+    const s = await apiState();
+    const entry = s.entries.find((e) => e.id === draftNoteEntry.id);
+    return entry.confirmation.status === 'confirmed' && await evaluate(`(() => {
+      const adopted = document.querySelector('.cdv-group[data-kind="note"]');
+      const shelf = document.querySelector('[data-testid="brief-drafts"]');
+      return !!adopted && adopted.textContent.includes(${JSON.stringify(draftNote)})
+        && !!shelf && shelf.textContent.includes(${JSON.stringify(draftDecision)}) && !shelf.textContent.includes(${JSON.stringify(draftNote)});
+    })()`);
+  });
+  await evaluate(`T.click('协作台', T.panel())`);
+  await waitFor('collaboration composer returns for subsequent raw corrections', () => evaluate(`!!document.querySelector('[data-testid="utterance-input"]')`));
+  await evaluate(`T.click('共享简报', T.panel())`);
+  await waitFor('draft shelf returns closed after remount while confirmed work stays in the main brief', () => evaluate(`(() => {
+    const shelf = document.querySelector('[data-testid="brief-drafts"]');
+    const adopted = document.querySelector('.cdv-group[data-kind="note"]');
+    return !!shelf && !shelf.open && shelf.textContent.includes(${JSON.stringify(draftDecision)})
+      && !document.querySelector('.cdv-group[data-kind="decision"]').textContent.includes(${JSON.stringify(draftDecision)})
+      && !!adopted && adopted.textContent.includes(${JSON.stringify(draftNote)});
+  })()`));
   await evaluate(`T.click('协作台', T.panel())`);
   await waitFor('collaboration composer returns for subsequent raw corrections', () => evaluate(`!!document.querySelector('[data-testid="utterance-input"]')`));
 
@@ -1170,7 +1217,7 @@ try {
       })();
   })()`));
 
-  console.log(`UI smoke OK v0.23.1: ordinary typo and low-confidence wording fixes are auto-adopted and submitted with one native Enter, with system (not human) sign-off and a quiet audit log; the busy hint waits about a second and disappears on native take-over or edit; dictionary protection preserves the original fragment; only a concrete plan-changing ambiguity stops submission behind a high-contrast alert with explicit interpretations; choosing sends once with human sign-off; slow-review and edited-draft paths withdraw late results without duplicate sends or overwrites. Task progress keeps human-only verify/reopen, evidence/blockers and live attention routing; cancelling a finished checklist archives its steps without stale pending labels or a badge; failed refresh/entry retry remains actionable; plus update reminder on both sidebar and settings, shared forced-check refresh, persisted auto-check interval choices and live reschedule; stable adaptive polling and persisted active tab; composer + sidebar quick pause/resume; fresh-session guidance; consistent policy colours; native settings with bounded persisted recent-activity count; on-demand clearly labelled machine translation preserving original; keyboard/toggle folding without data loss; real folder detection plus reversible override warning; semantic colour hierarchy; native-composer draft sync; native right-sidebar page; unique-main identity and explicit takeover; read-only sibling UI; untruncated raw words only to main; living design versions/tombstones/restore; scoped worker; checkpoint; quiet self-report vs main-verified acceptance; stale acceptance; persistent revocable policy; cross-workspace isolation.`);
+  console.log(`UI smoke OK v0.23.2: unconfirmed automatic and agent drafts stay in a default-closed shelf and move live when confirmed; repeated ordinary messages no longer accumulate task-note drafts; ordinary typo and low-confidence wording fixes are auto-adopted and submitted with one native Enter, with system (not human) sign-off and a quiet audit log; the busy hint waits about a second and disappears on native take-over or edit; dictionary protection preserves the original fragment; only a concrete plan-changing ambiguity stops submission behind a high-contrast alert with explicit interpretations; choosing sends once with human sign-off; slow-review and edited-draft paths withdraw late results without duplicate sends or overwrites. Task progress keeps human-only verify/reopen, evidence/blockers and live attention routing; cancelling a finished checklist archives its steps without stale pending labels or a badge; failed refresh/entry retry remains actionable; plus update reminder on both sidebar and settings, shared forced-check refresh, persisted auto-check interval choices and live reschedule; stable adaptive polling and persisted active tab; composer + sidebar quick pause/resume; fresh-session guidance; consistent policy colours; native settings with bounded persisted recent-activity count; on-demand clearly labelled machine translation preserving original; keyboard/toggle folding without data loss; real folder detection plus reversible override warning; semantic colour hierarchy; native-composer draft sync; native right-sidebar page; unique-main identity and explicit takeover; read-only sibling UI; untruncated raw words only to main; living design versions/tombstones/restore; scoped worker; checkpoint; quiet self-report vs main-verified acceptance; stale acceptance; persistent revocable policy; cross-workspace isolation.`);
   console.log(`Final fixture v${st.version}: raw words=${(await apiState()).journal.rawCount}, design versions=${st.design.versions.length}, lanes=${st.lanes.length}, policy=${st.policy.mode}; ${prompts.length} prompts queued to main only.`);
 } catch (error) {
   console.error('UI smoke FAILED:', error.stack || error);
