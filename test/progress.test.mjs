@@ -131,6 +131,18 @@ test('progress: persisted forged verification is downgraded unless a human revie
   assert.equal(genuine.steps[0].verifiedBy.role, 'human');
 });
 
+test('progress: cancelling a plan archives its steps instead of leaving stale pending work', () => {
+  let { progress } = applyProgress(null, { action: 'plan', title: '旧施工清单', steps: [{ title: '实现' }, { title: '测试' }] }, { by: AGENT, at: AT });
+  progress = applyProgress(progress, { action: 'complete', stepId: 'p1', evidence: '已运行测试' }, { by: AGENT, at: AT }).progress;
+  const cancelled = applyProgress(progress, { action: 'cancel', reason: '已经发布，关闭旧清单' }, { by: AGENT, at: AT }).progress;
+  const rendered = renderProgress(cancelled);
+  assert.match(rendered, /旧施工清单.*已取消/);
+  assert.match(rendered, /关闭原因：已经发布，关闭旧清单/);
+  assert.match(rendered, /旧步骤仅留作历史记录，不再是待处理事项/);
+  assert.doesNotMatch(rendered, /\[(?:pending|needs_review|in_progress|blocked)\]|已验证 \d+\/\d+|实现|测试/);
+  assert.equal(cancelled.steps.length, 2, 'closing a plan archives its steps without deleting the audit history');
+});
+
 test('progress: store persists per workspace and enforces the same human-only boundary', () => {
   const base = mkdtempSync(join(tmpdir(), 'codrive-progress-'));
   const dirA = join(base, '甲');

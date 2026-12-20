@@ -2512,6 +2512,9 @@ window.__ModuleLoader__.load({
       const labelOf = (status) => (statuses[status] && statuses[status].label) || status;
       const activePlan = Boolean(progress && progress.status === 'active');
       const allVerified = steps.length > 0 && counts.verified === steps.length;
+      const cancelEvent = progress && progress.status === 'cancelled' && Array.isArray(progress.history)
+        ? [...progress.history].reverse().find((item) => item && item.type === 'plan_cancelled')
+        : null;
       const review = async (step, verdict) => {
         if (!activePlan || readOnly || busy) return;
         const done = await mutate('progress_review', { stepId: step.id, verdict, note: notes[step.id] || '' }, `progress:${step.id}:${verdict}`);
@@ -2534,6 +2537,9 @@ window.__ModuleLoader__.load({
         progress && h(React.Fragment, null,
           h('div', { className: 'cdv-progress-title' }, h('span', null, progress.title)),
           progress.note && h('div', { className: 'cdv-progress-meta' }, progress.note),
+          progress.status === 'cancelled' && h('div', { className: 'cdv-progress-meta', 'data-testid': 'progress-cancelled-note' },
+            `${cancelEvent && cancelEvent.text ? cancelEvent.text : '这份旧计划已关闭'}。旧清单仅留作记录，不再计入待处理，也不会要求你核对。`),
+          progress.status !== 'cancelled' && h(React.Fragment, null,
           h('div', { className: 'cdv-progress-meta' },
             `共 ${steps.length} 步 · ${counts.verified} 步已由你核对`
             + (counts.needs_review ? ` · ${counts.needs_review} 步待你核对` : '')
@@ -2577,6 +2583,7 @@ window.__ModuleLoader__.load({
                 ),
               );
             }),
+          ),
           ),
         ),
       );
@@ -2651,7 +2658,7 @@ window.__ModuleLoader__.load({
       const identity = view?.identity || { role: 'main', isPrimary: true };
       const isMain = identity.role === 'main';
       const inputReviewCount = view && isMain ? (Array.isArray(view.inputReviews) ? view.inputReviews : []).filter(reviewNeedsAttention).length : 0;
-      const progressReviewCount = view && isMain && Array.isArray(view.progress?.steps) ? view.progress.steps.filter((step) => step.status === 'needs_review').length : 0;
+      const progressReviewCount = view && isMain && view.progress?.status === 'active' && Array.isArray(view.progress.steps) ? view.progress.steps.filter((step) => step.status === 'needs_review').length : 0;
       const readOnlyText = identity.role === 'worker'
         ? '这是执行子会话：它只处理自己的任务切片，不能查看总需求、改设计文档或替用户拍板。请回到本工作区的唯一主会话继续。'
         : '这个工作区已有唯一主会话。本页只读展示当前版本，避免多个顶层对话同时替用户拍板；需要由你接管时，可在下方显式切换。';
@@ -2836,6 +2843,7 @@ window.__ModuleLoader__.load({
       const buttonRef = useRef(null);
       const preparingRef = useRef(false);
       const attemptRef = useRef(null);
+      const preparingTimerRef = useRef(null);
       const [preparing, setPreparing] = useState(false);
       const [toggleBusy, setToggleBusy] = useState(false);
       const [entryRetrying, setEntryRetrying] = useState(false);
@@ -2850,6 +2858,10 @@ window.__ModuleLoader__.load({
       if (attemptRef.current && !attemptRef.current.ownSubmit && !nativeIdle) attemptRef.current.manualObserved = true;
       const latest = useRef({ enabled, isMain, nativeDraft, nativePhase, nativeDraftRev, busy });
       latest.current = { enabled, isMain, nativeDraft, nativePhase, nativeDraftRev, busy };
+      useEffect(() => () => {
+        if (preparingTimerRef.current) clearTimeout(preparingTimerRef.current);
+        preparingTimerRef.current = null;
+      }, []);
       useEffect(() => {
         if (!sessionId) return undefined;
         LAST_SESSION.id = sessionId;
@@ -2886,9 +2898,19 @@ window.__ModuleLoader__.load({
           event.preventDefault();
           event.stopImmediatePropagation();
           preparingRef.current = true;
-          setPreparing(true);
+          setPreparing(false);
           const attempt = { text, originalDraft, draftRev: now.nativeDraftRev, manualObserved: false, ownSubmit: false };
           attemptRef.current = attempt;
+          // Ordinary wording checks usually finish quickly. Do not flash a busy
+          // label on every Enter; only explain the wait if it becomes noticeable.
+          if (preparingTimerRef.current) clearTimeout(preparingTimerRef.current);
+          preparingTimerRef.current = setTimeout(() => {
+            preparingTimerRef.current = null;
+            const current = latest.current;
+            if (attemptRef.current === attempt && !attempt.manualObserved && !attempt.ownSubmit
+              && (current.nativePhase === 'plain' || current.nativePhase === 'idle')
+              && current.nativeDraft === originalDraft && current.nativeDraftRev === attempt.draftRev) setPreparing(true);
+          }, 1200);
           (async () => {
             // True once the user changed the composer, switched the host input
             // to a send state, or another native event superseded this
@@ -2974,6 +2996,8 @@ window.__ModuleLoader__.load({
               if (attemptRef.current === attempt) {
                 attemptRef.current = null;
                 preparingRef.current = false;
+                if (preparingTimerRef.current) clearTimeout(preparingTimerRef.current);
+                preparingTimerRef.current = null;
                 setPreparing(false);
               }
             }
@@ -3016,7 +3040,7 @@ window.__ModuleLoader__.load({
       // Only the primary session can act on input reviews. A worker or a
       // read-only sibling must not see a yellow number it has no card to clear.
       const inputReviewCount = isMain ? (Array.isArray(view.inputReviews) ? view.inputReviews : []).filter(reviewNeedsAttention).length : 0;
-      const progressReviewCount = isMain && Array.isArray(view.progress?.steps) ? view.progress.steps.filter((step) => step.status === 'needs_review').length : 0;
+      const progressReviewCount = isMain && view.progress?.status === 'active' && Array.isArray(view.progress.steps) ? view.progress.steps.filter((step) => step.status === 'needs_review').length : 0;
       const attentionCount = openCount + inputReviewCount + progressReviewCount;
       const toggle = async () => {
         if (toggleBusy) return;
@@ -3075,7 +3099,9 @@ window.__ModuleLoader__.load({
               if (typeof open === 'function') open(sessionId);
             },
           }, h(Icon, { name: 'alert', size: 12 }), h('span', null, `需要确认理解 · ${inputReviewCount} 条消息未发送`)),
-          preparing && h('span', { className: 'cdv-entry-preparing', role: 'status', 'data-testid': 'codrive-entry-preparing', title: '正在校订你刚按下的输入；继续编辑或直接点原生发送即可，共驾台不会覆盖或重复发送。' }, '审校中…'),
+          preparing && nativeIdle && attemptRef.current && !attemptRef.current.ownSubmit
+            && nativeDraft === attemptRef.current.originalDraft && nativeDraftRev === attemptRef.current.draftRev
+            && h('span', { className: 'cdv-entry-preparing', role: 'status', 'data-testid': 'codrive-entry-preparing', title: '正在自动校对，马上会继续发送；通常无需操作，直接编辑或点原生发送也可以。' }, '正在自动校对…'),
           quick,
         ),
       );

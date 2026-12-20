@@ -700,6 +700,7 @@ try {
   const v23Native = async () => evaluate(`window.__ui.nativeInputs.get('sess-ui').state`);
   const v23PromptText = (request) => (Array.isArray(request?.content) ? request.content.map((part) => part.text || '').join('') : '');
   assert.equal(await pressNativeEnter(v23RawTypo), false, 'plain typo: Enter stays with the native input handler');
+  assert.equal(await evaluate(`!!document.querySelector('[data-testid="codrive-entry-preparing"]')`), false, 'a fast automatic correction must not flash a busy indicator on Enter');
   await waitFor('v0.23 ordinary typo is submitted once without confirmation', async () => {
     const s = await apiState();
     const native = await v23Native();
@@ -979,7 +980,10 @@ try {
   const slowPromptsBefore = prompts.length;
   const slowSubmitsBefore = (await submittedTexts()).length;
   assert.equal(await pressNativeEnter(slowRaw), false, 'slow wording review starts from native Enter');
-  await waitFor('v0.23 slow review is preparing and has not sent yet', async () => evaluate(`(() => { const e = document.querySelector('[data-testid="codrive-entry-preparing"]'); return !!e && e.textContent.includes('审校中'); })()`));
+  assert.equal(await evaluate(`!!document.querySelector('[data-testid="codrive-entry-preparing"]')`), false, 'a slow review does not immediately label every Enter as busy');
+  const slowEnteredAt = Date.now();
+  await waitFor('v0.23 slow review shows a delayed, meaningful automatic-proofreading hint while it still has not sent', async () => evaluate(`(() => { const e = document.querySelector('[data-testid="codrive-entry-preparing"]'); return !!e && e.textContent.includes('正在自动校对') && e.title.includes('通常无需操作'); })()`));
+  assert.ok(Date.now() - slowEnteredAt >= 1100, 'the busy hint waits about a second before appearing');
   const slowPending = await apiState();
   assert.equal(slowPending.inputReviews.find((item) => item.raw === slowRaw), undefined, 'the server has not stored a pending wording review yet');
   assert.equal(prompts.length, slowPromptsBefore);
@@ -989,6 +993,7 @@ try {
     const native = await v23Native();
     return native.draft === '' && (await submittedTexts()).filter((text) => text === slowRaw).length === 1;
   });
+  await waitFor('v0.23 taking over with native Send immediately hides the delayed hint', () => evaluate(`!document.querySelector('[data-testid="codrive-entry-preparing"]')`));
   releaseSlow();
   await waitFor('v0.23 late wording review is withdrawn instead of being sent a second time', async () => {
     const s = await apiState();
@@ -1010,12 +1015,14 @@ try {
   modelQueue.push({ reply: JSON.stringify({ summary: '校订标点。', corrected: '请把“日志级别”这一项的顺序调整一下，参考旧版说明。', confidence: 'high', needsChoice: false, ambiguity: null, corrections: [{ from: '把', to: '请把', kind: '措辞', reason: '更明确。' }] }), gate: editedGate });
   const editedCallsBefore = modelCalls;
   assert.equal(await pressNativeEnter(editedRaw), false);
-  await waitFor('v0.23 edit path is awaiting the slow review', async () => evaluate(`!!document.querySelector('[data-testid="codrive-entry-preparing"]')`));
+  assert.equal(await evaluate(`!!document.querySelector('[data-testid="codrive-entry-preparing"]')`), false, 'the edit-path review also delays its busy hint');
+  await waitFor('v0.23 edit path explains only a noticeable wait and still has not sent', async () => evaluate(`(() => { const e = document.querySelector('[data-testid="codrive-entry-preparing"]'); return !!e && e.textContent.includes('正在自动校对'); })()`));
   await evaluate(`window.__ui.setNativeDraft('sess-ui', ${JSON.stringify(editedDraft)})`);
   await waitFor('v0.23 edited draft is visible and not overwritten', async () => {
     const native = await v23Native();
     return native.draft === editedDraft;
   });
+  await waitFor('v0.23 editing immediately hides the delayed hint without touching the review', () => evaluate(`!document.querySelector('[data-testid="codrive-entry-preparing"]')`));
   releaseEdited();
   await waitFor('v0.23 late review for an edited draft is withdrawn with no duplicate or draft overwrite', async () => {
     const s = await apiState();
@@ -1143,7 +1150,27 @@ try {
   await waitFor('the reloaded sidebar reconnects and still shows the pending progress step', () => evaluate(`!document.querySelector('[data-testid="sidebar-retry"]') && !!document.querySelector('[data-testid="progress-step-impl"][data-status="needs_review"]')`));
   stateDelayMs = 0;
 
-  console.log(`UI smoke OK v0.23: ordinary typo and low-confidence wording fixes are auto-adopted and submitted with one native Enter, with system (not human) sign-off and a quiet audit log; dictionary protection preserves the original fragment; only a concrete plan-changing ambiguity stops submission behind a high-contrast alert with explicit interpretations; choosing sends once with human sign-off; slow-review and edited-draft paths withdraw late results without duplicate sends or overwrites. Retains v0.22 task-progress tab with human-only verify/reopen, evidence/blocker display, attention badge routing and actionable failed-refresh/entry retry states; plus update reminder on both sidebar and settings, shared forced-check refresh, persisted auto-check interval choices and live reschedule; stable adaptive polling and persisted active tab; composer + sidebar quick pause/resume; fresh-session guidance; consistent policy colours; native settings with bounded persisted recent-activity count; on-demand clearly labelled machine translation preserving original; keyboard/toggle folding without data loss; real folder detection plus reversible override warning; semantic colour hierarchy; native-composer draft sync; native right-sidebar page; unique-main identity and explicit takeover; read-only sibling UI; untruncated raw words only to main; living design versions/tombstones/restore; scoped worker; checkpoint; quiet self-report vs main-verified acceptance; stale acceptance; persistent revocable policy; cross-workspace isolation.`);
+  progressOut = await tool('codrive_progress', { action: 'cancel', reason: '发布完成，关闭旧清单' }, 'sess-ui');
+  assert.match(progressOut, /已取消进度/);
+  assert.match(progressOut, /旧步骤仅留作历史记录，不再是待处理事项/);
+  assert.doesNotMatch(progressOut, /待处理｜/);
+  await evaluate(`window.dispatchEvent(new Event('focus'))`);
+  await waitFor('closing a finished checklist archives cancelled steps instead of leaving an obsolete pending badge', () => evaluate(`(() => {
+    const p = document.querySelector('[data-testid="progress-card"]');
+    const note = document.querySelector('[data-testid="progress-cancelled-note"]');
+    const entry = document.querySelector('[data-testid="codrive-entry"]');
+    return !!p && p.dataset.planStatus === 'cancelled' && !!note && note.textContent.includes('发布完成，关闭旧清单')
+      && note.textContent.includes('不再计入待处理') && !document.querySelector('[data-testid="progress-step-impl"]')
+      && !document.querySelector('[data-testid="progress-verify-impl"]') && !document.querySelector('[data-testid="progress-reopen-impl"]')
+      && !document.querySelector('[data-testid="tab-progress-count"]') && entry && entry.dataset.progressReviewCount === '0'
+      && (() => {
+        const expected = Number(entry.dataset.openCount) + Number(entry.dataset.inputReviewCount);
+        const badge = document.querySelector('[data-testid="codrive-attention-badge"]');
+        return expected === 0 ? !badge : !!badge && badge.getAttribute('aria-label') === expected + ' 项待处理';
+      })();
+  })()`));
+
+  console.log(`UI smoke OK v0.23.1: ordinary typo and low-confidence wording fixes are auto-adopted and submitted with one native Enter, with system (not human) sign-off and a quiet audit log; the busy hint waits about a second and disappears on native take-over or edit; dictionary protection preserves the original fragment; only a concrete plan-changing ambiguity stops submission behind a high-contrast alert with explicit interpretations; choosing sends once with human sign-off; slow-review and edited-draft paths withdraw late results without duplicate sends or overwrites. Task progress keeps human-only verify/reopen, evidence/blockers and live attention routing; cancelling a finished checklist archives its steps without stale pending labels or a badge; failed refresh/entry retry remains actionable; plus update reminder on both sidebar and settings, shared forced-check refresh, persisted auto-check interval choices and live reschedule; stable adaptive polling and persisted active tab; composer + sidebar quick pause/resume; fresh-session guidance; consistent policy colours; native settings with bounded persisted recent-activity count; on-demand clearly labelled machine translation preserving original; keyboard/toggle folding without data loss; real folder detection plus reversible override warning; semantic colour hierarchy; native-composer draft sync; native right-sidebar page; unique-main identity and explicit takeover; read-only sibling UI; untruncated raw words only to main; living design versions/tombstones/restore; scoped worker; checkpoint; quiet self-report vs main-verified acceptance; stale acceptance; persistent revocable policy; cross-workspace isolation.`);
   console.log(`Final fixture v${st.version}: raw words=${(await apiState()).journal.rawCount}, design versions=${st.design.versions.length}, lanes=${st.lanes.length}, policy=${st.policy.mode}; ${prompts.length} prompts queued to main only.`);
 } catch (error) {
   console.error('UI smoke FAILED:', error.stack || error);
