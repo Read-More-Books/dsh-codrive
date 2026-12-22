@@ -16,6 +16,12 @@ test('attention counts only actionable current items and ignores history/drafts'
     ] },
     entries: [{ id: 'e1', status: 'active', confirmation: { status: 'unconfirmed' } }, { id: 'e2', status: 'retired' }],
     lanes: [{ id: 'l1', verificationStatus: 'pending' }],
+    postReviews: [
+      { id: 'post1', status: 'conflict', raw: '改个方向' },
+      { id: 'post2', status: 'conflict', acknowledgedAt: '2026-12-22T00:00:00.000Z' },
+      { id: 'post3', status: 'reviewing' }, { id: 'post4', status: 'passed' },
+      { id: 'post5', status: 'unavailable' },
+    ],
   };
   const reviews = [review('r1'), review('r2', { signoff: { status: 'auto' } }),
     review('r3', { status: 'applied', signoff: { status: 'signed' } }),
@@ -24,7 +30,8 @@ test('attention counts only actionable current items and ignores history/drafts'
   const a = deriveAttention({ state, reviews, canAct: true });
   assert.deepEqual(a.byKind, { questions: 1, inputReviews: 1, progressSteps: 2 });
   assert.equal(a.total, 4);
-  assert.deepEqual(a.reviewIds, ['r1']);
+  // Old pre-send wording suggestions never become tasks or confirmations.
+  assert.deepEqual(a.reviewIds, ['post1']);
   assert.deepEqual(a.stepIds, ['p1', 'p4']);
   assert.equal(a.nextTab, 'flow');
   assert.equal(reviews.map(reviewNeedsAttention).filter(Boolean).length, 1);

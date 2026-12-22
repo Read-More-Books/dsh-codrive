@@ -33,7 +33,8 @@ import {
 import { explainLanes, orderedLanes } from './lib/queue.js';
 import { analyzeRequest } from './lib/intake.js';
 import { deriveAttention } from './lib/attention.js';
-import { createInputReviews, requestInputReview } from './lib/input-review.js';
+import { createInputReviews, requestInputReview, requestPlanReview } from './lib/input-review.js';
+import { createContinuity, deliveryGate, postReviewContext } from './lib/continuity.js';
 import {
   createJournal, currentSpec, diffSpecs, renderDiff, renderSpec,
   searchHistory,
@@ -596,6 +597,7 @@ function newLaneInput(workspace, agent, utterance, extra = {}) {
     requirementIds: Array.isArray(extra.requirementIds) ? extra.requirementIds : [],
     acceptance: extra.acceptance || '',
     acceptanceItems: Array.isArray(extra.acceptanceItems) ? extra.acceptanceItems : [],
+    kind: extra.kind === 'integration' ? 'integration' : 'work',
   };
 }
 
@@ -828,7 +830,83 @@ async function modelReviewFor(ctx, raw, sessionId, dictionary = []) {
   }
 }
 
-async function rpc(ctx, prefs, store, journal, method, body, onUpdateIntervalChange, reviews) {
+function rawUserText(message) {
+  const content = message?.content;
+  if (typeof content === 'string') return content.trim();
+  if (!Array.isArray(content)) return '';
+  return content.map((block) => block && block.type === 'text' && typeof block.text === 'string' ? block.text : '').join('\n').trim();
+}
+
+// The browser's composer is no longer intercepted. Review is a read-only
+// consequence of the host's real inbox insertion, so it cannot alter, hold or
+// duplicate the words the user actually sent.
+function onInboxInserted(ctx, prefs, store, journal, continuity, { agent, message } = {}) {
+  if (!prefs.enabled || !continuity || !agent?.id || message?.source?.kind !== 'user') return;
+  const raw = rawUserText(message);
+  if (!raw) return;
+  let workspace;
+  try {
+    workspace = workspaceForAgent(ctx, agent);
+    if (!workspace) return;
+    const c = journal.load(workspace);
+    if (c.primary?.sessionId !== agent.id) return;
+    const state = store.load(workspace);
+    if (!state.goal?.text && !(state.lanes || []).length && !(c.specs || []).length) return;
+    const messageId = typeof message.id === 'string' && message.id ? message.id : `anon-${Date.now()}`;
+    const saved = continuity.beginReview(workspace, messageId, raw);
+    if (saved.duplicate) return;
+    const context = `${postReviewContext(state, raw)}\n当前活设计：${JSON.stringify(currentSpec(c) || null).slice(0, 6000)}`;
+    void (async () => {
+      let review;
+      try {
+        review = await requestPlanReview({
+          llm: service(ctx, 'llm'),
+          selection: service(ctx, 'agentDefaultModel')?.currentSelection?.(),
+          context, sessionId: agent.id,
+        });
+      } catch (error) {
+        review = { needsChoice: false, status: 'unavailable', summary: '后台审校暂时不可用，原消息已正常发出。', error: errText(error) };
+        logWarn(ctx, '[codrive] 发送后计划审校不可用:', errText(error));
+      }
+      try {
+        const item = continuity.finishReview(workspace, saved.item.id, review);
+        if (item?.status === 'conflict') {
+          logWarn(ctx, `[codrive] 发送后发现原话与当前计划冲突：${String(item.alert).slice(0, 300)}`);
+        }
+        continuity.touchProject(workspace, store.load(workspace), journal.load(workspace), { latest: item?.status === 'conflict' ? `需要确认方向：${String(review.ambiguity.question).slice(0, 120)}` : '已完成后台审核' });
+      } catch (error) { logWarn(ctx, '[codrive] 保存发送后审校结果失败:', errText(error)); }
+    })();
+  } catch (error) { logWarn(ctx, '[codrive] 安排发送后审校失败:', errText(error)); }
+}
+
+// Once every work lane has passed real verification, hand the merged result
+// back to the main session as an explicit integration task. A coordinator
+// saying "all done" is not enough: this final lane must pass its own checks.
+function ensureIntegrationLane(ctx, store, journal, continuity, workspace) {
+  if (!continuity) return null;
+  const state = store.load(workspace);
+  const gate = deliveryGate(state);
+  if (gate.status !== 'needs_integration') return null;
+  const primaryId = journal.load(workspace).primary?.sessionId;
+  const agent = primaryId ? liveAgent(ctx, primaryId) : null;
+  if (!agent) return null;
+  const work = state.lanes.filter((lane) => lane.kind !== 'integration' && lane.status !== 'cancelled');
+  const c = journal.load(workspace);
+  const spec = currentSpec(c);
+  const brief = `所有执行任务均已通过各自的验收。请作为总控实际完成最后的集成验证，而不是复述子任务摘要：检查 ${work.map((lane) => `${lane.id} ${lane.title}`).join('、')} 的产物是否相互兼容、覆盖原目标，运行必要的端到端检查，修复或明确指出集成缺陷。只有真实证据表明最终结果满足原始需求和验收条件，才用 codrive_verify 通过本集成任务。`;
+  const extra = {
+    kind: 'integration', title: '总控集成与最终验收', brief, priority: 1,
+    specVersion: spec?.id || '', requirementIds: (spec?.requirements || []).filter((r) => r.status !== 'removed').map((r) => r.id),
+    acceptance: '所有工作产物已实际整合，端到端结果符合原始目标；验收证据可核对，不能只汇总自报完成。',
+    acceptanceItems: [{ id: 'integration-e2e', text: '所有工作产物已实际整合；按原目标完成端到端验证并记录真实证据。' }],
+  };
+  const { lane } = store.addLane(workspace, newLaneInput(workspace, agent, { id: 'auto-integration', text: brief, rootSessionId: agent.id }, extra), { role: 'agent', name: '共驾台' });
+  continuity.touchProject(workspace, store.load(workspace), c, { latest: '所有子任务已验收，自动进入总控集成' });
+  schedulePump(ctx, store, workspace);
+  return lane;
+}
+
+async function rpc(ctx, prefs, store, journal, method, body, onUpdateIntervalChange, reviews, continuity) {
   if (method === 'settings') return { settings: settingsPayload(ctx, prefs, store, body.sessionId) };
   if (method === 'set_settings') {
     if (body.enabled !== undefined && typeof body.enabled !== 'boolean') throw new CoDriveError('INVALID_FIELD', 'enabled 必须是布尔值');
@@ -873,12 +951,20 @@ async function rpc(ctx, prefs, store, journal, method, body, onUpdateIntervalCha
     const fresh = identifyIn(ctx, store, journal, workspace, body.sessionId);
     const inputReviews = reviews ? reviews.list(workspace) : [];
     const canAct = fresh.role === 'main' && prefs.enabled === true && !isSessionPaused(ctx, body.sessionId);
+    const postReviews = continuity ? continuity.listReviews(workspace) : [];
+    const artifacts = continuity ? continuity.listArtifacts(workspace) : [];
+    const projects = continuity ? continuity.readProjects() : [];
+    if (continuity) continuity.touchProject(workspace, state, c);
     return {
       state: {
         ...state, laneQueue: laneQueueFor(ctx, state),
         eventLimit: prefs.eventLimit,
         userDictionary: prefs.userDictionary.slice(),
         inputReviews,
+        postReviews,
+        artifacts,
+        projects,
+        deliveryGate: deliveryGate(state),
         // Projection over the live records, never another stored to-do list.
         attention: deriveAttention({ state, reviews: inputReviews, canAct }),
         // The untruncated append-only journal is the sole source for what the
@@ -1273,6 +1359,22 @@ async function rpc(ctx, prefs, store, journal, method, body, onUpdateIntervalCha
       interruptChild(ctx, lane.ownerSessionId);
       return persisted();
     }
+    case 'post_review_dismiss': {
+      if (!continuity) throw new CoDriveError('CONTINUITY_UNAVAILABLE', '审校记录暂不可用');
+      const id = typeof body.id === 'string' ? body.id.trim() : '';
+      if (!id) throw new CoDriveError('INVALID_FIELD', '缺少审校记录 id');
+      continuity.dismissReview(workspace, id);
+      return persisted();
+    }
+    case 'artifact_add': {
+      if (!continuity) throw new CoDriveError('CONTINUITY_UNAVAILABLE', '产物空间暂不可用');
+      let artifact;
+      try { artifact = continuity.addArtifact(workspace, body); }
+      catch (error) { throw new CoDriveError('INVALID_FIELD', errText(error)); }
+      const state = store.load(workspace);
+      continuity.touchProject(workspace, state, journal.load(workspace), { latest: `登记产物：${artifact.title}` });
+      return { ...persisted(), artifact };
+    }
     default:
       throw new CoDriveError('UNKNOWN_METHOD', `未知操作：${String(method).slice(0, 60)}`);
   }
@@ -1317,7 +1419,7 @@ function sendJson(res, status, payload) {
   res.end(JSON.stringify(payload));
 }
 
-function makeHandler(ctx, prefs, store, journal, updates, onUpdateIntervalChange, reviews, updateRuntime) {
+function makeHandler(ctx, prefs, store, journal, updates, onUpdateIntervalChange, reviews, updateRuntime, continuity) {
   return async function handleCodrive(req, res) {
     try {
       if (req.method !== 'POST') {
@@ -1376,7 +1478,7 @@ function makeHandler(ctx, prefs, store, journal, updates, onUpdateIntervalChange
         sendJson(res, 200, { ok: true, update: updateRuntime.decorate(update) });
         return;
       }
-      const result = await rpc(ctx, prefs, store, journal, method, body, onUpdateIntervalChange, reviews);
+      const result = await rpc(ctx, prefs, store, journal, method, body, onUpdateIntervalChange, reviews, continuity);
       sendJson(res, 200, { ok: true, ...result });
     } catch (error) {
       if (error instanceof CoDriveError) {
@@ -1618,6 +1720,7 @@ export function apply(ctx, config = {}) {
   });
   const prefs = createPrefs(configRoot ? { root: configRoot } : {});
   const reviews = createInputReviews(configRoot ? { root: configRoot } : {});
+  const continuity = createContinuity(configRoot ? { root: configRoot } : {});
   PREFS.set(ctx, prefs);
   // A positive config interval is kept as the initial test/embedding override.
   // Otherwise the persisted user choice (six hours by default) owns the timer.
@@ -1800,7 +1903,10 @@ export function apply(ctx, config = {}) {
         journal.addVerification(workspace, verification, actorOf(exec));
         if (args.verdict === 'accepted') {
           store.patchLane(workspace, lane.id, { verificationStatus: 'accepted', resultStatus: 'accepted', verification: { ...verification, at } }, `${lane.id} 已验收通过：${String(args.summary).slice(0, 120)}`);
-          return `已记录 ${lane.id} 验收通过，并保存实际检查依据。${structured ? `${renderChecks(verification, { detailed: false })}\n` : ''}只有当结果确实满足对应基线的需求与验收条件时才算有效；若之后某项需求或验收口径改变，只有相关验收项会失效，未变化项的证据保留。`;
+          let integration = null;
+          try { integration = ensureIntegrationLane(ctx, store, journal, continuity, workspace); }
+          catch (error) { logWarn(ctx, '[codrive] 自动创建集成任务失败:', errText(error)); }
+          return `已记录 ${lane.id} 验收通过，并保存实际检查依据。${structured ? `${renderChecks(verification, { detailed: false })}\n` : ''}只有当结果确实满足对应基线的需求与验收条件时才算有效；若之后某项需求或验收口径改变，只有相关验收项会失效，未变化项的证据保留。${integration ? `\n所有工作子任务已通过验收，已自动创建 ${integration.id}「${integration.title}」进入总控集成与最终验证。` : ''}`;
         }
         store.patchLane(workspace, lane.id, { status: 'failed', verificationStatus: 'rejected', resultStatus: 'rejected', verification: { ...verification, at }, lastError: `验收退回：${String(args.summary).slice(0, 500)}`, endedAt: at }, `${lane.id} 验收退回：${String(args.summary).slice(0, 120)}`);
         return `已记录 ${lane.id} 验收退回。${structured ? `${renderChecks(verification, { detailed: false })}\n` : ''}可用 codrive_dispatch update 将具体缺陷发给原执行者返工，或在修正后通过原名话要求主会话重新分派；被退回的交付不能算完成。`;
@@ -2134,6 +2240,7 @@ export function apply(ctx, config = {}) {
   });
 
   if (typeof ctx.on === 'function') {
+    ctx.on('agent/inbox/inserted', (payload) => onInboxInserted(ctx, prefs, store, journal, continuity, payload));
     ctx.on('subagent/end', (info) => {
       if (!prefs.enabled) return;
       void onSubagentFinished(ctx, store, info).catch((error) => logWarn(ctx, '[codrive] 处理 subagent/end 失败:', errText(error)));
@@ -2141,7 +2248,7 @@ export function apply(ctx, config = {}) {
   }
 
   if (ctx.webServer?.register) {
-    const handler = makeHandler(ctx, prefs, store, journal, updates, applyUpdateInterval, reviews, updateRuntime);
+    const handler = makeHandler(ctx, prefs, store, journal, updates, applyUpdateInterval, reviews, updateRuntime, continuity);
     ctx.effect(() => ctx.webServer.register({ kind: 'prefix', path: '/codrive/api', handler }));
   } else {
     logWarn(ctx, '[codrive] webServer 不可用：只看简报工具时无妨，但界面面板不可用');

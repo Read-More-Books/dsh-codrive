@@ -2018,7 +2018,91 @@ window.__ModuleLoader__.load({
         && typeof review.corrected === 'string' && review.corrected !== review.raw);
     }
 
-    function FlowTab({ view, sessionId, busy, mutate, flash, setFlash, draft, setDraft, refresh, compact, onCompact }) {
+    // Everything that outlives one conversation: cross-project navigation,
+    // delivered artifacts, final integration state, and post-send plan review.
+    function ContinuityPanel({ view, sessionId, mutate, setFlash, compact, openSession }) {
+      const [title, setTitle] = useState('');
+      const [ref, setRef] = useState('');
+      const [evidence, setEvidence] = useState('');
+      const [kind, setKind] = useState('file');
+      const [saving, setSaving] = useState(false);
+      const [acking, setAcking] = useState('');
+      const conflicts = (Array.isArray(view.postReviews) ? view.postReviews : []).filter((r) => r && r.status === 'conflict' && !r.acknowledgedAt);
+      const artifacts = Array.isArray(view.artifacts) ? view.artifacts : [];
+      const projects = Array.isArray(view.projects) ? view.projects : [];
+      const gate = view.deliveryGate || {};
+      const gateText = {
+        needs_integration: '子任务已全部通过验收，主会话正在自动创建总控集成与最终验证任务。',
+        integrating: '最终总控正在整合全部产物并做端到端验证；完成前不算整项交付完成。',
+        verified: '最终总控已完成集成验证。以下为它记录的真实证据。',
+        blocked: '最终总控验证未通过或存在阻塞，需要处理后再交付。',
+      }[gate.status];
+      const acknowledge = async (id) => {
+        if (acking) return;
+        setAcking(id);
+        try {
+          await mutate('post_review_dismiss', { id }, `post-review:${id}`);
+          setFlash({ tone: 'info', text: '已关闭提醒；原话与任务记录都保留。如方向不对，请追加说明或叫停任务。' });
+        } finally { setAcking(''); }
+      };
+      const submitArtifact = async (event) => {
+        event.preventDefault();
+        if (saving || !title.trim() || !ref.trim()) return;
+        setSaving(true);
+        try {
+          await mutate('artifact_add', { title: title.trim(), ref: ref.trim(), kind, evidence: evidence.trim() }, 'artifact_add');
+          setTitle(''); setRef(''); setEvidence(''); setKind('file');
+          setFlash({ tone: 'ok', text: '产物已登记到当前工作区的交付空间，并同步到跨项目目录。' });
+        } finally { setSaving(false); }
+      };
+      if (!conflicts.length && !gateText && !projects.length && !artifacts.length && !(!compact)) return null;
+      return h('section', { className: 'cdv-card', 'data-testid': 'continuity-panel', style: { display: 'flex', flexDirection: 'column', gap: '10px' } },
+        conflicts.map((review) => h('div', { key: review.id, role: 'alert', 'data-testid': `post-review-conflict-${review.id}`, style: { border: '2px solid #d94b4b', borderRadius: '8px', padding: '10px', background: 'rgba(217,75,75,.09)' } },
+          h('div', { style: { fontWeight: 700, color: '#b42323' } }, '这条原话已送达主会话，但插件发现它和当前计划有分歧'),
+          h('div', { style: { margin: '5px 0', opacity: 0.85 } }, `原话：${excerpt(review.raw, 260)}`),
+          h('div', null, review.ambiguity?.question || review.alert),
+          review.detail && h('div', { style: { opacity: 0.86 } }, review.detail),
+          review.planDifference && h('div', { style: { marginTop: '4px' } }, h('b', null, '和计划哪里不同：'), review.planDifference),
+          h('div', { className: 'cdv-compose-actions', style: { marginTop: '7px' } },
+            h('button', { type: 'button', className: 'cdv-btn cdv-btn-primary', 'data-testid': `post-review-ack-${review.id}`, disabled: !!acking, onClick: () => acknowledge(review.id) }, acking === review.id ? '关闭中…' : '我知道了，关闭提醒'),
+          ),
+        )),
+        gateText && h('div', { 'data-testid': 'delivery-gate', 'data-status': gate.status, style: { padding: '8px', borderRadius: '6px', background: 'rgba(46,125,50,.09)' } }, h('b', null, '最终交付 · '), gateText,
+          Array.isArray(gate.verified) && gate.verified.map((v) => h('div', { key: v.laneId, style: { marginTop: '4px' } }, `${v.title || v.laneId}：${v.summary || '已验收'}${v.evidence ? ` · 证据：${v.evidence}` : ''}`)),
+          Array.isArray(gate.blocking) && gate.blocking.map((b) => h('div', { key: b.id, style: { marginTop: '4px' } }, `待处理：${b.title || b.id}（${b.status}）`)),
+        ),
+        h('details', { open: !compact || undefined, 'data-testid': 'projects-center' },
+          h('summary', { style: { fontWeight: 700, cursor: 'pointer' } }, `跨项目任务中心（${projects.length}）`),
+          projects.length === 0 ? h('div', { className: 'cdv-hint' }, '完成第一条原话解析后，这里会出现项目目录与实时任务状态。') : projects.map((p) => {
+            const current = p.key === view.workspace;
+            return h('div', { key: p.key, 'data-testid': `project-${p.key}`, style: { padding: '6px 0', borderBottom: '1px solid rgba(127,127,127,.18)' } },
+              h('div', { style: { fontWeight: 600 } }, current ? '当前项目 · ' : '', p.goal || p.path || p.key),
+              h('div', { className: 'cdv-hint' }, `${p.counts?.done || 0}/${p.counts?.total || 0} 个子任务完成 · ${p.counts?.running || 0} 个运行中${p.latest ? ` · ${excerpt(p.latest, 100)}` : ''}`),
+              p.path && h('div', { className: 'cdv-hint' }, p.path),
+              !current && p.primarySessionId && typeof openSession === 'function' && h('button', { type: 'button', className: 'cdv-actionbtn', 'data-testid': `project-open-${p.key}`, onClick: () => openSession(p.primarySessionId) }, '打开这个项目 →'),
+            );
+          }),
+        ),
+        h('details', { open: !compact || undefined, 'data-testid': 'artifact-space' },
+          h('summary', { style: { fontWeight: 700, cursor: 'pointer' } }, `产物空间（${artifacts.length}）`),
+          artifacts.length === 0 ? h('div', { className: 'cdv-hint' }, '还没有登记产物。文件、链接、commit 或报告都可以在这里交付。') : artifacts.map((a) => h('div', { key: a.id, 'data-testid': `artifact-${a.id}`, style: { padding: '5px 0' } },
+            h('b', null, a.title), ` · ${a.kind}`, a.laneId ? ` · ${a.laneId}` : '',
+            h('div', { className: 'cdv-hint', style: { wordBreak: 'break-all' } }, a.ref),
+            a.evidence && h('div', { className: 'cdv-hint' }, `证据：${a.evidence}`),
+          )),
+          h('form', { 'data-testid': 'artifact-form', onSubmit: submitArtifact, style: { display: 'flex', flexWrap: 'wrap', gap: '5px', marginTop: '7px' } },
+            h('input', { className: 'cdv-input', 'data-testid': 'artifact-title', placeholder: '产物名称', value: title, maxLength: 180, disabled: saving, onChange: (e) => setTitle(e.target.value) }),
+            h('select', { className: 'cdv-input', 'data-testid': 'artifact-kind', value: kind, disabled: saving, onChange: (e) => setKind(e.target.value) },
+              [['file', '文件'], ['link', '链接'], ['commit', 'Commit'], ['report', '报告'], ['other', '其他']].map(([v, l]) => h('option', { key: v, value: v }, l))),
+            h('input', { className: 'cdv-input', 'data-testid': 'artifact-ref', placeholder: '路径、链接或 commit（必填）', value: ref, maxLength: 1600, disabled: saving, onChange: (e) => setRef(e.target.value) }),
+            h('input', { className: 'cdv-input', 'data-testid': 'artifact-evidence', placeholder: '验证证据（可选）', value: evidence, maxLength: 4000, disabled: saving, onChange: (e) => setEvidence(e.target.value) }),
+            h('button', { type: 'submit', className: 'cdv-btn cdv-btn-soft', 'data-testid': 'artifact-submit', disabled: saving || !title.trim() || !ref.trim() }, saving ? '正在登记…' : '登记产物'),
+          ),
+        ),
+      );
+    }
+
+    function FlowTab({ view, sessionId, busy, mutate, flash, setFlash, draft, setDraft, refresh, compact, onCompact, openSession }) {
       const [confirmPolicy, setConfirmPolicy] = useState(false);
       const [stopId, setStopId] = useState('');
       const [intake, setIntakeState] = useState(() => getDraft(sessionId).intake || null);
@@ -2393,6 +2477,7 @@ window.__ModuleLoader__.load({
         { className: 'cdv-flow', 'data-testid': 'codrive-flow' },
         compact && h('div', { className: 'cdv-flow-intro', 'data-testid': 'simple-flow-intro' },
           h('b', null, '直接说你要什么。'), ' 主会话会自己拆解、派活、验收；这里只看进度，以及真正需要你回答的问题。'),
+        h(ContinuityPanel, { view, sessionId, mutate, setFlash, compact, openSession }),
         !compact && foldBar,
         !compact && h(
           'div',
@@ -3075,7 +3160,7 @@ window.__ModuleLoader__.load({
         h(
           'div',
           { className: 'cdv-tabs', role: 'tablist', 'aria-label': '共驾台视图' },
-          h('button', { ref: tabRefs.flow, id: `${idBase}-tab-flow`, type: 'button', role: 'tab', 'aria-selected': tab === 'flow', 'aria-controls': `${idBase}-tabpanel`, tabIndex: tab === 'flow' ? 0 : -1, className: 'cdv-tab', 'data-active': tab === 'flow' ? 'true' : undefined, 'data-testid': 'tab-flow', onClick: () => switchTab('flow'), onKeyDown: onTabKeyDown }, '任务台', inputReviewCount > 0 && h('span', { className: 'cdv-tab-count', 'data-testid': 'tab-flow-count', 'aria-label': `${inputReviewCount} 条消息需要确认理解，尚未发送` }, inputReviewCount > 99 ? '99+' : inputReviewCount)),
+          h('button', { ref: tabRefs.flow, id: `${idBase}-tab-flow`, type: 'button', role: 'tab', 'aria-selected': tab === 'flow', 'aria-controls': `${idBase}-tabpanel`, tabIndex: tab === 'flow' ? 0 : -1, className: 'cdv-tab', 'data-active': tab === 'flow' ? 'true' : undefined, 'data-testid': 'tab-flow', onClick: () => switchTab('flow'), onKeyDown: onTabKeyDown }, '任务台', inputReviewCount > 0 && h('span', { className: 'cdv-tab-count', 'data-testid': 'tab-flow-count', 'aria-label': `${inputReviewCount} 条消息与当前计划不符，需要确认` }, inputReviewCount > 99 ? '99+' : inputReviewCount)),
           showAdvancedTabs && h(React.Fragment, null,
           h('button', { ref: tabRefs.progress, id: `${idBase}-tab-progress`, type: 'button', role: 'tab', 'aria-selected': tab === 'progress', 'aria-controls': `${idBase}-tabpanel`, tabIndex: tab === 'progress' ? 0 : -1, className: 'cdv-tab', 'data-active': tab === 'progress' ? 'true' : undefined, 'data-testid': 'tab-progress', onClick: () => switchTab('progress'), onKeyDown: onTabKeyDown }, '任务进度', progressReviewCount > 0 && h('span', { className: 'cdv-tab-count', 'data-testid': 'tab-progress-count', 'aria-label': `${progressReviewCount} 步待用户核对` }, progressReviewCount > 99 ? '99+' : progressReviewCount)),
           h('button', { ref: tabRefs.design, id: `${idBase}-tab-design`, type: 'button', role: 'tab', 'aria-selected': tab === 'design', 'aria-controls': `${idBase}-tabpanel`, tabIndex: tab === 'design' ? 0 : -1, className: 'cdv-tab', 'data-active': tab === 'design' ? 'true' : undefined, 'data-testid': 'tab-design', onClick: () => switchTab('design'), onKeyDown: onTabKeyDown }, '活设计', view && view.design && view.design.currentId ? h('span', { className: 'cdv-hint', style: { marginLeft: '4px' } }, view.design.currentId.replace('spec-', '')) : null),
@@ -3091,8 +3176,8 @@ window.__ModuleLoader__.load({
         ),
         view && isMain && inputReviewCount > 0 && tab !== 'flow' && h('button', {
           type: 'button', className: 'cdv-review-jump', 'data-testid': 'input-review-jump', onClick: focusInputReviews,
-          title: '有消息的不同理解会改变执行计划，尚未发送；点击打开协作台并定位到确认卡',
-        }, h(Icon, { name: 'alert', size: 13 }), h('span', null, `需要确认理解 · ${inputReviewCount} 条消息尚未发送`), h('span', { style: { marginLeft: 'auto' } }, '去确认 →')),
+          title: '有消息与当前计划不符；原话已发送，点击定位到确认卡',
+        }, h(Icon, { name: 'alert', size: 13 }), h('span', null, `计划待确认 · ${inputReviewCount} 条消息`), h('span', { style: { marginLeft: 'auto' } }, '去确认 →')),
         view && !isMain && h(
           'div',
           { className: 'cdv-banner cdv-banner-warn', role: 'status', 'data-testid': 'primary-readonly', style: { margin: '10px 18px 0' } },
@@ -3127,7 +3212,7 @@ window.__ModuleLoader__.load({
           !view && error && h('div', { className: 'cdv-empty', 'data-auto-reconnect': 'true' }, h('div', { className: 'cdv-empty-icon' }, h(Icon, { name: 'alert', size: 20 })), h('div', { className: 'cdv-empty-title' }, '正在自动重连共驾台'), h('div', { className: 'cdv-empty-desc' }, `服务可能正在重启或响应超时，插件会自动重试，也可以立即重试。已保存的内容不会丢失。${error ? `（${error}）` : ''}`), h('button', { type: 'button', className: 'cdv-btn cdv-btn-primary', disabled: retrying, 'data-testid': 'sidebar-retry-empty', onClick: retryNow }, retrying ? '正在重试…' : '立即重试')),
           view && (() => {
             const tabViews = [
-              tab === 'flow' && h(FlowTab, { key: sessionId, view, sessionId, busy, mutate, flash, setFlash, draft, setDraft, refresh, compact, onCompact: setCompact }),
+              tab === 'flow' && h(FlowTab, { key: sessionId, view, sessionId, busy, mutate, flash, setFlash, draft, setDraft, refresh, compact, onCompact: setCompact, openSession: props.openSession }),
               tab === 'progress' && h(ProgressTab, { key: sessionId, view, sessionId, busy, mutate, setFlash, readOnly: !isMain }),
               tab === 'design' && h(DesignTab, { key: sessionId, view, sessionId, busy, mutate, setFlash }),
               tab === 'brief' && h(BriefTab, { key: sessionId, view, sessionId, busy, mutate, setFlash }),
@@ -3149,13 +3234,8 @@ window.__ModuleLoader__.load({
       const { view, error, busy, mutate, refresh } = useCodriveData(sessionId, 5000);
       const nativeDraft = typeof useInput === 'function' ? useInput((state) => (state && typeof state.draft === 'string' ? state.draft : '')) : '';
       const nativePhase = typeof useInput === 'function' ? useInput((state) => (state && typeof state.phase === 'string' ? state.phase : 'plain')) : 'plain';
-      const nativeDraftRev = typeof useInput === 'function' ? useInput((state) => (state && typeof state.draftRev === 'number' ? state.draftRev : 0)) : 0;
       const nativeIdle = nativePhase === 'plain' || nativePhase === 'idle';
       const buttonRef = useRef(null);
-      const preparingRef = useRef(false);
-      const attemptRef = useRef(null);
-      const preparingTimerRef = useRef(null);
-      const [preparing, setPreparing] = useState(false);
       const [toggleBusy, setToggleBusy] = useState(false);
       const [entryRetrying, setEntryRetrying] = useState(false);
       const globalEnabled = Boolean(view && view.enabled === true);
@@ -3164,159 +3244,18 @@ window.__ModuleLoader__.load({
       // Pausing here is /not/ the same as writing settings.enabled=false.
       const enabled = globalEnabled && !paused;
       const isMain = Boolean(view && view.identity && view.identity.role === 'main');
-      // 原生输入框也可能在共驾台校订期间自行发送（点击原生发送键、外部快捷键等）。
-      // 记住这次发送的迹象；迟到的模型结果只可作废，绝不能覆盖新输入或补发第二次。
-      if (attemptRef.current && !attemptRef.current.ownSubmit && !nativeIdle) attemptRef.current.manualObserved = true;
-      const latest = useRef({ enabled, isMain, nativeDraft, nativePhase, nativeDraftRev, busy });
-      latest.current = { enabled, isMain, nativeDraft, nativePhase, nativeDraftRev, busy };
-      useEffect(() => () => {
-        if (preparingTimerRef.current) clearTimeout(preparingTimerRef.current);
-        preparingTimerRef.current = null;
-      }, []);
+      // 发送由 DSH 原生输入框负责。共驾台不再拦截 Enter、预审或改写原话；
+      // 消息进入会话后，服务端再异步检查它是否改变了已有计划。
       useEffect(() => {
         if (!sessionId) return undefined;
         LAST_SESSION.id = sessionId;
         const row = syncFor(sessionId);
         row.enabled = enabled;
-        if (!enabled) {
-          row.lastSource = '';
-          return undefined;
-        }
+        if (!enabled) { row.lastSource = ''; return undefined; }
         row.actions = inputActions || row.actions;
         fromNative(sessionId, nativeDraft, inputActions);
         return undefined;
       }, [sessionId, nativeDraft, enabled, inputActions]);
-      useEffect(() => {
-        if (!sessionId || !enabled || !isMain) return undefined;
-        const onKeyDown = (event) => {
-          const now = latest.current;
-          if (!now.enabled || !now.isMain || now.busy === 'utterance' || preparingRef.current || !(now.nativePhase === 'plain' || now.nativePhase === 'idle')) return;
-          if (event.key !== 'Enter' || event.shiftKey || event.altKey || event.isComposing) return;
-          const target = event.target;
-          if (!target || typeof target.closest !== 'function' || target.closest('.cdv-page,.cdv-settings')) return;
-          const button = buttonRef.current;
-          if (!button || typeof button.closest !== 'function') return;
-          // Only keys inside the same native composer that hosts this launcher.
-          let root = button.parentElement;
-          let composer = null;
-          for (let depth = 0; root && depth < 12; depth += 1, root = root.parentElement) {
-            if (root.querySelector && root.querySelector('[contenteditable="true"]')) { composer = root; break; }
-          }
-          if (!composer || !composer.contains(target)) return;
-          const originalDraft = typeof now.nativeDraft === 'string' ? now.nativeDraft : '';
-          const text = originalDraft.trim();
-          if (!text) return;
-          event.preventDefault();
-          event.stopImmediatePropagation();
-          preparingRef.current = true;
-          setPreparing(false);
-          const attempt = { text, originalDraft, draftRev: now.nativeDraftRev, manualObserved: false, ownSubmit: false };
-          attemptRef.current = attempt;
-          // Ordinary wording checks usually finish quickly. Do not flash a busy
-          // label on every Enter; only explain the wait if it becomes noticeable.
-          if (preparingTimerRef.current) clearTimeout(preparingTimerRef.current);
-          preparingTimerRef.current = setTimeout(() => {
-            preparingTimerRef.current = null;
-            const current = latest.current;
-            if (attemptRef.current === attempt && !attempt.manualObserved && !attempt.ownSubmit
-              && (current.nativePhase === 'plain' || current.nativePhase === 'idle')
-              && current.nativeDraft === originalDraft && current.nativeDraftRev === attempt.draftRev) setPreparing(true);
-          }, 1200);
-          (async () => {
-            // True once the user changed the composer, switched the host input
-            // to a send state, or another native event superseded this
-            // preflight. It must be checked immediately before every side effect.
-            const userTookOver = () => {
-              const current = latest.current;
-              return attempt.manualObserved || !(current.nativePhase === 'plain' || current.nativePhase === 'idle')
-                || current.nativeDraft !== originalDraft || current.nativeDraftRev !== attempt.draftRev;
-            };
-            const withdraw = async (reviewId, reason) => {
-              if (!reviewId) return;
-              try {
-                await call(sessionId, 'intake_review_withdraw', { id: reviewId, reason: reason || '等待预审时，原输入已被修改或由原生入口发送；这份未经确认的审校稿作废。' });
-                await refresh();
-              } catch (error) {
-                console.error('[codrive] 作废过期输入校订记录失败', error);
-              }
-            };
-            try {
-              const data = await call(sessionId, 'intake_prepare', { raw: text });
-              const review = data && data.review;
-              if (attemptRef.current !== attempt) return;
-              if (userTookOver()) {
-                await withdraw(review && review.id, '等待预审时，原输入已被修改或由原生入口直接发送；这份未确认审校稿作废，不会再发送或覆盖新的草稿。');
-                return;
-              }
-              if (!review) throw new Error('缺少输入校订结果');
-              if (data.needsChoice === true) {
-                // Stop only for a plan-changing disagreement. While the user
-                // decides, keep the original draft; nothing is submitted.
-                if (typeof open === 'function') open(sessionId);
-                await refresh();
-                if (typeof window !== 'undefined' && typeof Event === 'function') window.dispatchEvent(new Event('focus'));
-                if (typeof window !== 'undefined' && typeof CustomEvent === 'function') {
-                  window.dispatchEvent(new CustomEvent('codrive:focus-attention', { detail: { sessionId, tab: 'flow' } }));
-                }
-                return;
-              }
-              const correctedText = typeof data.corrected === 'string' && data.corrected.trim() ? data.corrected.trim() : text;
-              const row = syncFor(sessionId);
-              const actions = row.actions || inputActions;
-              if (!actions || typeof actions.submit !== 'function') {
-                if (typeof open === 'function') open(sessionId);
-                await refresh();
-                return;
-              }
-              // The model only preflights the words. DSH still owns the actual
-              // user message: put the corrected text into the native composer
-              // and invoke its submit action once. No routing envelope is sent.
-              attempt.ownSubmit = true;
-              toNative(sessionId, correctedText);
-              actions.submit();
-              try { toNative(sessionId, ''); } catch { /* DSH already cleared it */ }
-              try {
-                await call(sessionId, 'intake_record', { raw: text, corrected: correctedText, reviewId: review.id, autoApplied: true });
-              } catch (error) {
-                console.error('[codrive] 原话已提交，但共驾台记录失败', error);
-              }
-              await refresh();
-              // The launcher and an already-open sidebar own separate data
-              // hooks. Wake them together so an automatic adoption never
-              // leaves the visible Flow showing an obsolete pending review.
-              if (typeof window !== 'undefined' && typeof Event === 'function') window.dispatchEvent(new Event('focus'));
-            } catch (error) {
-              console.error('[codrive] 模型输入校订失败，回退为原文提交', error);
-              if (attemptRef.current !== attempt) return;
-              // If the user already sent or edited while the model was slow,
-              // catching the model error must not trigger a second native
-              // submit or clobber the current draft.
-              if (attempt.ownSubmit || userTookOver()) return;
-              try {
-                const row = syncFor(sessionId);
-                const actions = row.actions || inputActions;
-                if (actions && typeof actions.submit === 'function') {
-                  toNative(sessionId, text);
-                  actions.submit();
-                  try { toNative(sessionId, ''); } catch { /* already cleared */ }
-                } else if (typeof open === 'function') open(sessionId);
-              } catch (fallbackError) {
-                console.error('[codrive] 原文回退提交失败', fallbackError);
-              }
-            } finally {
-              if (attemptRef.current === attempt) {
-                attemptRef.current = null;
-                preparingRef.current = false;
-                if (preparingTimerRef.current) clearTimeout(preparingTimerRef.current);
-                preparingTimerRef.current = null;
-                setPreparing(false);
-              }
-            }
-          })();
-        };
-        window.addEventListener('keydown', onKeyDown, true);
-        return () => window.removeEventListener('keydown', onKeyDown, true);
-      }, [sessionId, enabled, isMain, open, refresh, inputActions]);
       useEffect(() => {
         if (!sessionId || !globalEnabled || !isMain) return undefined;
         const onPauseKey = (event) => {
@@ -3381,7 +3320,7 @@ window.__ModuleLoader__.load({
       }
       const attentionNeeds = [];
       if (openCount) attentionNeeds.push(`${openCount} 个问题`);
-      if (inputReviewCount) attentionNeeds.push(`${inputReviewCount} 条消息需要确认理解（尚未发送）`);
+      if (inputReviewCount) attentionNeeds.push(`${inputReviewCount} 条消息与当前计划不符，需要确认`);
       if (progressReviewCount) attentionNeeds.push(`${progressReviewCount} 步任务进度`);
       const title = attentionCount > 0 ? `在右侧栏打开共驾台：${attentionNeeds.join('、')}需要你看一眼` : '在右侧栏打开共驾台：当前工作区的共享简报与决策收件箱';
       return h(
@@ -3403,17 +3342,14 @@ window.__ModuleLoader__.load({
           ),
           inputReviewCount > 0 && h('button', {
             type: 'button', className: 'cdv-entry-conflict', 'data-testid': 'codrive-entry-conflict',
-            title: `${inputReviewCount} 条消息的不同理解会改变执行计划，尚未发送；点击打开共驾台确认。`,
+            title: `${inputReviewCount} 条消息与当前计划不符；原话已发送，点击打开共驾台确认。`,
             onClick: () => {
               if (typeof window !== 'undefined' && typeof CustomEvent === 'function') {
                 window.dispatchEvent(new CustomEvent('codrive:focus-attention', { detail: { sessionId, tab: 'flow' } }));
               }
               if (typeof open === 'function') open(sessionId);
             },
-          }, h(Icon, { name: 'alert', size: 12 }), h('span', null, `需要确认理解 · ${inputReviewCount} 条消息未发送`)),
-          preparing && nativeIdle && attemptRef.current && !attemptRef.current.ownSubmit
-            && nativeDraft === attemptRef.current.originalDraft && nativeDraftRev === attemptRef.current.draftRev
-            && h('span', { className: 'cdv-entry-preparing', role: 'status', 'data-testid': 'codrive-entry-preparing', title: '正在自动校对，马上会继续发送；通常无需操作，直接编辑或点原生发送也可以。' }, '正在自动校对…'),
+          }, h(Icon, { name: 'alert', size: 12 }), h('span', null, `计划待确认 · ${inputReviewCount} 条消息`)),
           quick,
         ),
       );
@@ -3751,7 +3687,16 @@ window.__ModuleLoader__.load({
               keep(ctx.slots.inject('sidebar.right.pane.tab', () => ctx.slots.register({
                 name: 'sidebar.right.pane.tab',
                 key: TAB_ID,
-                inject: (sessionId) => ({ sessionId }),
+                inject: (sessionId) => ({
+                  sessionId,
+                  openSession: (target) => {
+                    try {
+                      const ui = typeof injected.get === 'function' ? injected.get('uiWorkspace') : injected.uiWorkspace;
+                      if (ui && typeof ui.openSession === 'function') return ui.openSession(target);
+                    } catch (error) { console.error('[codrive] 无法跨项目打开会话', error); }
+                    return false;
+                  },
+                }),
               }, CodrivePage)));
             } catch (error) {
               for (const dispose of disposers.reverse()) { try { dispose(); } catch {} }

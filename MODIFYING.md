@@ -1,6 +1,19 @@
-# dsh-codrive 修改地图（v0.28.0）
+# dsh-codrive 修改地图（v0.29.0）
 
-> 基线：2026-12-22，`package.json` 0.28.0，Node v26.15.0。第一节与下面 `v0.28.0：发现新版可一键下载安装` 的行号是当前源码的 1-based 实测锚点；`v0.27.0` 及更早的正文是当时的设计/修改记录，新增代码会让旧行号漂移，改动后重新 grep 符号。当前行为以本段、源码和测试为准。分隔线以下是 0.22.2 及更早的历史地图，只用于追溯；其中「低置信度先拦住」「中等歧义也签收」「更新只提醒、不下载」等策略已被 0.23.0 / 0.28.0 取代。
+> 基线：2026-12-22，`package.json` 0.29.0，Node v26.15.0。先读下面 v0.29.0 一节；v0.28.0 及更早的行号是当时地图，后续新增代码会漂移，改动前用 `grep -n` 重查。当前行为以本段、v0.29.0 和源码为准。旧「发送前预审拦截、自动校订、选项签收」整条路径已退出运行，旧数据保留追溯，不要按旧地图接入新 Enter 流程。
+
+## v0.29.0：原话直发，只在计划分歧时明显提醒
+
+- 用户要求按原意纠正：插件自己审核原话；错别字等小错自动处理，不能老是等用户回车后再确认；只有原话与当前计划有实质分歧才找用户，且要更醒目。流程因此是「原生 Enter 原样直发主会话 → 主会话回复后，后台把已发原话与当前计划、任务做只读对照 → 发现实质分歧在协作台顶部红色提醒；不阻塞消息」。确认不再是发送前选 plan 才能发，而是提醒用户后续可以追加、纠偏或叫停。
+- `lib/continuity.js`：新模块 `normalizePlanReview(raw,{rawText})` 只接受 `{conflict:true, question, detail, planDifference, summary?}`；对普通问题、模型失败或“无实质分歧”返回空。`reviewPlanWithModel` 使用当前会话模型只读复核；`createContinuity({root})` 持久在 `state/codrive/continuity/`，含 artifacts、postReviews；冲突提醒字段 `id/rawText/question/detail/planDifference/status/acknowledgedAt/createdAt`。提醒不会修改原始消息或任务。
+- `index.js`：`onInboxInserted` 注册在宿主 `agent/inbox/inserted`，只对用户原话排队，异步复核不拦原生提交，不调用旧 input_reviews 草稿提交链；模型不可用时安静放弃。RPC 新增 `post_review_dismiss`、`artifact_add` 并把 `postReviews/artifacts` 并入 state；系统主/子提示词已改成直发后复核与产物登记，不再要求先写方案再发送。关键锚点 `onInboxInserted:843`、状态返回与 RPC 在 `makeHandler` 附近；行号变化请 grep。
+- `client.js`：`EntryButton` 已移除 Enter keydown 拦截、旧输入模型预审与选项/草稿发送控件，原生 Enter/Tab/回车直接交给宿主；`ContinuityPanel` 在「协作台」顶部以红色 `role=alert` 展示已发原话/问题/计划差异；按钮 `post-review-ack-*` 文案是“我知道了，关闭提醒”，仅关闭提示，不假装采用方案或撤回已发消息。`data-testid=continuity-panel`、`post-review-conflict-*`。导出/登记产物区域仍在。`input-review.js` 旧模块及旧测试可作为历史，但不要被客户端接线误激活。
+- 验证：`npm run check`、`node --test test/*.test.mjs` **121 通过 / 0 失败**、`scripts/ui-smoke.mjs` 真实 React+Edge 集成输出 `UI smoke OK v0.29.0`。smoke 通过真实 React 输入发原话并断言原生只提交原话一次、没有模型预审等待；模拟当前模型在发送后返回一个有 planDifference 的冲突，断言协作台有红色提醒、点关闭后提醒收起且原话保留。旧预审 UI 场景已由 `.research/rewrite-smoke.py` 替换；`.research/` 与 `ui-smoke.out` 是临时文件，不提交。
+- 当前 `wc -l`：index 2256、client 3729、lib/continuity 149、lib/input-review 674、lib/attention 51；`scripts/ui-smoke.mjs` 1162。新增/改动源码后重跑 check/test/smoke 同步数字。
+
+## 历史：v0.28.0 及更早（行号仅作追溯）
+
+基线：2026-12-22，`package.json` 0.28.0，Node v26.15.0。第一节与下面 `v0.28.0：发现新版可一键下载安装` 的行号是当时源码的 1-based 锚点；更早正文为设计/修改记录。分隔线以下是 0.22.2 及更早的历史地图，只用于追溯；其中「低置信度先拦住」「中等歧义也签收」「更新只提醒、不下载」「发送前输入预审」等策略已被 0.23.0 / 0.28.0 / 0.29.0 取代。
 
 ## 1. 一分钟定位
 
