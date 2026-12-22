@@ -1,8 +1,8 @@
 {
   "name": "dsh-codrive",
-  "version": "0.27.0",
+  "version": "0.28.0",
   "private": true,
-  "description": "共驾台：嵌入 DeepSeek Harness 原生右侧栏与设置页的人机共驾层，让用户只写原话、主会话自行拆解派活验收。v0.27.0 默认只显示安静的任务台：未决问题可直接回答，主会话被明确提示自行闭环、只在关键方向无法推断时提问；完整详情和高级记录（任务进度、活设计、共享简报、决策收件箱）按需展开，所有数据和历史保留。v0.26.0 启动即读取、断线自动恢复；v0.25.0 逐项验收与证据对应；v0.24.0 历史默认折叠与可操作待办投影；v0.23 输入预审自动处理小错、只确认改变计划的歧义；任务队列、人工验收、词典、自动更新与缓存友好按需上下文均保留。",
+  "description": "共驾台：嵌入 DeepSeek Harness 原生右侧栏与设置页的人机共驾层，让用户只写原话、主会话自行拆解派活验收。v0.28.0 可直接下载并安装插件更新：校验归档、版本与 SHA-256，备份后原子替换，失败回滚；未提交的源码目录只保留下载包、不覆盖本地改动，重启 DSH 生效。v0.27.0 默认是安静的任务台并提示主会话自行闭环；v0.26.0 启动即读取、断线自动恢复；v0.25.0 逐项验收与证据对应；输入预审、任务队列、人工验收、词典、自动更新与缓存友好按需上下文均保留。",
   "type": "module",
   "license": "MIT",
   "engines": {
@@ -26,7 +26,7 @@
   ],
   "scripts": {
     "test": "node --test test/*.test.mjs",
-    "check": "node --check index.js && node --check lib/core.js && node --check lib/progress.js && node --check lib/acceptance.js && node --check lib/coordinator.js && node --check lib/queue.js && node --check lib/prefs.js && node --check lib/journal.js && node --check lib/translate.js && node --check lib/intake.js && node --check lib/update.js && node --check lib/input-review.js && node --check lib/attention.js && node --check client.js && node --check scripts/ui-smoke.mjs && node --check scripts/ui-boot.js",
+    "check": "node --check index.js && node --check lib/core.js && node --check lib/progress.js && node --check lib/acceptance.js && node --check lib/coordinator.js && node --check lib/queue.js && node --check lib/prefs.js && node --check lib/journal.js && node --check lib/translate.js && node --check lib/intake.js && node --check lib/update.js && node --check lib/update-install.js && node --check lib/input-review.js && node --check lib/attention.js && node --check client.js && node --check scripts/ui-smoke.mjs && node --check scripts/ui-boot.js",
     "ui-smoke": "node scripts/ui-smoke.mjs"
   },
   "dsh": {

@@ -43,6 +43,8 @@ test('latest version prefers a GitHub release and keeps the release link', async
     source: 'release',
     url: 'https://github.com/Read-More-Books/dsh-codrive/releases/tag/v2.3.0',
     publishedAt: '2026-12-17T00:00:00Z',
+    archiveUrl: 'https://codeload.github.com/Read-More-Books/dsh-codrive/tar.gz/refs/tags/v2.3.0',
+    sha256: null,
   });
 });
 
@@ -55,7 +57,14 @@ test('a repository without releases falls back to main package.json', async () =
   };
   const latest = await fetchLatest({ fetchImpl });
   assert.deepEqual(urls, [RELEASE_URL, PACKAGE_URL]);
-  assert.deepEqual(latest, { version: '0.16.0', source: 'package', url: REPO.url, publishedAt: null });
+  assert.deepEqual(latest, {
+    version: '0.16.0',
+    source: 'package',
+    url: REPO.url,
+    publishedAt: null,
+    archiveUrl: 'https://codeload.github.com/Read-More-Books/dsh-codrive/tar.gz/refs/heads/main',
+    sha256: null,
+  });
 });
 
 test('two failed sources and an aborted request both surface as unavailable checks', async () => {
@@ -94,6 +103,8 @@ test('update checker reports available/current/ahead, caches success, and force 
   assert.equal(found.status, 'available');
   assert.equal(found.latestVersion, '0.15.0');
   assert.equal(found.releaseUrl, `${REPO.url}/releases/tag/v0.15.0`);
+  assert.equal(found.archiveUrl, 'https://codeload.github.com/Read-More-Books/dsh-codrive/tar.gz/refs/tags/v0.15.0');
+  assert.equal(found.sha256, null);
   assert.equal(found.error, null);
   assert.equal(found.cached, undefined);
   const cached = await checker.check();

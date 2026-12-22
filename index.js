@@ -4,7 +4,7 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import {
   CoDriveError,
   KINDS,
@@ -45,6 +45,9 @@ import { translateText } from './lib/translate.js';
 import {
   createUpdateChecker, createUpdateScheduler, UPDATE_CHECK_MINUTES, UPDATE_CHECK_OPTIONS,
 } from './lib/update.js';
+import {
+  UpdateInstallError, createUpdateInstaller, defaultUpdateDownloadDir,
+} from './lib/update-install.js';
 
 export const name = 'dsh-codrive';
 export const inject = ['tools', 'systemPrompt', 'webServer'];
@@ -1314,7 +1317,7 @@ function sendJson(res, status, payload) {
   res.end(JSON.stringify(payload));
 }
 
-function makeHandler(ctx, prefs, store, journal, updates, onUpdateIntervalChange, reviews) {
+function makeHandler(ctx, prefs, store, journal, updates, onUpdateIntervalChange, reviews, updateRuntime) {
   return async function handleCodrive(req, res) {
     try {
       if (req.method !== 'POST') {
@@ -1331,7 +1334,46 @@ function makeHandler(ctx, prefs, store, journal, updates, onUpdateIntervalChange
       const body = await readJson(req);
       if (method === 'update_check') {
         const update = await updates.check({ force: body.force === true });
-        sendJson(res, 200, { ok: true, update });
+        sendJson(res, 200, { ok: true, update: updateRuntime.decorate(update) });
+        return;
+      }
+      if (method === 'update_download') {
+        const update = await updates.check({ force: false });
+        if (update.status !== 'available' || !update.archiveUrl) {
+          throw new CoDriveError('UPDATE_NOT_AVAILABLE', '当前没有可下载的新版本，请先重新检查更新。');
+        }
+        const previous = updateRuntime.lastDownload;
+        if (previous && previous.ok && previous.installed && previous.version === update.latestVersion) {
+          sendJson(res, 200, { ok: true, update: updateRuntime.decorate(update) });
+          return;
+        }
+        let result;
+        try {
+          result = await updateRuntime.installer.install({
+            version: update.latestVersion,
+            archiveUrl: update.archiveUrl,
+            sha256: update.sha256 || null,
+          });
+        } catch (error) {
+          if (!(error instanceof UpdateInstallError)) {
+            logWarn(ctx, '[codrive] 下载或安装更新失败:', error instanceof Error ? (error.stack ?? error.message) : String(error));
+          }
+          const saved = error && error.download ? error.download : null;
+          result = {
+            ok: false,
+            version: update.latestVersion,
+            error: error instanceof UpdateInstallError ? error.message : '下载或安装更新失败，请查看 DSH 日志后重试。',
+            ...(saved ? {
+              filename: saved.filename,
+              archivePath: saved.archivePath,
+              bytes: saved.bytes,
+              sha256: saved.sha256,
+              downloadedAt: saved.downloadedAt,
+            } : {}),
+          };
+        }
+        updateRuntime.lastDownload = result;
+        sendJson(res, 200, { ok: true, update: updateRuntime.decorate(update) });
         return;
       }
       const result = await rpc(ctx, prefs, store, journal, method, body, onUpdateIntervalChange, reviews);
@@ -1582,6 +1624,27 @@ export function apply(ctx, config = {}) {
   const configuredIntervalMs = Number.isFinite(config.updateAutoCheckIntervalMs) && config.updateAutoCheckIntervalMs > 0 ? config.updateAutoCheckIntervalMs : null;
   let autoCheckIntervalMs = configuredIntervalMs ?? prefs.updateCheckMinutes * 60 * 1000;
   const updates = createUpdateChecker({ fetchImpl: config.updateFetch, intervalMs: autoCheckIntervalMs });
+  const configuredDownloadDir = typeof config.updateDownloadDir === 'string' && config.updateDownloadDir.trim() ? config.updateDownloadDir : null;
+  const updateDownloadDir = configuredDownloadDir
+    || (configRoot ? join(dirname(configRoot), 'downloads', 'dsh-codrive') : defaultUpdateDownloadDir());
+  const updateInstaller = createUpdateInstaller({
+    fetchImpl: config.updateFetch,
+    downloadsDir: updateDownloadDir,
+    installRoot: typeof config.updateInstallRoot === 'string' && config.updateInstallRoot.trim()
+      ? config.updateInstallRoot : undefined,
+    ...(Number.isFinite(config.updateDownloadTimeoutMs) && config.updateDownloadTimeoutMs > 0 ? { timeoutMs: config.updateDownloadTimeoutMs } : {}),
+    ...(typeof config.updateInspectRoot === 'function' ? { inspectRoot: config.updateInspectRoot } : {}),
+  });
+  const updateRuntime = {
+    installer: updateInstaller,
+    lastDownload: null,
+    decorate(update) {
+      if (!update) return update;
+      const download = this.lastDownload && this.lastDownload.version === update.latestVersion && update.status === 'available'
+        ? this.lastDownload : null;
+      return { ...update, download };
+    },
+  };
   let updateScheduler = null;
   const applyUpdateInterval = (minutes) => {
     const nextMs = Number(minutes) * 60 * 1000;
@@ -2078,7 +2141,7 @@ export function apply(ctx, config = {}) {
   }
 
   if (ctx.webServer?.register) {
-    const handler = makeHandler(ctx, prefs, store, journal, updates, applyUpdateInterval, reviews);
+    const handler = makeHandler(ctx, prefs, store, journal, updates, applyUpdateInterval, reviews, updateRuntime);
     ctx.effect(() => ctx.webServer.register({ kind: 'prefix', path: '/codrive/api', handler }));
   } else {
     logWarn(ctx, '[codrive] webServer 不可用：只看简报工具时无妨，但界面面板不可用');

@@ -134,15 +134,25 @@ window.__ModuleLoader__.load({
     // owns the check timer/cache; this hook only reflects its result and lets
     // either surface request an immediate (forced) check.
     const CDV_UPDATE_EVENT = 'codrive:update-status';
+    const CDV_UPDATE_DOWNLOADING_EVENT = 'codrive:update-downloading';
     const CDV_UPDATE_POLL_MS = 20000;
     const CDV_UPDATE_REPO = 'https://github.com/Read-More-Books/dsh-codrive';
     function useUpdateStatus() {
       const [update, setUpdate] = useState(null);
       const [updateBusy, setUpdateBusy] = useState(false);
+      const [downloadBusy, setDownloadBusy] = useState(false);
       const aliveRef = useRef(true);
+      const downloadBusyRef = useRef(false);
       useEffect(() => {
         aliveRef.current = true;
         return () => { aliveRef.current = false; };
+      }, []);
+      const setDownloading = useCallback((value) => {
+        downloadBusyRef.current = value;
+        if (aliveRef.current) setDownloadBusy(value);
+        if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
+          window.dispatchEvent(new CustomEvent(CDV_UPDATE_DOWNLOADING_EVENT, { detail: value }));
+        }
       }, []);
       const broadcast = (next) => {
         if (aliveRef.current) setUpdate(next);
@@ -161,6 +171,21 @@ window.__ModuleLoader__.load({
           if (force && aliveRef.current) setUpdateBusy(false);
         }
       }, []);
+      const downloadUpdate = useCallback(async () => {
+        if (downloadBusyRef.current) return;
+        setDownloading(true);
+        try {
+          const data = await call(LAST_SESSION.id || '', 'update_download', {});
+          if (data && data.update) broadcast(data.update);
+        } catch (e) {
+          const message = (e && e.message) || String(e);
+          if (aliveRef.current) {
+            setUpdate((prev) => ({ ...(prev || {}), status: (prev && prev.status) || 'available', download: { ok: false, version: (prev && prev.latestVersion) || '', error: message } }));
+          }
+        } finally {
+          setDownloading(false);
+        }
+      }, []);
       useEffect(() => {
         checkUpdate(false);
         const timer = setInterval(() => checkUpdate(false), CDV_UPDATE_POLL_MS);
@@ -168,19 +193,35 @@ window.__ModuleLoader__.load({
           const next = event && event.detail;
           if (next && typeof next === 'object' && aliveRef.current) setUpdate(next);
         };
+        const onDownloadBusy = (event) => {
+          const next = Boolean(event && event.detail);
+          downloadBusyRef.current = next;
+          if (aliveRef.current) setDownloadBusy(next);
+        };
         window.addEventListener(CDV_UPDATE_EVENT, onBroadcast);
+        window.addEventListener(CDV_UPDATE_DOWNLOADING_EVENT, onDownloadBusy);
         return () => {
           clearInterval(timer);
           window.removeEventListener(CDV_UPDATE_EVENT, onBroadcast);
+          window.removeEventListener(CDV_UPDATE_DOWNLOADING_EVENT, onDownloadBusy);
         };
       }, [checkUpdate]);
-      return { update, updateBusy, checkUpdate };
+      return { update, updateBusy, downloadBusy, checkUpdate, downloadUpdate };
     }
-    function UpdateNotice({ update, onCheck, busy, style }) {
+    function UpdateNotice({ update, onCheck, onDownload, busy, downloadBusy, style }) {
       if (!update || update.status !== 'available') return null;
       const current = update.currentVersion || '';
       const latest = update.latestVersion || '';
       const href = update.releaseUrl || update.repoUrl || CDV_UPDATE_REPO;
+      const download = update.download;
+      const installed = Boolean(download && download.ok && download.installed);
+      const summary = !download
+        ? `发现共驾台新版本 v${latest}（当前 v${current}）。可直接下载更新。`
+        : download.ok && download.installed
+          ? `共驾台 v${download.version} 已下载并安装到本机。重启 DSH 后生效。`
+          : download.ok
+            ? `共驾台 v${download.version} 已下载，但未自动覆盖本地文件：${download.reason || '请手动处理。'}`
+            : `下载更新失败：${download.error || '请稍后重试。'}`;
       return h('div', {
         className: 'cdv-banner cdv-banner-warn cdv-update-banner',
         role: 'status',
@@ -189,10 +230,16 @@ window.__ModuleLoader__.load({
         style: style || { margin: '10px 16px 0' },
       },
         h(Icon, { name: 'info', size: 13 }),
-        h('span', { className: 'cdv-grow' }, `发现共驾台新版本 v${latest}（当前 v${current}）。建议前往 GitHub 查看新版并更新。`),
+        h('div', { className: 'cdv-grow' },
+          h('div', { 'data-testid': 'sidebar-update-download-status', 'data-state': installed ? 'installed' : download ? (download.ok ? 'downloaded' : 'failed') : 'idle' }, summary),
+          download && download.archivePath ? h('div', { className: 'cdv-update-path', 'data-testid': 'sidebar-update-download-path' }, '安装包：', h('code', null, download.archivePath)) : null,
+        ),
         h('span', { className: 'cdv-update-actions' },
+          installed
+            ? h('span', { className: 'cdv-update-installed', 'data-testid': 'sidebar-update-installed' }, '已安装 · 重启 DSH 生效')
+            : h('button', { type: 'button', className: 'cdv-update-download', 'data-testid': 'sidebar-update-download', disabled: busy || downloadBusy || !onDownload, onClick: () => onDownload && onDownload() }, downloadBusy ? '正在下载并安装…' : download && !download.ok ? '重试下载' : '下载更新'),
           h('a', { href, target: '_blank', rel: 'noopener noreferrer', 'data-testid': 'sidebar-update-release' }, '查看新版'),
-          h('button', { type: 'button', 'data-testid': 'sidebar-update-check', disabled: busy, onClick: () => onCheck(true) }, busy ? '检查中…' : '检查更新'),
+          h('button', { type: 'button', 'data-testid': 'sidebar-update-check', disabled: busy || downloadBusy, onClick: () => onCheck(true) }, busy ? '检查中…' : '检查更新'),
         ),
       );
     }
@@ -318,6 +365,11 @@ window.__ModuleLoader__.load({
 .cdv-update-banner .cdv-update-actions{margin-left:auto;display:inline-flex;align-items:center;gap:8px;flex-wrap:wrap;}
 .cdv-update-banner .cdv-update-actions a{color:inherit;font-weight:650;text-decoration:underline;cursor:pointer;white-space:nowrap;min-height:26px;display:inline-flex;align-items:center;}
 .cdv-update-banner .cdv-update-actions button{margin-left:0;border:1px solid currentColor;border-radius:7px;padding:2px 8px;min-height:26px;text-decoration:none;}
+.cdv-update-banner .cdv-update-actions button.cdv-update-download{background:#2563eb;border-color:#2563eb;color:#fff;font-weight:700;padding:3px 10px;}
+.cdv-update-banner .cdv-update-actions button.cdv-update-download:disabled{opacity:.62;cursor:wait;}
+.cdv-update-installed{font-weight:700;color:#15803d;white-space:nowrap;}
+.cdv-update-path{font-size:11px;opacity:.82;overflow-wrap:anywhere;margin-top:3px;line-height:1.45;}
+.cdv-update-path code{font-size:11px;overflow-wrap:anywhere;}
 .cdv-alerts{display:flex;flex-direction:column;gap:6px;padding:10px 12px 0;}
 .cdv-card{border:1px solid var(--dsw-alias-border-l2,rgba(128,128,128,.24));border-radius:12px;padding:12px 13px;background:var(--dsw-alias-bg-base,#fafafa);}
 .cdv-eyebrow{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:12px;font-weight:600;color:var(--dsw-alias-label-tertiary,#8a94a3);letter-spacing:.03em;margin-bottom:6px;}
@@ -2973,7 +3025,7 @@ window.__ModuleLoader__.load({
           h('section', { className: 'cdv-page', 'data-visible': visible ? 'true' : 'false', 'data-enabled': 'false', 'aria-label': '共驾台' },
             h('header', { className: 'cdv-head' }, h('div', { className: 'cdv-logo' }, h(Wheel, { size: 20 })), h('div', { className: 'cdv-titles' }, h('div', { className: 'cdv-title' }, '共驾台'), h('div', { className: 'cdv-sub' }, '当前工作区 · 插件已停用')),
               h('button', { type: 'button', className: 'cdv-head-toggle', 'data-state': 'off', 'data-testid': 'sidebar-quick-toggle', disabled: quickBusy, onClick: () => toggleGlobal(true), title: '在全局重新启用共驾台' }, h(Icon, { name: 'retry', size: 12 }), quickBusy ? '正在启用…' : '开启共驾台')),
-            h(UpdateNotice, { update: updateNotice.update, onCheck: updateNotice.checkUpdate, busy: updateNotice.updateBusy }),
+            h(UpdateNotice, { update: updateNotice.update, onCheck: updateNotice.checkUpdate, onDownload: updateNotice.downloadUpdate, busy: updateNotice.updateBusy, downloadBusy: updateNotice.downloadBusy }),
             h('div', { className: 'cdv-disabled', 'data-testid': 'plugin-disabled' },
               h('div', { className: 'cdv-disabled-icon' }, h(Icon, { name: 'pause', size: 22 })),
               h('div', { className: 'cdv-disabled-title' }, '共驾台当前未启用'),
@@ -2989,7 +3041,7 @@ window.__ModuleLoader__.load({
           h('section', { className: 'cdv-page', 'data-visible': visible ? 'true' : 'false', 'data-paused': 'true', 'aria-label': '共驾台' },
             h('header', { className: 'cdv-head' }, h('div', { className: 'cdv-logo' }, h(Wheel, { size: 20 })), h('div', { className: 'cdv-titles' }, h('div', { className: 'cdv-title' }, '共驾台'), h('div', { className: 'cdv-sub' }, '当前会话 · 已暂时关闭')),
               h('button', { type: 'button', className: 'cdv-head-toggle', 'data-state': 'paused', 'data-testid': 'sidebar-quick-toggle', disabled: quickBusy, onClick: () => toggleSession(false), title: '恢复当前会话的共驾台，保留已有配置与历史' }, h(Icon, { name: 'retry', size: 12 }), quickBusy ? '正在恢复…' : '恢复共驾台')),
-            h(UpdateNotice, { update: updateNotice.update, onCheck: updateNotice.checkUpdate, busy: updateNotice.updateBusy }),
+            h(UpdateNotice, { update: updateNotice.update, onCheck: updateNotice.checkUpdate, onDownload: updateNotice.downloadUpdate, busy: updateNotice.updateBusy, downloadBusy: updateNotice.downloadBusy }),
             h('div', { className: 'cdv-disabled', 'data-testid': 'session-paused' },
               h('div', { className: 'cdv-disabled-icon' }, h(Icon, { name: 'pause', size: 22 })),
               h('div', { className: 'cdv-disabled-title' }, '当前会话已暂时关闭共驾台'),
@@ -3019,7 +3071,7 @@ window.__ModuleLoader__.load({
           ),
           view && h('button', { type: 'button', className: 'cdv-head-toggle', 'data-state': 'on', 'data-testid': 'sidebar-quick-toggle', disabled: quickBusy || busy === 'session_paused', onClick: () => toggleSession(true), title: '暂时关闭当前会话的共驾台；不改全局设置，点击即可恢复' }, h(Icon, { name: 'pause', size: 12 }), quickBusy ? '正在暂停…' : '暂时关闭'),
         ),
-        h(UpdateNotice, { update: updateNotice.update, onCheck: updateNotice.checkUpdate, busy: updateNotice.updateBusy }),
+        h(UpdateNotice, { update: updateNotice.update, onCheck: updateNotice.checkUpdate, onDownload: updateNotice.downloadUpdate, busy: updateNotice.updateBusy, downloadBusy: updateNotice.downloadBusy }),
         h(
           'div',
           { className: 'cdv-tabs', role: 'tablist', 'aria-label': '共驾台视图' },
@@ -3380,7 +3432,7 @@ window.__ModuleLoader__.load({
       const [dictionaryTerm, setDictionaryTerm] = useState('');
       const [confirmAuto, setConfirmAuto] = useState(false);
       const dirty = useRef(false);
-      const { update, updateBusy, checkUpdate } = useUpdateStatus();
+      const { update, updateBusy, downloadBusy, checkUpdate, downloadUpdate } = useUpdateStatus();
       const refresh = useCallback(async () => {
         const id = LAST_SESSION.id || '';
         setSessionId(id);
@@ -3523,10 +3575,18 @@ window.__ModuleLoader__.load({
       const updateStatus = (update && update.status) || 'checking';
       const currentVersion = (update && update.currentVersion) || '';
       const latestVersion = (update && update.latestVersion) || '';
-      const updateTone = updateStatus === 'available' ? 'amber' : (updateStatus === 'unavailable' ? 'red' : 'green');
-      const updateBadge = { checking: '检查中', available: '发现新版本', current: '已是最新', ahead: '本地版本更新', unavailable: '暂时不可用' }[updateStatus] || '检查中';
+      const updateDownload = update && update.download;
+      const updateInstalled = Boolean(updateDownload && updateDownload.ok && updateDownload.installed);
+      const updateTone = updateInstalled ? 'green' : (updateStatus === 'available' ? 'amber' : (updateStatus === 'unavailable' ? 'red' : 'green'));
+      const updateBadge = updateInstalled ? '已安装，待重启' : ({ checking: '检查中', available: '发现新版本', current: '已是最新', ahead: '本地版本更新', unavailable: '暂时不可用' }[updateStatus] || '检查中');
       const updateText = updateStatus === 'available'
-        ? `发现新版本 v${latestVersion}（当前 v${currentVersion}）。可前往 GitHub 查看新版并手动更新。`
+        ? updateInstalled
+          ? `共驾台 v${updateDownload.version} 已下载并安装到本机。请重启 DSH 使新版本生效。`
+          : updateDownload && updateDownload.ok
+            ? `共驾台 v${updateDownload.version} 已下载，但未自动覆盖本地文件：${updateDownload.reason || '请手动处理。'}`
+            : updateDownload && !updateDownload.ok
+              ? `下载更新失败：${updateDownload.error || '请稍后重试。'}`
+              : `发现新版本 v${latestVersion}（当前 v${currentVersion}）。点击「下载更新」即可直接下载；若本机有未提交改动，会保留下载包而不覆盖文件。`
         : updateStatus === 'current'
           ? `已是最新版本 v${currentVersion}。`
           : updateStatus === 'ahead'
@@ -3543,10 +3603,11 @@ window.__ModuleLoader__.load({
         error ? h('div', { className: 'cdv-settings-warning', role: 'alert' }, error) : null,
         flash ? h('div', { className: 'cdv-settings-ok', role: 'status', 'data-tone': flash.tone }, flash.text) : null,
         updateStatus === 'available' && h('div', { className: 'cdv-settings-warning cdv-update-reminder', role: 'status', 'aria-live': 'polite', 'data-testid': 'settings-update-reminder' },
-          h('div', null, h('b', null, `发现共驾台新版本 v${latestVersion}`), `（当前 v${currentVersion}）。建议前往 GitHub 查看新版并更新。`),
+          h('div', null, h('b', null, updateInstalled ? `共驾台 v${latestVersion} 已安装` : `发现共驾台新版本 v${latestVersion}`), updateInstalled ? '，重启 DSH 后生效。' : `（当前 v${currentVersion}）。可直接下载更新。`),
           h('div', { className: 'cdv-settings-row' },
+            !updateInstalled ? h('button', { type: 'button', className: 'cdv-settings-btn', 'data-tone': 'green', 'data-testid': 'settings-update-reminder-download', disabled: updateBusy || downloadBusy, onClick: () => downloadUpdate() }, downloadBusy ? '正在下载并安装…' : updateDownload && !updateDownload.ok ? '重试下载' : '下载更新') : null,
             h('a', { className: 'cdv-settings-btn', 'data-tone': 'amber', 'data-testid': 'settings-update-reminder-release', href: updateRelease, target: '_blank', rel: 'noopener noreferrer' }, '查看新版'),
-            h('button', { type: 'button', className: 'cdv-settings-btn', 'data-testid': 'settings-update-reminder-check', disabled: updateBusy, onClick: () => checkUpdate(true) }, updateBusy ? '正在检查…' : '重新检查'),
+            h('button', { type: 'button', className: 'cdv-settings-btn', 'data-testid': 'settings-update-reminder-check', disabled: updateBusy || downloadBusy, onClick: () => checkUpdate(true) }, updateBusy ? '正在检查…' : '重新检查'),
           ),
         ),
         h('div', { className: 'cdv-settings-advice', 'data-testid': 'settings-new-session-advice' },
@@ -3605,9 +3666,9 @@ window.__ModuleLoader__.load({
             h('button', { type: 'submit', className: 'cdv-settings-btn', 'data-tone': 'violet', 'data-testid': 'settings-dictionary-add', disabled: busy === 'dictionary' || !dictionaryTerm.trim() }, busy === 'dictionary' ? '正在保存…' : '加入词典'),
           ),
         ),
-        h('div', { className: 'cdv-settings-card', 'data-tone': updateStatus === 'available' ? 'amber' : 'blue', 'data-testid': 'settings-update', 'data-status': updateStatus },
+        h('div', { className: 'cdv-settings-card', 'data-tone': updateInstalled ? 'green' : (updateStatus === 'available' ? 'amber' : 'blue'), 'data-testid': 'settings-update', 'data-status': updateStatus, 'data-installed': updateInstalled ? 'true' : 'false' },
           h('div', { className: 'cdv-settings-title' }, '插件更新', h('span', { className: 'cdv-settings-badge', 'data-tone': updateTone }, updateBadge)),
-          h('div', { className: 'cdv-settings-desc' }, `插件启动后会按设定的间隔在后台自动向 GitHub 仓库检查更新；打开设置页或右侧共驾台也会立即读取最新状态。当前为「${updateIntervalLabel}」；成功结果最多缓存所设间隔。只提示新版本，不会自动下载或安装，也不会上传本地记录。`),
+          h('div', { className: 'cdv-settings-desc' }, `插件启动后会按设定的间隔在后台自动向 GitHub 仓库检查更新；打开设置页或右侧共驾台也会立即读取最新状态。当前为「${updateIntervalLabel}」；成功结果最多缓存所设间隔。发现新版本后可直接「下载更新」：下载安装包、校验归档与版本、备份后覆盖本机插件，重启 DSH 后生效；检测到未提交改动时只保留下载包、不覆盖本地文件。更新过程不上传本地记录。`),
           h('div', { className: 'cdv-settings-row' },
             h('label', { className: 'cdv-settings-muted', htmlFor: 'cdv-update-interval' }, '自动检查更新'),
             h('select', { id: 'cdv-update-interval', className: 'cdv-settings-input cdv-settings-select', 'data-testid': 'settings-update-interval-select', 'aria-label': '自动检查更新间隔', value: updateInterval, disabled: busy === 'updateInterval', onChange: (event) => chooseUpdateInterval(event.target.value) },
@@ -3620,8 +3681,10 @@ window.__ModuleLoader__.load({
             h('span', { className: 'cdv-settings-muted', 'data-testid': 'settings-update-status', role: 'status', 'aria-live': 'polite' }, updateText),
             update && update.checkedAt ? h('span', { className: 'cdv-settings-muted', title: fullTime(update.checkedAt) }, `上次检查：${fmtTime(update.checkedAt)}`) : null,
           ),
+          updateDownload && updateDownload.archivePath ? h('div', { className: 'cdv-settings-muted cdv-update-path', 'data-testid': 'settings-update-download-path' }, '安装包：', h('code', null, updateDownload.archivePath), updateDownload.sha256 ? `（SHA-256 ${updateDownload.sha256}）` : '') : null,
           h('div', { className: 'cdv-settings-row' },
-            h('button', { type: 'button', className: 'cdv-settings-btn', 'data-tone': 'blue', 'data-testid': 'settings-update-check', disabled: updateBusy, onClick: () => checkUpdate(true) }, updateBusy ? '正在检查…' : '立即检查更新'),
+            updateStatus === 'available' && !updateInstalled ? h('button', { type: 'button', className: 'cdv-settings-btn', 'data-tone': 'green', 'data-testid': 'settings-update-download', disabled: updateBusy || downloadBusy, onClick: () => downloadUpdate() }, downloadBusy ? '正在下载并安装…' : updateDownload && !updateDownload.ok ? '重试下载更新' : '下载更新') : null,
+            h('button', { type: 'button', className: 'cdv-settings-btn', 'data-tone': 'blue', 'data-testid': 'settings-update-check', disabled: updateBusy || downloadBusy, onClick: () => checkUpdate(true) }, updateBusy ? '正在检查…' : '立即检查更新'),
             updateStatus === 'available' ? h('a', { className: 'cdv-settings-btn', 'data-tone': 'green', 'data-testid': 'settings-update-release', href: updateRelease, target: '_blank', rel: 'noopener noreferrer' }, '查看新版') : null,
             h('a', { className: 'cdv-settings-btn', 'data-testid': 'settings-update-repo', href: updateRepo, target: '_blank', rel: 'noopener noreferrer' }, '打开 GitHub 仓库'),
           ),

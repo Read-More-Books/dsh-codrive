@@ -1,6 +1,6 @@
-# dsh-codrive 修改地图（v0.27.0）
+# dsh-codrive 修改地图（v0.28.0）
 
-> 基线：2026-12-22，`package.json` 0.27.0，Node v26.15.0。第一节和下面 `v0.27.0：安静任务台与主会话默认闭环` 的行号是当前源码的 1-based 实测锚点；v0.26 及更早的正文是当时的设计/修改记录，新增代码会让旧行号漂移，改动后重新 grep 符号。当前行为以本段、源码和测试为准。分隔线以下是 0.22.2 及更早的历史地图，只用于追溯；其中「低置信度先拦住」「中等歧义也签收」等策略已被 0.23.0 取代。
+> 基线：2026-12-22，`package.json` 0.28.0，Node v26.15.0。第一节与下面 `v0.28.0：发现新版可一键下载安装` 的行号是当前源码的 1-based 实测锚点；`v0.27.0` 及更早的正文是当时的设计/修改记录，新增代码会让旧行号漂移，改动后重新 grep 符号。当前行为以本段、源码和测试为准。分隔线以下是 0.22.2 及更早的历史地图，只用于追溯；其中「低置信度先拦住」「中等歧义也签收」「更新只提醒、不下载」等策略已被 0.23.0 / 0.28.0 取代。
 
 ## 1. 一分钟定位
 
@@ -9,7 +9,7 @@
 | 协作工具 / RPC / 提示注入 / 派发逻辑 / 更新检查调度接线 | `index.js`（宿主 + 编排） |
 | 输入模型提示、词典与引用保护、结果校验、自动采用与输入审核账本 | `lib/input-review.js` |
 | 原生回车预审、拦不拦、自动提交、红警示、审核卡与侧栏刷新 | `client.js` |
-| 默认安静任务台、完整详情/更多按需展开、快捷键与高级输入可见性 | `client.js` 的 `COMPACT_KEY`（`:21`）、`CodrivePage` 的 `compact`/`showAdvancedTabs`（`:2841`）、`Alt+Shift+C`（`:2872`）、`FlowTab` 紧凑内容与 `codrive-compact-toggle`（`:2342` 起）、页签「更多」（`:3038`） |
+| 默认安静任务台、完整详情/更多按需展开、快捷键与高级输入可见性 | `client.js` 的 `COMPACT_KEY`（`:21`）、`CodrivePage` 的 `compact`/`showAdvancedTabs`（`:2893`–`:2894`）、`Alt+Shift+C`（`:2921`）、`FlowTab` 紧凑内容与 `codrive-compact-toggle`（`:2021` / `:2535`）、页签「更多」（`:3090`） |
 | 主会话默认自行闭环、不把内部实现交给用户确认 | `lib/coordinator.js` 的 `policyText`（`:16`）与 `mainRoutingPrompt`（`:88`，默认闭环段 `:107`）、`test/orchestration.test.mjs` v0.27 回归 |
 | 启动立即读取、后台心跳、失败退避自动重连、入口独立连接 | `client.js` 的 `useCodriveData`、`CodrivePage` 错误横幅、`EntryButton` 错误入口；`scripts/ui-smoke.mjs` v0.26 回归 |
 | 原话解析、引用提取、目标/约束/任务草案 | `lib/intake.js` |
@@ -24,24 +24,44 @@
 | 任务进度状态机 | `lib/progress.js`（存储接线 `lib/core.js`，工具 `index.js`，界面 `client.js`） |
 | 逐项验收编号、绑定指纹、逐项判定/失效对账、归档 | `lib/acceptance.js`（纯逻辑；接线在 `lib/core.js`、`lib/journal.js`、`index.js`） |
 | 派发逐项口径、校验逐项证据、主/子提示词显示同一编号 | `index.js` 的 `codrive_dispatch` / `codrive_verify` / `scopedWorkerText`，`lib/coordinator.js:22 workerPrompt` |
-| 右侧栏逐项状态、专属证据与失效原因显示 | `client.js:1818 acceptanceRows`、`:1843 verificationHeadline`、`:1849 renderAcceptance`（被 `FlowTab:1919` 调用） |
+| 右侧栏逐项状态、专属证据与失效原因显示 | `client.js` 的 `acceptanceRows`、`verificationHeadline`、`renderAcceptance`（在 `FlowTab` 内调用；行号用 `grep -n` 重查） |
 | 任务 / 问题优先级排序 | `lib/queue.js` |
-| 按需翻译、版本检查 | `lib/translate.js`、`lib/update.js` |
+| 按需翻译、版本检查与归档来源 | `lib/translate.js`、`lib/update.js`（`fetchLatest` 的源码归档 URL 与可选摘要） |
+| 直接下载、归档验证、备份安装、失败回滚、脏目录只下载 | `lib/update-install.js`（`downloadBytes` / `parseUpdateTar` / `unpackArchive` / `inspectInstallRoot` / `createUpdateInstaller`） |
+| 下载按钮、进度与成功/失败提醒、宿主下载接口接线 | `client.js` 的 `useUpdateStatus`（`:140`）、`UpdateNotice`（`:211`）、设置页更新卡下载（`:3686`）；`index.js` 的 `update_download`（`:1340`）与 `createUpdateInstaller`（`:1630`） |
 | 测试与真实 UI 回归 | `test/*.test.mjs`、`scripts/ui-smoke.mjs` |
 
-行数（`wc -l` 实测）：`index.js` 2086、`client.js` 3721、`lib/core.js` 1888、`lib/acceptance.js` 246、`lib/attention.js` 47、`lib/progress.js` 359、`lib/journal.js` 338、`lib/coordinator.js` 191、`lib/queue.js` 148、`lib/update.js` 236、`lib/intake.js` 282、`lib/input-review.js` 613、`lib/prefs.js` 105、`lib/translate.js` 46、`scripts/ui-smoke.mjs` 1451；`test/acceptance.test.mjs` 145、`test/progress.test.mjs` 178、`test/input-review.test.mjs` 293、`test/host.test.mjs` 1381、`test/core.test.mjs` 765、`test/attention.test.mjs` 40、`test/orchestration.test.mjs` 552。文件大小变化后同步本段。
+行数（`wc -l` 实测）：`index.js` 2149、`client.js` 3784、`lib/core.js` 1888、`lib/acceptance.js` 246、`lib/attention.js` 47、`lib/progress.js` 359、`lib/journal.js` 338、`lib/coordinator.js` 191、`lib/queue.js` 148、`lib/update.js` 254、`lib/update-install.js` 424、`lib/intake.js` 282、`lib/input-review.js` 613、`lib/prefs.js` 105、`lib/translate.js` 46、`scripts/ui-smoke.mjs` 1482；`test/acceptance.test.mjs` 145、`test/progress.test.mjs` 178、`test/input-review.test.mjs` 293、`test/host.test.mjs` 1469、`test/core.test.mjs` 765、`test/attention.test.mjs` 40、`test/orchestration.test.mjs` 551、`test/update.test.mjs` 254、`test/update-install.test.mjs` 243、`test/update-fixture.mjs` 88。文件大小变化后同步本段。
 
 ## 2. 运行形态与数据流
 
-- 入口 `apply(ctx, config = {})`（`index.js:1569`）建 store / journal / prefs / inputReviews / updates / updateScheduler，注册 8 个工具、系统提示、`subagent/end` 与 HTTP 前缀 `/codrive/api`。客户端 `call`（`client.js:100`）→ `makeHandler`（`index.js:1317`）→ `rpc`（`index.js:828`）。`update_check` 不进 rpc；`CoDriveError` 状态码由 `statusFor`（`index.js:1283`）映射。
+- 入口 `apply(ctx, config = {})`（`index.js:1611`）建 store / journal / prefs / inputReviews / updates / updateScheduler，并初始化 updateInstaller / updateRuntime；注册 8 个工具、系统提示、`subagent/end` 与 HTTP 前缀 `/codrive/api`。客户端 `call`（`client.js:100`）→ `makeHandler`（`index.js:1320`）→ `rpc`（`index.js:831`）。`update_check` / `update_download` 不进 rpc；`CoDriveError` 状态码由 `statusFor`（`index.js:1284`）映射。
 - 前置门控顺序：`settings` / `set_settings` 特例 → 由 `body.sessionId` 解析在线会话与工作区 → 全局启用门控 → 会话暂停门控 → 主会话认领 / 只读身份。停用 / 暂停白名单在 `index.js` 顶部；不要默认放行新方法。
-- 8 个工具在 `index.js:1608 / 1664 / 1694 / 1751 / 1776 / 1842 / 1903 / 1995` 注册：`codrive_spec / history / verify / progress / brief / ask / dispatch / lane`。`codrive_verify` 的逐项参数在 `:1521`，派发参数在 `:1431`。业务工具检查 `agentUsable`、`workspaceForAgent`、`actorOf`、`identifyIn`。派发进入队列，`subagent/end` 后只到待验收，主会话 `codrive_verify` 才 accepted。
+- 8 个工具在 `index.js:1671 / 1727 / 1757 / 1814 / 1839 / 1905 / 1966 / 2058` 注册：`codrive_spec / history / verify / progress / brief / ask / dispatch / lane`。逐项验收与派发参数在各自 schema 内；改动后重查。业务工具检查 `agentUsable`、`workspaceForAgent`、`actorOf`、`identifyIn`。派发进入队列，`subagent/end` 后只到待验收，主会话 `codrive_verify` 才 accepted。
 - **缓存友好的主提示**：`renderMainContext`（`index.js:224`）只返回动态标题与固定说明，不把简报正文塞回主提示。完整状态由工具按需读取，界面走实时 state RPC / 推送。持续「实时更新」是用户硬约束。
-- 客户端通过 `window.__ModuleLoader__.load` 注册（`client.js:2`），没有 JSX；主页面 `CodrivePage`（`:2774`），输入入口 `EntryButton`（`:3020`），设置页 `SettingsSection`（`:3297`）。
+- 客户端通过 `window.__ModuleLoader__.load` 注册（`client.js:2`），没有 JSX；主页面 `CodrivePage`（`:2885`），输入入口 `EntryButton`（`:3148`），设置页 `SettingsSection`（`:3425`）。
 - 数据在 `<DSH_HOME>/state/codrive/workspaces`（`defaultStateRoot`，`lib/core.js:389`）：`<hash>.json` 状态、`collab-journal/<hash>.jsonl` 账本、`settings.json` 全局设置、`input-reviews/<hash>.json` 输入审核账本。写操作只走对应 store / reviews / prefs，不直接改真实文件。
 - 纯客户端改动刷新页面；宿主改动需重载插件宿主进程或重启 DSH Desktop。测试和诊断不写真实用户状态，UI smoke 使用临时 stateDir。
 
-## v0.27.0：安静任务台与主会话默认闭环（当前修改先读这一节）
+## v0.28.0：发现新版可一键下载安装（当前修改先读这一节）
+
+### 解决什么与不变量
+
+- 用户 m10293 明确要求“自动更新需要可以直接下载，不要只能检查和查看”。v0.28.0 把原来只显示新版本与链接的提醒升级为“发现—下载—验证—安装—重启生效”的完整流程；后台定时检查仍然只读版本信息，向 GitHub 下载源码归档只由用户点击触发。下载/安装不触碰会话、工作区或用户条目数据，不执行远端代码。
+- **一条入口，双处同步**：`client.js:140` `useUpdateStatus` 向宿主拉 `update_check` 状态，并通过 `codrive:update-status` 同步；`:137` `CDV_UPDATE_DOWNLOADING_EVENT` 广播本页下载忙碌状态给其他挂载的更新提醒。`UpdateNotice`（`:211`）在右侧栏/入口页顶部新增绿色「下载更新」，设置页顶部（`:3608`）与更新卡（`:3686`）也新增同一动作。成功时 `updateDownload` 状态含 `ok/message/installed/archivePath/version` 等，两处立即显示已安装待重启与归档路径，隐藏“已是新版”状态下残留的下载按钮；仍保留手动重新检查/查看新版。
+- **下载数据从哪里来**：`lib/update.js:27` `CODELOAD=https://codeload.github.com/Read-More-Books/dsh-codrive/tar.gz/refs`。有 Release 时用对应 tag（`:84`，URL安全编码），回退 main 时用 `heads/main`（`:103`）；检查结果新增 `archiveUrl` 与 `sha256`（当前 Release 未提供资产摘要时为 `null`）。`fetchLatest`/缓存只读公开仓库，不发送本地内容；归档 URL 仅在版本为 `available` 时下发，旧缓存归一化补 `null`，避免把旧版/未知地址误当可下载。
+- **下载与归档校验**（`lib/update-install.js`）：默认下载目录 `defaultUpdateDownloadDir`（`:30`）是 `<DSH_HOME>/downloads/dsh-codrive`（`DSH_HOME` 默认 `~/.dsh`），文件名 `dsh-codrive-<version>.tar.gz`。`downloadBytes`（`:84`）要求初始 URL 是 HTTPS、120 秒超时中止、体积上限 50 MiB；它调用 Node `fetch` 且允许网络层重定向，不额外携带认证头。流式读取超限会立即取消（`readLimitedResponse`:54）；完整归档先验证再写临时文件并 rename 保存。`fetchImpl` 可注入所以测试不访问公网。`parseUpdateTar`（`:185`）只接收 gzip/tar 根目录下普通文件，拒绝绝对路径/`..`/重复文件，跳过其他 tar 类型；`unpackArchive`（`:242`）与解析器限制 160 MiB 解压总量和 5000 文件（`:17`–`:19`）；`manifestFrom`（`:255`）读取根 `package.json`，要求包名 `dsh-codrive`、版本严格等于检查器检测到的新版本；若检查结果提供 `sha256`，摘要不符不落盘安装。
+- **备份替换与安全边界**：`inspectInstallRoot`（`:275`）只对含 `.git` 的源码检出运行 `git status --porcelain --untracked-files=no`；有已追踪文件改动或命令失败时 `safe:false`，下载结束后只保留归档、不改本地文件，UI 明确说明保护原因。干净检出可更新；没有 `.git` 的打包副本直接视为可更新，未追踪笔记不阻止更新。`createUpdateInstaller`（`:307`）生成配置后可重入调用，共用 in-flight Promise，连续点击不重复下载。安装前把将被覆盖的文件备份到 `<downloadsDir>/backups/<version>-<时间>-<随机后缀>/`（随机后缀避免同毫秒重名），逐项写完整内容；任何写入失败则恢复旧文件、删除本次新建的文件，保留原归档并返回失败原因；成功后旧文件备份仍在，其他无关文件不动。成功后不自动重启或热改当前进程，UI 明说需重启 DSH；当前热重载仅用于开发。
+- **宿主 API 与并发**：`index.js:1340` `update_download` 是页面主动调用的 POST 操作，不走会话 rpc/只读旁路门控，沿用 `update_check` 的受控公开状态响应；返回结构为 `update_download` 结果（不直接抛未捕获异步异常），错误统一成可展示中文消息。`apply` 读 `config.updateDownloadDir`、`config.updateInstallRoot`（供测试注入临时目录；生产默认目录/项目根），`index.js:1630` 构造下载器；下载中再次请求共享同一任务，失败后可重试。不要将测试用注入根写进真实设置。
+
+### 当前锚点与验证
+
+- 新增 `lib/update-install.js:424`：`:16`–`:19` 导出限制常量，`:30` 默认下载目录，`:54` 限流读取，`:84` 安全下载，`:185` 归档解析，`:242` 解包，`:255` 清单校验，`:275` 安装根安全检查，`:307` 安装器工厂。
+- `lib/update.js`（254 行）：`:27` `CODELOAD`，`:84` tag归档，`:103` main归档，`:148`–`:149` 公开状态带 `archiveUrl/sha256`（不可用/旧缓存为空），`:162`–`:163` 清除不可下载状态字段。`index.js`（2149 行）：`:49` import update-install，`:1340` `update_download`，`:1627`–`:1640` 读配置、默认目录与构造 runtime。`client.js`（3784 行）：`:137` 下载忙广播事件、`:140`–`:211` 更新 hook 与提醒、`:240` 侧栏按钮 `sidebar-update-download`（`data-testid`）、`:3608` 设置页顶部提醒下载、`:3686` 更新卡下载按钮。
+- `test/update-install.test.mjs` 8 项：tar 安全拒绝、真实下载并验证/安装/备份/保留无关文件、只下载不覆盖、摘要/版本/URL失败不落盘、流式超限立即取消、脏/不确定检出只下载、部分写失败回滚并留归档、并发共享下载+默认根为插件根。`test/update-fixture.mjs` 提供离线归档/可选中途失败/流式响应 fixture。`test/update.test.mjs` 与 `test/host.test.mjs` 覆盖归档 URL/摘要/宿主真实 `update_download` 成功、失败重试、幂等与不越权；`scripts/ui-smoke.mjs:142`–`:159` 用临时安装根与下载目录、`:755`–`:764` 真实点击侧栏下载并断言安装文件、备份、UI 成功/重启状态，输出 `UI smoke OK v0.28.0`。命令 `npm test`、`npm run check`、`DSH_REACT_LIB='D:/TRAE_B~1/Temp/codrive-react-assets' npm run ui-smoke`；当前 **118 项通过 / 0 失败**，check 与真实 UI smoke 通过。
+- 发布后仍按既有惯例：同步版本/文档、提交并推送 main、用 `plugin_manager set_plugin include:codrive` 短暂停用再启用完成宿主/客户端重载并验证。不要为了更新功能污染真实状态；真实下载用测试临时目录或在用户数据路径仅保留最终归档。
+
+## v0.27.0：安静任务台与主会话默认闭环（历史设计记录）
 
 ### 解决什么与不变量
 
@@ -192,7 +212,7 @@
 - **模型失败不阻断**：不可用 / 超时 / 输出异常回退原文且 `needsChoice:false`；不要改成失败就卡住回车。只有后端的计划歧义标记能阻挡发送。
 - **状态读时迁移、写入集中**：改字段先改对应 store / 校验并补测试；不要直接写状态文件或拿真实工作区测试迁移。
 - **缓存友好主提示**：不要将动态简报 / 目标 / 输入审核卡塞进主系统提示；按需工具与实时 UI 已各自负责。
-- **更新只提醒、不自动执行**：远端仅比较版本与提供链接，不下载、不安装、不上报本地状态；设置档位唯一来源在 `lib/update.js:9-18` 与服务端校验。
+- **更新只提醒、不自动执行**：远端仅比较版本与提供链接，不下载、不安装、不上报本地状态；设置档位唯一来源在 `lib/update.js:9-18` 与服务端校验。（0.19.0 当时行为；0.28.0 已由用户主动下载并安装流程扩展，当前边界见顶部。）
 - 输入审核账本是提醒 / 审计，不是业务共识；审核操作不自动写共享简报 human 条目。插件不覆盖宿主权限与工具审批。
 
 ## 5. 修改与验证手册

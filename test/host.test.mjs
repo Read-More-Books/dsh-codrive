@@ -1,10 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, readdirSync } from 'node:fs';
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Readable } from 'node:stream';
 import { apply, inject, name } from '../index.js';
+import { archiveResponse, makeUpdateArchive } from './update-fixture.mjs';
 
 function harness(config = {}) {
   const base = mkdtempSync(join(tmpdir(), 'codrive-host-'));
@@ -711,6 +712,93 @@ test('update_check returns a read-only update notice and force bypasses the in-p
   const forced = await post(route, 'update_check', { force: true });
   assert.equal(forced.json.update.cached, undefined);
   assert.equal(calls, 2);
+});
+
+test('update_download saves and installs an available release, shows the result, and is idempotent', async () => {
+  const h = harness();
+  const downloads = join(h.base, 'update-downloads');
+  const installRoot = join(h.base, 'installed-plugin');
+  mkdirSync(installRoot, { recursive: true });
+  writeFileSync(join(installRoot, 'index.js'), 'old runtime\n');
+  writeFileSync(join(installRoot, 'package.json'), '{"name":"dsh-codrive","version":"0.1.0"}');
+  const archive = makeUpdateArchive({ version: '9.9.9', files: { 'index.js': 'new runtime\n', 'lib/added.txt': 'added\n' } });
+  const archiveUrl = 'https://codeload.github.com/Read-More-Books/dsh-codrive/tar.gz/refs/tags/v9.9.9';
+  let checks = 0;
+  let archives = 0;
+  const host = harness({
+    updateDownloadDir: downloads,
+    updateInstallRoot: installRoot,
+    updateFetch: async (url) => {
+      if (String(url) === archiveUrl) {
+        archives += 1;
+        return archiveResponse(archive);
+      }
+      checks += 1;
+      return { ok: true, status: 200, async json() { return { tag_name: 'v9.9.9', html_url: 'https://github.com/Read-More-Books/dsh-codrive/releases/tag/v9.9.9' }; } };
+    },
+  });
+  const route = host.routes[0];
+  const checked = await post(route, 'update_check', {});
+  assert.equal(checked.status, 200);
+  assert.equal(checked.json.update.archiveUrl, archiveUrl);
+  assert.equal(checked.json.update.download, null);
+  assert.equal(existsSync(downloads), false, 'checking alone never downloads');
+  const downloaded = await post(route, 'update_download', {});
+  assert.equal(downloaded.status, 200);
+  assert.equal(downloaded.json.ok, true);
+  assert.equal(downloaded.json.update.download.ok, true);
+  assert.equal(downloaded.json.update.download.version, '9.9.9');
+  assert.equal(downloaded.json.update.download.installed, true);
+  assert.equal(downloaded.json.update.download.restartRequired, true);
+  assert.equal(readFileSync(join(installRoot, 'index.js'), 'utf8'), 'new runtime\n');
+  assert.equal(readFileSync(join(installRoot, 'lib', 'added.txt'), 'utf8'), 'added\n');
+  assert.equal(readFileSync(join(downloaded.json.update.download.backupDir, 'index.js'), 'utf8'), 'old runtime\n');
+  assert.equal(existsSync(downloaded.json.update.download.archivePath), true);
+  assert.equal(checks, 1, 'download reuses the latest check result');
+  assert.equal(archives, 1);
+  const again = await post(route, 'update_download', {});
+  assert.equal(again.status, 200);
+  assert.equal(again.json.update.download.installed, true);
+  assert.equal(archives, 1, 'an already-installed version is not downloaded again');
+  const reread = await post(route, 'update_check', { force: true });
+  assert.equal(checks, 2);
+  assert.equal(reread.json.update.download.installed, true, 'the installed result stays visible after a manual recheck');
+});
+
+test('update_download reports failures without touching the plugin and can be retried', async () => {
+  const h = harness();
+  const downloads = join(h.base, 'update-downloads');
+  const installRoot = join(h.base, 'installed-plugin');
+  mkdirSync(installRoot, { recursive: true });
+  writeFileSync(join(installRoot, 'index.js'), 'original source\n');
+  const archive = makeUpdateArchive({ version: '9.9.9', files: { 'index.js': 'updated source\n' } });
+  const archiveUrl = 'https://codeload.github.com/Read-More-Books/dsh-codrive/tar.gz/refs/tags/v9.9.9';
+  let archives = 0;
+  let fail = true;
+  const host = harness({
+    updateDownloadDir: downloads,
+    updateInstallRoot: installRoot,
+    updateFetch: async (url) => {
+      if (String(url) === archiveUrl) {
+        archives += 1;
+        return fail ? archiveResponse(Buffer.from('unavailable'), 503) : archiveResponse(archive);
+      }
+      return { ok: true, status: 200, async json() { return { tag_name: 'v9.9.9' }; } };
+    },
+  });
+  const route = host.routes[0];
+  assert.equal((await post(route, 'update_check', {})).status, 200);
+  const failed = await post(route, 'update_download', {});
+  assert.equal(failed.status, 200);
+  assert.equal(failed.json.update.download.ok, false);
+  assert.match(failed.json.update.download.error, /HTTP 503/);
+  assert.equal(readFileSync(join(installRoot, 'index.js'), 'utf8'), 'original source\n');
+  fail = false;
+  const retried = await post(route, 'update_download', {});
+  assert.equal(retried.json.update.download.ok, true);
+  assert.equal(retried.json.update.download.installed, true);
+  assert.equal(readFileSync(join(installRoot, 'index.js'), 'utf8'), 'updated source\n');
+  assert.equal(archives, 2, 'a failed download is not cached as installed');
 });
 
 test('background update check starts automatically and stops on dispose', async () => {
