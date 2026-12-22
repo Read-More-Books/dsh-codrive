@@ -19,6 +19,7 @@ window.__ModuleLoader__.load({
     const LAST_TAB = new Map();
     const TAB_KEY = 'codrive.activeTab.v1';
     const COMPACT_KEY = 'codrive.compact.v1';
+    const ADVANCED_TABS = ['progress', 'design', 'brief', 'inbox'];
     function readTab(sessionId) {
       try { return window.localStorage.getItem(`${TAB_KEY}:${sessionId}`) || LAST_TAB.get(sessionId) || 'flow'; } catch { return LAST_TAB.get(sessionId) || 'flow'; }
     }
@@ -26,7 +27,9 @@ window.__ModuleLoader__.load({
       LAST_TAB.set(sessionId, tab);
       try { window.localStorage.setItem(`${TAB_KEY}:${sessionId}`, tab); } catch { /* storage may be disabled */ }
     }
-    function readStoredFlag(key) { try { return window.localStorage.getItem(key) === '1'; } catch { return false; } }
+    function readStoredFlag(key, fallback = false) {
+      try { const stored = window.localStorage.getItem(key); return stored == null ? fallback : stored === '1'; } catch { return fallback; }
+    }
     const EMPTY_DRAFT = Object.freeze({
       editingGoal: false,
       goalText: '',
@@ -722,6 +725,14 @@ window.__ModuleLoader__.load({
 .cdv-page[data-compact="true"] .cdv-lane{padding:9px 11px;gap:5px;}
 .cdv-page[data-compact="true"] .cdv-lane-output{max-height:114px;}
 .cdv-page[data-compact="true"] .cdv-group .cdv-entry-actions,.cdv-page[data-compact="true"] .cdv-group .cdv-revisions,.cdv-page[data-compact="true"] .cdv-group .cdv-entry-rationale,.cdv-page[data-compact="true"] .cdv-card>.cdv-hint,.cdv-page[data-compact="true"] .cdv-utterances{display:none;}
+.cdv-page[data-compact="true"] .cdv-lane>.cdv-lane-meta{display:none;}
+.cdv-page[data-compact="true"] .cdv-lane:not([data-status="done"])>.cdv-lane-result{display:none;}
+.cdv-page[data-compact="true"] .cdv-lane-head>.cdv-chip-neutral{display:none;}
+.cdv-flow-intro{margin:0;padding:9px 11px;border-radius:10px;background:var(--dsw-alias-bg-layer-2,rgba(128,128,128,.055));color:var(--dsw-alias-label-secondary,#5b6472);font-size:12px;line-height:1.65;}
+.cdv-flow-intro b{color:var(--dsw-alias-label-primary,#1f2328);font-weight:650;}
+.cdv-tab-more{color:var(--dsw-alias-label-tertiary,#8a94a3);}
+.cdv-tab-more[aria-expanded="true"]{color:var(--dsw-alias-label-primary,#1f2328);}
+.cdv-flow-questions{display:flex;flex-direction:column;gap:8px;}
 .cdv-intake textarea{display:block;width:100%;box-sizing:border-box;margin:5px 0 9px;font:inherit;color:var(--dsw-alias-label-primary,#cbd5e1);background:rgba(148,163,184,.10);border:1px solid rgba(148,163,184,.38);border-radius:8px;padding:8px;resize:vertical;}
 .cdv-intake-quotes{margin:8px 0 10px;padding:8px 10px;border:1px dashed rgba(139,92,246,.45);border-radius:8px;background:rgba(139,92,246,.08);}
 .cdv-intake-quotes-title{font-size:11.5px;line-height:1.5;color:var(--dsw-alias-label-secondary,#a5b4fc);margin-bottom:4px;}
@@ -1977,12 +1988,13 @@ window.__ModuleLoader__.load({
       const foldBar = h('div', { className: 'cdv-fold-bar', 'data-testid': 'column-folds', 'aria-label': '逐栏折叠' },
         [['cost', '费用'], ['policy', '决策方式'], ['compose', '请求输入'], ['intake', '解析草案'], ['tasks', '任务协作'], ['utterances', '最近原话']].filter(([key]) => key !== 'intake' || Boolean(intake)).map(([key, label]) => h('button', { key, type: 'button', className: 'cdv-actionbtn cdv-fold-chip', 'data-testid': `fold-${key}`, 'aria-expanded': folds[key] ? 'false' : 'true', onClick: () => toggleFold(key) }, `${folds[key] ? '展开' : '收起'}${label}`)));
       useEffect(() => {
+        if (compact) return undefined;
         let stopped = false;
         const loadCost = () => call(sessionId, 'cost_summary', {}).then((d) => { if (!stopped) setCost(d && d.cost ? d.cost : { available: false, reason: '未返回费用数据' }); }).catch(() => { if (!stopped) setCost({ available: false, reason: '暂时无法读取费用' }); });
         loadCost();
         const timer = setInterval(loadCost, 15000);
         return () => { stopped = true; clearInterval(timer); };
-      }, [sessionId, view.updatedAt]);
+      }, [sessionId, view.updatedAt, compact]);
       const [translations, setTranslations] = useState({});
       const [translatingId, setTranslatingId] = useState('');
       const policy = view.policy || { mode: 'ask' };
@@ -1998,6 +2010,8 @@ window.__ModuleLoader__.load({
       const statuses = view.laneStatuses || {};
       const laneQueue = view.laneQueue || { items: {}, capacities: {}, policy: view.queuePolicy?.lanes };
       const sortedLanes = lanes.slice().sort((a, b) => (Number.isInteger(a.priority) ? a.priority : 5) - (Number.isInteger(b.priority) ? b.priority : 5) || String(a.createdAt || '').localeCompare(String(b.createdAt || '')) || String(a.id).localeCompare(String(b.id), undefined, { numeric: true }));
+      const questionQueueById = Object.fromEntries((view.questionQueue || []).map((row) => [row.id, row]));
+      const openQuestions = (Array.isArray(view.questions) ? view.questions : []).filter((q) => q && q.status === 'open').sort((a, b) => (questionQueueById[a.id]?.rank ?? 999) - (questionQueueById[b.id]?.rank ?? 999));
       const recentUtterances = utterances.slice().reverse().slice(0, 5);
       const text = draft;
       const submitting = busy === 'utterance';
@@ -2325,18 +2339,20 @@ window.__ModuleLoader__.load({
       return h(
         'div',
         { className: 'cdv-flow', 'data-testid': 'codrive-flow' },
-        foldBar,
-        h(
+        compact && h('div', { className: 'cdv-flow-intro', 'data-testid': 'simple-flow-intro' },
+          h('b', null, '直接说你要什么。'), ' 主会话会自己拆解、派活、验收；这里只看进度，以及真正需要你回答的问题。'),
+        !compact && foldBar,
+        !compact && h(
           'div',
           { className: 'cdv-hint', 'data-testid': 'primary-status' },
           isMain
             ? `你是本工作区的唯一主会话：完整原话、活设计总览与跨任务协调只在这里；执行子 Agent 只拿各自切片。`
             : `当前身份：${identity.role === 'worker' ? '执行子会话（只读）' : '只读会话'}${identity.primary ? ` · 主会话 ${excerpt(identity.primary, 28)}` : ''}`,
         ),
-        h('div', { className: 'cdv-card cdv-cost', 'data-testid': 'cost-card', 'data-folded': folds.cost === true ? 'true' : undefined, style: { display: folds.cost ? 'none' : undefined, padding: '8px 11px', fontSize: '12px', lineHeight: 1.65 } },
+        !compact && h('div', { className: 'cdv-card cdv-cost', 'data-testid': 'cost-card', 'data-folded': folds.cost === true ? 'true' : undefined, style: { display: folds.cost ? 'none' : undefined, padding: '8px 11px', fontSize: '12px', lineHeight: 1.65 } },
           budgetLabel(cost) && h('div', null, budgetLabel(cost)),
         ),
-        h(
+        !compact && h(
           'div',
           { className: 'cdv-policy', 'data-mode': policy.mode || 'ask', 'data-testid': 'policy-mode', style: folds.policy ? { display: 'none' } : undefined },
           h('span', { className: 'cdv-policy-dot', 'aria-hidden': true }),
@@ -2355,7 +2371,7 @@ window.__ModuleLoader__.load({
               ? h('button', { type: 'button', className: 'cdv-btn cdv-btn-soft', disabled: savingPolicy || !isMain, onClick: () => setMode('auto', false), 'data-testid': 'policy-auto' }, savingPolicy ? '正在保存…' : '放宽：按推荐自动放行')
               : h('button', { type: 'button', className: 'cdv-btn cdv-btn-soft', disabled: savingPolicy || !isMain, onClick: () => setConfirmPolicy(true), 'data-testid': 'policy-request-auto' }, '放宽放行…'),
         ),
-        confirmPolicy && !auto && isMain && h(
+        !compact && confirmPolicy && !auto && isMain && h(
           'div',
           { className: 'cdv-policy-confirm', role: 'dialog', 'aria-label': '确认放宽决策方式', 'data-testid': 'policy-confirm' },
           h('div', { className: 'cdv-policy-confirm-title' }, '要放宽本工作区的决策方式吗？'),
@@ -2373,11 +2389,11 @@ window.__ModuleLoader__.load({
             { 'aria-label': '输入校订与审核', 'data-testid': 'input-review-list', style: { display: 'flex', flexDirection: 'column', gap: '8px' } },
             attentionReviews.map(renderInputReview),
           ),
-          autoReviews.length > 0 && h('details', { className: 'cdv-input-review-auto-log', 'data-testid': 'input-review-auto-log' },
+          !compact && autoReviews.length > 0 && h('details', { className: 'cdv-input-review-auto-log', 'data-testid': 'input-review-auto-log' },
             h('summary', null, `已自动处理 ${autoReviews.length} 条输入 · 无需你确认（查看留痕）`),
             autoReviews.map(renderInputReview),
           ),
-          h('div', { className: 'cdv-card cdv-dictionary-card', 'data-testid': 'review-dictionary' },
+          !compact && h('div', { className: 'cdv-card cdv-dictionary-card', 'data-testid': 'review-dictionary' },
             h('div', { className: 'cdv-dictionary-title' }, '用户词典 · 模型不应改动的词'),
             h('div', { className: 'cdv-hint' }, '适合放人名、项目名、产品名和自造术语。只影响后续模型预审的纠错建议，不会自动替换你的原话，也不同于共驾台的共识条目。最多 '
               + `${view.userDictionaryMax || 100} 个词，每个不超过 ${view.userDictionaryTermMax || 40} 个字符。`),
@@ -2394,7 +2410,7 @@ window.__ModuleLoader__.load({
             ),
           ),
         ),
-        h(
+        !compact && h(
           'form',
           { className: 'cdv-card cdv-compose', noValidate: true, style: folds.compose ? { display: 'none' } : undefined, onSubmit: (e) => { e.preventDefault(); if (isMain) submit(); } },
           h('label', { className: 'cdv-compose-title', htmlFor: 'cdv-say-input' }, h(Icon, { name: 'send', size: 14 }), '用一句话告诉共驾台'),
@@ -2424,7 +2440,11 @@ window.__ModuleLoader__.load({
             ),
           ),
         ),
-        intake && !folds.intake && h('section', { className: 'cdv-card cdv-intake', 'data-testid': 'intake-preview', 'aria-label': '可编辑请求解析草案' },
+        compact && isMain && openQuestions.length > 0 && h('section', { className: 'cdv-card cdv-flow-questions', 'data-testid': 'flow-question-list', 'aria-label': '等你回答' },
+          h('div', { className: 'cdv-section-title' }, `等你回答（${openQuestions.length}）`),
+          openQuestions.map((q) => h(QuestionCard, { key: `${q.id}-${q.createdAt}`, q, view, busy, mutate, setFlash, queueMeta: questionQueueById[q.id] })),
+        ),
+        !compact && intake && !folds.intake && h('section', { className: 'cdv-card cdv-intake', 'data-testid': 'intake-preview', 'aria-label': '可编辑请求解析草案' },
           h('div', { className: 'cdv-section-title' }, '请求解析草案 · 尚未发送，可修改'),
           h('div', { className: 'cdv-hint' }, intake.analysis),
           ((Array.isArray(intake.corrections) && intake.corrections.length > 0) || (intake.corrected && intake.corrected !== intake.raw)) && h('div', { className: 'cdv-review-diff', 'data-testid': 'intake-corrections', style: { margin: '7px 0' } },
@@ -2458,14 +2478,14 @@ window.__ModuleLoader__.load({
         ),
         h(
           'section',
-          { 'aria-label': '任务协作', style: folds.tasks ? { display: 'none' } : undefined },
-          h('div', { className: 'cdv-section-head' }, h('div', { className: 'cdv-section-title' }, `任务协作（${lanes.length}）`),
-            lanes.length > 0 && h('button', { type: 'button', className: 'cdv-actionbtn', 'data-testid': 'codrive-compact-toggle', 'aria-pressed': compact ? 'true' : 'false', title: '快捷键 Alt+Shift+C；折叠只影响显示，不改变任务与数据', onClick: () => onCompact(!compact) }, compact ? '展开详情' : '收起详情'),
-            h('span', { className: 'cdv-hint' }, lanes.length ? '主会话把需求拆成切片交给独立 Agent；子 Agent 完成只是自报，验收由主会话记录' : '还没有任务。主会话收到你的原话后，会先形成设计版本再拆分任务')),
+          { 'aria-label': compact ? '任务' : '任务协作', style: !compact && folds.tasks ? { display: 'none' } : undefined },
+          h('div', { className: 'cdv-section-head' }, h('div', { className: 'cdv-section-title' }, compact ? `任务（${lanes.length}）` : `任务协作（${lanes.length}）`),
+            h('button', { type: 'button', className: 'cdv-actionbtn', 'data-testid': 'codrive-compact-toggle', 'aria-pressed': compact ? 'true' : 'false', title: '快捷键 Alt+Shift+C；切换简洁任务台与完整记录，不改变任务与数据', onClick: () => onCompact(!compact) }, compact ? '完整详情' : '回到任务台'),
+            !compact && h('span', { className: 'cdv-hint' }, lanes.length ? '主会话把需求拆成切片交给独立 Agent；子 Agent 完成只是自报，验收由主会话记录' : '还没有任务。主会话收到你的原话后，会先形成设计版本再拆分任务')),
           lanes.length === 0
             ? h('div', { className: 'cdv-empty' }, h('div', { className: 'cdv-empty-icon' }, h(Wheel, { size: 22 })), h('div', { className: 'cdv-empty-title' }, '把想法交出来，剩下的有人接着做'), h('div', { className: 'cdv-empty-desc' }, '只输入一两句就行。共驾台会安排 Agent 推进并在关键处回来找你；想看过程就点开任务，不想看就等结果。'))
             : h(React.Fragment, null,
-              laneQueue.policy && h('div', { className: 'cdv-queue-guide', 'data-testid': 'lane-queue-policy' }, h('b', null, laneQueue.policy.title), h('span', null, laneQueue.policy.detail)),
+              !compact && laneQueue.policy && h('div', { className: 'cdv-queue-guide', 'data-testid': 'lane-queue-policy' }, h('b', null, laneQueue.policy.title), h('span', null, laneQueue.policy.detail)),
               h('div', { className: 'cdv-lane-list', 'data-testid': 'lane-list' }, sortedLanes.map((lane) => {
                 const status = lane.status || 'ready';
                 const statusLabel = statuses[status] || status;
@@ -2554,7 +2574,7 @@ window.__ModuleLoader__.load({
                 );
               }))),
         ),
-        recentUtterances.length > 0 && h(
+        !compact && recentUtterances.length > 0 && h(
           'section',
           { 'aria-label': '最近交给共驾台的话', style: folds.utterances ? { display: 'none' } : undefined },
           h('div', { className: 'cdv-section-title' }, '最近说过的（原文）'),
@@ -2818,10 +2838,19 @@ window.__ModuleLoader__.load({
       const updateNotice = useUpdateStatus();
       const [tab, setTab] = useState(() => readTab(sessionId));
       const [attentionFocus, setAttentionFocus] = useState(0);
-      const [compact, setCompactState] = useState(() => readStoredFlag(COMPACT_KEY));
+      const [compact, setCompactState] = useState(() => readStoredFlag(COMPACT_KEY, true));
+      const [showAdvancedTabs, setShowAdvancedTabs] = useState(() => ADVANCED_TABS.includes(readTab(sessionId)));
       const setCompact = (next) => {
         setCompactState(next);
         try { window.localStorage.setItem(COMPACT_KEY, next ? '1' : '0'); } catch { /* storage disabled */ }
+        if (next) {
+          // Returning to the quiet task desk also puts the advanced records
+          // back behind 更多, so the shortcut never leaves a half-compact page.
+          setShowAdvancedTabs(false);
+          setTab('flow');
+          rememberTab(sessionId, 'flow');
+          setFlash(null);
+        }
       };
       const [draft, setDraftState] = useState(() => getDraft(sessionId).sayText || '');
       const tabRefs = { flow: useRef(null), progress: useRef(null), design: useRef(null), brief: useRef(null), inbox: useRef(null) };
@@ -2840,7 +2869,7 @@ window.__ModuleLoader__.load({
           if (event.altKey && event.shiftKey && !event.ctrlKey && !event.metaKey && String(event.key).toLowerCase() === 'c') {
             if (event.target && event.target.closest && event.target.closest('input, textarea, [contenteditable="true"]')) return;
             event.preventDefault();
-            setCompact(!readStoredFlag(COMPACT_KEY));
+            setCompact(!readStoredFlag(COMPACT_KEY, true));
           }
         };
         window.addEventListener('keydown', onKey);
@@ -2861,10 +2890,15 @@ window.__ModuleLoader__.load({
         rememberTab(sessionId, next);
         setFlash(null);
       };
+      const toggleAdvancedTabs = () => {
+        const next = !showAdvancedTabs;
+        setShowAdvancedTabs(next);
+        if (!next && ADVANCED_TABS.includes(tab)) switchTab('flow');
+      };
       const onTabKeyDown = (e) => {
         if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key)) return;
         e.preventDefault();
-        const order = ['flow', 'progress', 'design', 'brief', 'inbox'];
+        const order = showAdvancedTabs ? ['flow', ...ADVANCED_TABS] : ['flow'];
         let index = Math.max(0, order.indexOf(tab));
         if (e.key === 'ArrowRight') index = (index + 1) % order.length;
         if (e.key === 'ArrowLeft') index = (index - 1 + order.length) % order.length;
@@ -2920,8 +2954,8 @@ window.__ModuleLoader__.load({
         const onFocusAttention = (event) => {
           const detail = event && event.detail;
           if (!sessionId || (detail && detail.sessionId && detail.sessionId !== sessionId)) return;
-          if (detail && detail.tab === 'inbox') switchTab('inbox');
-          else if (detail && detail.tab === 'progress') switchTab('progress');
+          if (detail && detail.tab === 'inbox') { setShowAdvancedTabs(true); switchTab('inbox'); }
+          else if (detail && detail.tab === 'progress') { setShowAdvancedTabs(true); switchTab('progress'); }
           else focusInputReviews();
         };
         window.addEventListener('codrive:focus-attention', onFocusAttention);
@@ -2981,7 +3015,7 @@ window.__ModuleLoader__.load({
             'div',
             { className: 'cdv-titles' },
             h('div', { className: 'cdv-title' }, '共驾台'),
-            h('div', { className: 'cdv-sub', title: view ? view.workspace : '' }, view ? `工作区 · ${label}` : '人机共驾 · 共享共识与决策'),
+            h('div', { className: 'cdv-sub', title: view ? view.workspace : '' }, view ? (compact ? '说需求，其余交给主会话 · 只在该你决定时提问' : `工作区 · ${label}`) : '人机共驾 · 共享共识与决策'),
           ),
           view && h('button', { type: 'button', className: 'cdv-head-toggle', 'data-state': 'on', 'data-testid': 'sidebar-quick-toggle', disabled: quickBusy || busy === 'session_paused', onClick: () => toggleSession(true), title: '暂时关闭当前会话的共驾台；不改全局设置，点击即可恢复' }, h(Icon, { name: 'pause', size: 12 }), quickBusy ? '正在暂停…' : '暂时关闭'),
         ),
@@ -2989,16 +3023,19 @@ window.__ModuleLoader__.load({
         h(
           'div',
           { className: 'cdv-tabs', role: 'tablist', 'aria-label': '共驾台视图' },
-          h('button', { ref: tabRefs.flow, id: `${idBase}-tab-flow`, type: 'button', role: 'tab', 'aria-selected': tab === 'flow', 'aria-controls': `${idBase}-tabpanel`, tabIndex: tab === 'flow' ? 0 : -1, className: 'cdv-tab', 'data-active': tab === 'flow' ? 'true' : undefined, 'data-testid': 'tab-flow', onClick: () => switchTab('flow'), onKeyDown: onTabKeyDown }, '协作台', inputReviewCount > 0 && h('span', { className: 'cdv-tab-count', 'data-testid': 'tab-flow-count', 'aria-label': `${inputReviewCount} 条消息需要确认理解，尚未发送` }, inputReviewCount > 99 ? '99+' : inputReviewCount)),
+          h('button', { ref: tabRefs.flow, id: `${idBase}-tab-flow`, type: 'button', role: 'tab', 'aria-selected': tab === 'flow', 'aria-controls': `${idBase}-tabpanel`, tabIndex: tab === 'flow' ? 0 : -1, className: 'cdv-tab', 'data-active': tab === 'flow' ? 'true' : undefined, 'data-testid': 'tab-flow', onClick: () => switchTab('flow'), onKeyDown: onTabKeyDown }, '任务台', inputReviewCount > 0 && h('span', { className: 'cdv-tab-count', 'data-testid': 'tab-flow-count', 'aria-label': `${inputReviewCount} 条消息需要确认理解，尚未发送` }, inputReviewCount > 99 ? '99+' : inputReviewCount)),
+          showAdvancedTabs && h(React.Fragment, null,
           h('button', { ref: tabRefs.progress, id: `${idBase}-tab-progress`, type: 'button', role: 'tab', 'aria-selected': tab === 'progress', 'aria-controls': `${idBase}-tabpanel`, tabIndex: tab === 'progress' ? 0 : -1, className: 'cdv-tab', 'data-active': tab === 'progress' ? 'true' : undefined, 'data-testid': 'tab-progress', onClick: () => switchTab('progress'), onKeyDown: onTabKeyDown }, '任务进度', progressReviewCount > 0 && h('span', { className: 'cdv-tab-count', 'data-testid': 'tab-progress-count', 'aria-label': `${progressReviewCount} 步待用户核对` }, progressReviewCount > 99 ? '99+' : progressReviewCount)),
           h('button', { ref: tabRefs.design, id: `${idBase}-tab-design`, type: 'button', role: 'tab', 'aria-selected': tab === 'design', 'aria-controls': `${idBase}-tabpanel`, tabIndex: tab === 'design' ? 0 : -1, className: 'cdv-tab', 'data-active': tab === 'design' ? 'true' : undefined, 'data-testid': 'tab-design', onClick: () => switchTab('design'), onKeyDown: onTabKeyDown }, '活设计', view && view.design && view.design.currentId ? h('span', { className: 'cdv-hint', style: { marginLeft: '4px' } }, view.design.currentId.replace('spec-', '')) : null),
-          h('button', { ref: tabRefs.brief, id: `${idBase}-tab-brief`, type: 'button', role: 'tab', 'aria-selected': tab === 'brief', 'aria-controls': `${idBase}-tabpanel`, tabIndex: tab === 'brief' ? 0 : -1, className: 'cdv-tab', 'data-active': tab === 'brief' ? 'true' : undefined, onClick: () => switchTab('brief'), onKeyDown: onTabKeyDown }, '共享简报'),
+          h('button', { ref: tabRefs.brief, id: `${idBase}-tab-brief`, type: 'button', role: 'tab', 'aria-selected': tab === 'brief', 'aria-controls': `${idBase}-tabpanel`, tabIndex: tab === 'brief' ? 0 : -1, className: 'cdv-tab', 'data-active': tab === 'brief' ? 'true' : undefined, 'data-testid': 'tab-brief', onClick: () => switchTab('brief'), onKeyDown: onTabKeyDown }, '共享简报'),
           h(
             'button',
-            { ref: tabRefs.inbox, id: `${idBase}-tab-inbox`, type: 'button', role: 'tab', 'aria-selected': tab === 'inbox', 'aria-controls': `${idBase}-tabpanel`, tabIndex: tab === 'inbox' ? 0 : -1, className: 'cdv-tab', 'data-active': tab === 'inbox' ? 'true' : undefined, onClick: () => switchTab('inbox'), onKeyDown: onTabKeyDown },
+            { ref: tabRefs.inbox, id: `${idBase}-tab-inbox`, type: 'button', role: 'tab', 'aria-selected': tab === 'inbox', 'aria-controls': `${idBase}-tabpanel`, tabIndex: tab === 'inbox' ? 0 : -1, className: 'cdv-tab', 'data-active': tab === 'inbox' ? 'true' : undefined, 'data-testid': 'tab-inbox', onClick: () => switchTab('inbox'), onKeyDown: onTabKeyDown },
             '决策收件箱',
             openCount > 0 && h('span', { className: 'cdv-tab-count' }, openCount),
           ),
+        ),
+          h('button', { type: 'button', className: 'cdv-tab cdv-tab-more', 'data-testid': 'tabs-more-toggle', 'aria-expanded': showAdvancedTabs ? 'true' : 'false', title: showAdvancedTabs ? '收起技术记录页签，回到简洁任务台' : '展开进度、活设计、共享简报和决策收件箱', onClick: toggleAdvancedTabs }, showAdvancedTabs ? '收起高级' : '更多', !showAdvancedTabs && progressReviewCount > 0 && h('span', { className: 'cdv-tab-count', 'data-testid': 'tabs-more-count', 'aria-label': `${progressReviewCount} 步待你核对` }, progressReviewCount > 99 ? '99+' : progressReviewCount)),
         ),
         view && isMain && inputReviewCount > 0 && tab !== 'flow' && h('button', {
           type: 'button', className: 'cdv-review-jump', 'data-testid': 'input-review-jump', onClick: focusInputReviews,
@@ -3644,7 +3681,7 @@ window.__ModuleLoader__.load({
                   id: TAB_ID,
                   order: 60,
                   title: () => '共驾台',
-                  description: () => '共享简报 · 决策收件箱',
+                  description: () => '任务台 · 只在该你决定时提问',
                   icon: Wheel,
                 }],
               }));

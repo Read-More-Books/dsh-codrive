@@ -296,7 +296,7 @@ try {
   assert.deepEqual(registration.kinds, ['codrive']);
   assert.deepEqual(registration.tab, {
     id: 'dsh-codrive:codrive', kind: 'codrive', keepMounted: true, priority: 'extension', title: '共驾台',
-    guide: [{ id: 'dsh-codrive:codrive', order: 60, title: '共驾台', description: '共享简报 · 决策收件箱', icon: 'function' }],
+    guide: [{ id: 'dsh-codrive:codrive', order: 60, title: '共驾台', description: '任务台 · 只在该你决定时提问', icon: 'function' }],
   });
   assert.ok(registration.slots.includes('sidebar.right.pane.tab:dsh-codrive:codrive'));
   assert.ok(registration.slots.includes('conversation.input.left:codrive:entry'));
@@ -310,10 +310,30 @@ try {
   const opened = await evaluate(`JSON.stringify(window.__ui.openedCalls)`);
   assert.equal(opened, '[{"sessionId":"sess-ui","kind":"codrive","options":{"revealIfOpened":true}}]', 'shortcut opens the native sidebar tab');
   await evaluate(`window.__ui.showTab('sess-ui')`);
-  await waitFor('native page shows the unique-main collaboration surface', () => evaluate(`!!document.querySelector('.cdv-page [data-testid="codrive-flow"]') && T.text().includes('决策方式：先询问用户') && T.text().includes('用一句话告诉共驾台') && !!document.querySelector('[data-testid="sidebar-quick-toggle"][data-state="on"]') && !!document.querySelector('[data-testid="new-session-advice"]')`));
+  // v0.27 default: an ordinary fresh session opens on a quiet task desk.
+  await waitFor('a fresh session opens on the quiet task desk, not a wall of records', () => evaluate(`(() => {
+    const page = document.querySelector('.cdv-page');
+    const more = document.querySelector('[data-testid="tabs-more-toggle"]');
+    return !!document.querySelector('.cdv-page [data-testid="codrive-flow"]') && page.dataset.compact === 'true'
+      && !!document.querySelector('[data-testid="simple-flow-intro"]')
+      && T.text().includes('直接说你要什么。') && T.text().includes('只在该你决定时提问')
+      && !!document.querySelector('[data-testid="codrive-compact-toggle"]') && document.querySelector('[data-testid="codrive-compact-toggle"]').textContent === '完整详情'
+      && !!more && more.getAttribute('aria-expanded') === 'false' && more.textContent.includes('更多')
+      && !document.querySelector('[data-testid="tab-progress"]') && !document.querySelector('[data-testid="tab-design"]') && !document.querySelector('[data-testid="tab-brief"]') && !document.querySelector('[data-testid="tab-inbox"]')
+      && !document.querySelector('[data-testid="utterance-input"]') && !document.querySelector('[data-testid="policy-mode"]') && !document.querySelector('[data-testid="column-folds"]') && !document.querySelector('[data-testid="review-dictionary"]') && !document.querySelector('[data-testid="input-review-auto-log"]')
+      && !!document.querySelector('[data-testid="sidebar-quick-toggle"][data-state="on"]') && !!document.querySelector('[data-testid="new-session-advice"]');
+  })()`));
   assert.equal(await evaluate(`!!document.querySelector('.cdv-layer,.cdv-panel,[role="dialog"]')`), false, 'no floating modal');
-  assert.match(await evaluate(`T.text()`), /唯一主会话/);
   assert.equal((await apiState()).identity.role, 'main');
+
+  // The detailed surfaces remain available on demand. Open them explicitly
+  // for the existing technical regression suite below; the compact-to-full
+  // preference persists just like a returning user would expect.
+  await evaluate(`document.querySelector('[data-testid="codrive-compact-toggle"]').click()`);
+  await waitFor('完整详情 restores the composer and editing controls on demand', () => evaluate(`document.querySelector('.cdv-page').dataset.compact === 'false' && !!document.querySelector('[data-testid="utterance-input"]') && !!document.querySelector('[data-testid="policy-mode"]') && !!document.querySelector('[data-testid="column-folds"]') && !!document.querySelector('[data-testid="review-dictionary"]')`));
+  await evaluate(`document.querySelector('[data-testid="tabs-more-toggle"]').click()`);
+  await waitFor('更多 expands the advanced records tabs', () => evaluate(`document.querySelector('[data-testid="tabs-more-toggle"]').getAttribute('aria-expanded') === 'true' && ['progress','design','brief','inbox'].every((id) => !!document.querySelector('[data-testid="tab-'+id+'"]'))`));
+  await evaluate(`T.click('任务台', T.panel())`);
 
   // Native composer ⇄ collaboration page draft sync: edits in the real DSH
   // input appear here, edits here flow back through InputActions.setDraft.
@@ -401,7 +421,7 @@ try {
   assert.ok(firstChild.prompt.includes('改蓝') && firstChild.prompt.includes('#2563eb'), 'worker gets its scoped brief');
   assert.equal(firstChild.prompt.includes('998'), false, 'worker does not receive unrelated raw budget or full history');
   assert.ok(firstChild.prompt.includes('逐项验收条件') && firstChild.prompt.includes('[color]') && firstChild.prompt.includes('验收不依赖缓存的旧截图'), 'worker receives the stable item ids and criteria');
-  await evaluate(`T.click('协作台', T.panel())`);
+  await evaluate(`T.click('任务台', T.panel())`);
   await waitFor('collab card shows scoped worker, P2, binding and explanation', () => evaluate(`(() => { const l = document.querySelector('[data-testid="lane-l-1"]'); const w = document.querySelector('[data-testid="lane-why-l-1"]'); return !!l && l.dataset.status === 'running' && l.textContent.includes('设置页按钮改蓝') && l.textContent.includes('P2') && l.textContent.includes('spec-v1') && l.textContent.includes('r-1') && !!w && w.dataset.code === 'running'; })()`));
 
   // Worker can write its own bounded handoff; it cannot self-accept.
@@ -421,6 +441,11 @@ try {
   await waitFor('Alt+Shift+C folds detailed task evidence without touching data', async () => (await apiState()).lanes[0].verificationStatus === 'pending' && evaluate(`document.querySelector('.cdv-page').dataset.compact === 'true' && !!document.querySelector('[data-testid="lane-checkpoint-l-1"]') && getComputedStyle(document.querySelector('[data-testid="lane-checkpoint-l-1"]')).display === 'none'`));
   await evaluate(`document.querySelector('[data-testid="codrive-compact-toggle"]').click()`);
   await waitFor('compact toggle expands all details again', () => evaluate(`document.querySelector('.cdv-page').dataset.compact === 'false' && getComputedStyle(document.querySelector('[data-testid="lane-checkpoint-l-1"]')).display !== 'none'`));
+  // Alt+Shift+C now returns all the way to the quiet desk, including the
+  // advanced tabs. The compatibility suite below uses technical pages, so it
+  // reopens them explicitly after turning 完整详情 back on.
+  await evaluate(`document.querySelector('[data-testid="tabs-more-toggle"]').click()`);
+  await waitFor('returning to full details lets the advanced tabs be reopened on demand', () => evaluate(`document.querySelector('[data-testid="tabs-more-toggle"]').getAttribute('aria-expanded') === 'true' && !!document.querySelector('[data-testid="tab-brief"]') && !!document.querySelector('[data-testid="tab-progress"]')`));
   assert.ok(await evaluate(`!!document.querySelector('[data-testid="translate-l-1"]')`), 'on-demand translate control keeps original output and is not automatic');
   const realFetchForTranslate = globalThis.fetch;
   globalThis.fetch = async (url, options) => String(url).includes('translate.googleapis.com') ? new Response(JSON.stringify([[['机器翻译：实现完成，主按钮已改蓝。', '实现完成']], null, 'en']), { status: 200, headers: { 'content-type': 'application/json' } }) : realFetchForTranslate(url, options);
@@ -513,7 +538,7 @@ try {
         && !!shelf && shelf.textContent.includes(${JSON.stringify(draftDecision)}) && !shelf.textContent.includes(${JSON.stringify(draftNote)});
     })()`);
   });
-  await evaluate(`T.click('协作台', T.panel())`);
+  await evaluate(`T.click('任务台', T.panel())`);
   await waitFor('collaboration composer returns for subsequent raw corrections', () => evaluate(`!!document.querySelector('[data-testid="utterance-input"]')`));
   await evaluate(`T.click('共享简报', T.panel())`);
   await waitFor('draft shelf returns closed after remount while confirmed work stays in the main brief', () => evaluate(`(() => {
@@ -523,7 +548,7 @@ try {
       && !document.querySelector('.cdv-group[data-kind="decision"]').textContent.includes(${JSON.stringify(draftDecision)})
       && !!adopted && adopted.textContent.includes(${JSON.stringify(draftNote)});
   })()`));
-  await evaluate(`T.click('协作台', T.panel())`);
+  await evaluate(`T.click('任务台', T.panel())`);
   await waitFor('collaboration composer returns for subsequent raw corrections', () => evaluate(`!!document.querySelector('[data-testid="utterance-input"]')`));
 
   // A correction is kept as new raw words; main revises design as a new
@@ -626,7 +651,7 @@ try {
   const siblingState = await apiStateFor('sess-worker');
   if (siblingState.identity.role === 'main') throw new Error(`sibling unexpectedly got main identity; primary=${JSON.stringify(siblingState.primary || siblingState.identity.primary)}`);
   await waitFor('other top-level session is visibly read-only', () => evaluate(`!!document.querySelector('[data-testid="primary-readonly"]') && !!document.querySelector('[data-testid="claim-primary"]')`));
-  await evaluate(`T.click('协作台', T.panel())`);
+  await evaluate(`T.click('任务台', T.panel())`);
   await waitFor('read-only session cannot submit a request', () => evaluate(`!!document.querySelector('[data-testid="utterance-input"]') && document.querySelector('[data-testid="utterance-input"]').disabled`));
   assert.match(await evaluate(`document.querySelector('[data-testid="primary-readonly"]').textContent`), /已有唯一主会话/);
   assert.equal((await apiState()).identity.role, 'main', 'apiState still asks as original main sess-ui');
@@ -690,7 +715,7 @@ try {
   await waitFor('pending questions reopen with their answer controls intact', () => evaluate(`!!document.querySelector('.cdv-qcard') && document.querySelector('.cdv-qcard').textContent.includes('折叠验证：待决问题') && document.querySelector('[data-testid="inbox-section-closed"]').childElementCount>0`));
   await evaluate(`document.querySelector('[data-testid="inbox-fold-closed"]').click()`);
   await waitFor('finished questions fold without hiding the pending card', () => evaluate(`document.querySelector('[data-testid="inbox-section-closed"]').childElementCount===0 && document.querySelector('.cdv-qcard').textContent.includes('折叠验证：待决问题')`));
-  await evaluate(`T.click('协作台', T.panel())`);
+  await evaluate(`T.click('任务台', T.panel())`);
   await waitFor('collaboration columns remain independently foldable as before', () => evaluate(`!!document.querySelector('[data-testid="column-folds"]') && ['policy','compose','tasks','utterances'].every((id)=>!!document.querySelector('[data-testid="fold-'+id+'"]'))`));
   await evaluate(`document.querySelector('[data-testid="fold-policy"]').click()`);
   await waitFor('folding collaboration policy leaves task cards visible', () => evaluate(`document.querySelector('[data-testid="policy-mode"]').style.display==='none' && !!document.querySelector('[data-testid="lane-l-1"]')`));
@@ -975,7 +1000,7 @@ try {
     assert.equal((await submittedTexts()).filter((text) => text === v23CorrectedLow).length, 1);
   }
   // Return focus to Flow to see the growing auto-audit list; no choice was needed.
-  await evaluate(`window.dispatchEvent(new Event('focus')); T.click('协作台', T.panel())`);
+  await evaluate(`window.dispatchEvent(new Event('focus')); T.click('任务台', T.panel())`);
   await waitFor('v0.23 auto log counts only actual corrections, not clean protected text', async () => evaluate(`(() => {
     const log = document.querySelector('[data-testid="input-review-auto-log"]');
     const entry = document.querySelector('[data-testid="codrive-entry"]');
@@ -1017,7 +1042,7 @@ try {
     assert.equal((await submittedTexts()).filter((text) => text.includes('小马尾巴')).length, 0);
     assert.ok(modelSystems.at(-1).includes('Ponytail'), 'protected term reached the review model as context');
   }
-  await evaluate(`window.dispatchEvent(new Event('focus')); T.click('协作台', T.panel())`);
+  await evaluate(`window.dispatchEvent(new Event('focus')); T.click('任务台', T.panel())`);
   await waitFor('v0.23 clean dictionary-protected input does not inflate the visible auto-audit list', async () => evaluate(`(() => {
     const log = document.querySelector('[data-testid="input-review-auto-log"]');
     const entry = document.querySelector('[data-testid="codrive-entry"]');
@@ -1350,7 +1375,66 @@ try {
       })();
   })()`));
 
-  console.log(`UI smoke OK v0.26.0: task acceptance criteria keep stable ids and requirement bindings in worker and main context; checks carry item-specific evidence, reviewer, time, baseline version and fingerprint; a design change invalidates only affected evidence with reason and preserves old evidence, independent criteria keep their old evidence, and re-verifying one item cannot revive or overwrite unaffected results. superseded decisions, old versions, retired requirements, resolved questions, recent activity and unconfirmed drafts start folded but stay expandable; the server attention projection supplies the same live actionable counts to the sidebar and entry, with zero for read-only siblings; stale real edits are rejected and refreshed, while send/pause/review flow actions are not blocked by concurrent writes; rapid duplicate clicks make one RPC and one native submission. v0.23.2: unconfirmed automatic and agent drafts stay in a default-closed shelf and move live when confirmed; repeated ordinary messages no longer accumulate task-note drafts; ordinary typo and low-confidence wording fixes are auto-adopted and submitted with one native Enter, with system (not human) sign-off and a quiet audit log; the busy hint waits about a second and disappears on native take-over or edit; dictionary protection preserves the original fragment; only a concrete plan-changing ambiguity stops submission behind a high-contrast alert with explicit interpretations; choosing sends once with human sign-off; slow-review and edited-draft paths withdraw late results without duplicate sends or overwrites. Task progress keeps human-only verify/reopen, evidence/blockers and live attention routing; cancelling a finished checklist archives its steps without stale pending labels or a badge; failed refresh/entry retry remains actionable; startup and restored inactive sidebars read immediately and auto-retry with visible reconnect status, retaining the last view and clearing without a click once service returns; plus update reminder on both sidebar and settings, shared forced-check refresh, persisted auto-check interval choices and live reschedule; stable adaptive polling and persisted active tab; composer + sidebar quick pause/resume; fresh-session guidance; consistent policy colours; native settings with bounded persisted recent-activity count; on-demand clearly labelled machine translation preserving original; keyboard/toggle folding without data loss; real folder detection plus reversible override warning; semantic colour hierarchy; native-composer draft sync; native right-sidebar page; unique-main identity and explicit takeover; read-only sibling UI; untruncated raw words only to main; living design versions/tombstones/restore; scoped worker; checkpoint; quiet self-report vs main-verified acceptance; persistent revocable policy; cross-workspace isolation.`);
+
+  // v0.27 usability acceptance: one quiet task desk, with a real question
+  // answerable in place. Opening the technical surfaces earlier in this test
+  // deliberately leaves them open; 「回到任务台」 must close both the detail
+  // body and the advanced tab strip, not leave a half-compact page.
+  await evaluate(`document.querySelector('[data-testid="tab-flow"]').click()`);
+  await evaluate(`document.querySelector('[data-testid="codrive-compact-toggle"]').click()`);
+  await waitFor('回到任务台 collapses advanced tabs and detailed task records together', () => evaluate(`(() => {
+    const page = document.querySelector('.cdv-page');
+    const more = document.querySelector('[data-testid="tabs-more-toggle"]');
+    const acceptance = document.querySelector('[data-testid="lane-acceptance-l-1"]');
+    return page.dataset.compact === 'true' && more.getAttribute('aria-expanded') === 'false'
+      && !document.querySelector('[data-testid="tab-progress"]') && !document.querySelector('[data-testid="tab-design"]')
+      && !document.querySelector('[data-testid="utterance-input"]') && !document.querySelector('[data-testid="cost-card"]')
+      && !!acceptance && getComputedStyle(acceptance).display === 'none'
+      && !document.querySelector('[data-testid="policy-mode"]')
+      && !!document.querySelector('[data-testid="lane-l-1"]')
+      && document.querySelector('[data-testid="simple-flow-intro"]').textContent.includes('主会话会自己拆解、派活、验收');
+  })()`));
+
+  const deskQuestion = '任务台验收：这次先交付哪一版？';
+  out = await tool('codrive_ask', { action: 'ask', question: deskQuestion, options: ['先交付蓝色版', '先交付绿色版'], risk: 'low', reversible: true }, 'sess-ui');
+  assert.match(out, /已提交决策请求/);
+  const deskQ = (await apiState()).questions.find((q) => q.question === deskQuestion);
+  assert.ok(deskQ && deskQ.status === 'open', 'a low-risk reversible question reaches the compact desk without auto-answering');
+  await evaluate(`window.dispatchEvent(new Event('focus'))`);
+  await waitFor('an open question appears directly on the default task desk with working controls', () => evaluate(`(() => {
+    const host = document.querySelector('[data-testid="flow-question-list"]');
+    const card = host && [...host.querySelectorAll('.cdv-qcard')].find((c) => c.textContent.includes(${JSON.stringify(deskQuestion)}));
+    return document.querySelector('.cdv-page').dataset.compact === 'true' && !!host && !!card
+      && card.textContent.includes('低风险') && card.textContent.includes('可逆')
+      && card.querySelectorAll('input[type="radio"]').length === 2
+      && !!card.querySelector('textarea') && [...card.querySelectorAll('button')].some((b) => b.textContent.includes('发送答复'));
+  })()`));
+  await evaluate(`(() => {
+    const card = [...document.querySelectorAll('[data-testid="flow-question-list"] .cdv-qcard')].find((c) => c.textContent.includes(${JSON.stringify(deskQuestion)}));
+    if (!card) throw new Error('desk question card missing');
+    const comment = card.querySelector('textarea');
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(comment, '就按这个优先交付');
+    comment.dispatchEvent(new Event('input', { bubbles: true }));
+    card.querySelector('input[type="radio"]').click();
+  })()`);
+  await waitFor('selecting an option enables direct send and preserves the human comment', () => evaluate(`(() => {
+    const card = [...document.querySelectorAll('[data-testid="flow-question-list"] .cdv-qcard')].find((c) => c.textContent.includes(${JSON.stringify(deskQuestion)}));
+    const send = card && [...card.querySelectorAll('button')].find((b) => b.textContent.includes('发送答复'));
+    return !!card && card.querySelector('textarea').value === '就按这个优先交付'
+      && card.querySelector('input[type="radio"]').checked && !!send && !send.disabled;
+  })()`));
+  await evaluate(`(() => { const card = [...document.querySelectorAll('[data-testid="flow-question-list"] .cdv-qcard')].find((c) => c.textContent.includes(${JSON.stringify(deskQuestion)})); const send = card && [...card.querySelectorAll('button')].find((b) => b.textContent.includes('发送答复')); if (!send || send.disabled) throw new Error('desk question send button unavailable'); send.click(); })()`);
+  const deskDecisionText = deskQuestion + ' → 先交付蓝色版';
+  await waitFor('answering directly on the task desk writes a human decision and removes the open card', async () => {
+    const s = await apiState();
+    const q = s.questions.find((item) => item.id === deskQ.id);
+    const decision = s.entries.find((entry) => entry.sourceQuestionId === q?.id);
+    return q?.status === 'answered' && q.answer?.optionId === 'a' && q.answer?.comment === '就按这个优先交付'
+      && decision?.kind === 'decision' && decision?.by?.role === 'human' && decision?.text === deskDecisionText
+      && await evaluate(`!([...document.querySelectorAll('[data-testid="flow-question-list"] .cdv-qcard')].some((c) => c.textContent.includes(${JSON.stringify(deskQuestion)})))`);
+  });
+
+  console.log(`UI smoke OK v0.27.0: task acceptance criteria keep stable ids and requirement bindings in worker and main context; checks carry item-specific evidence, reviewer, time, baseline version and fingerprint; a design change invalidates only affected evidence with reason and preserves old evidence, independent criteria keep their old evidence, and re-verifying one item cannot revive or overwrite unaffected results. superseded decisions, old versions, retired requirements, resolved questions, recent activity and unconfirmed drafts start folded but stay expandable; the server attention projection supplies the same live actionable counts to the sidebar and entry, with zero for read-only siblings; stale real edits are rejected and refreshed, while send/pause/review flow actions are not blocked by concurrent writes; rapid duplicate clicks make one RPC and one native submission. v0.23.2: unconfirmed automatic and agent drafts stay in a default-closed shelf and move live when confirmed; repeated ordinary messages no longer accumulate task-note drafts; ordinary typo and low-confidence wording fixes are auto-adopted and submitted with one native Enter, with system (not human) sign-off and a quiet audit log; the busy hint waits about a second and disappears on native take-over or edit; dictionary protection preserves the original fragment; only a concrete plan-changing ambiguity stops submission behind a high-contrast alert with explicit interpretations; choosing sends once with human sign-off; slow-review and edited-draft paths withdraw late results without duplicate sends or overwrites. Task progress keeps human-only verify/reopen, evidence/blockers and live attention routing; cancelling a finished checklist archives its steps without stale pending labels or a badge; failed refresh/entry retry remains actionable; startup and restored inactive sidebars read immediately and auto-retry with visible reconnect status, retaining the last view and clearing without a click once service returns; plus update reminder on both sidebar and settings, shared forced-check refresh, persisted auto-check interval choices and live reschedule; stable adaptive polling and persisted active tab; composer + sidebar quick pause/resume; fresh-session guidance; consistent policy colours; native settings with bounded persisted recent-activity count; on-demand clearly labelled machine translation preserving original; keyboard/toggle folding without data loss; real folder detection plus reversible override warning; semantic colour hierarchy; native-composer draft sync; native right-sidebar page; unique-main identity and explicit takeover; read-only sibling UI; untruncated raw words only to main; living design versions/tombstones/restore; scoped worker; checkpoint; quiet self-report vs main-verified acceptance; persistent revocable policy; cross-workspace isolation.`);
   console.log(`Final fixture v${st.version}: raw words=${(await apiState()).journal.rawCount}, design versions=${st.design.versions.length}, lanes=${st.lanes.length}, policy=${st.policy.mode}; ${prompts.length} prompts queued to main only.`);
 } catch (error) {
   console.error('UI smoke FAILED:', error.stack || error);

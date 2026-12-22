@@ -1,6 +1,6 @@
-# dsh-codrive 修改地图（v0.26.0）
+# dsh-codrive 修改地图（v0.27.0）
 
-> 基线：2026-12-20，`package.json` 0.26.0，Node v26.15.0。第一节和下面 `v0.26.0：启动即自动读取，断线自动重连` 的行号是当前源码的 1-based 实测锚点；v0.25 及更早的正文是当时的设计/修改记录，新增代码会让旧行号漂移，改动后重新 grep 符号。当前行为以本段、源码和测试为准。分隔线以下是 0.22.2 及更早的历史地图，只用于追溯；其中「低置信度先拦住」「中等歧义也签收」等策略已被 0.23.0 取代。
+> 基线：2026-12-22，`package.json` 0.27.0，Node v26.15.0。第一节和下面 `v0.27.0：安静任务台与主会话默认闭环` 的行号是当前源码的 1-based 实测锚点；v0.26 及更早的正文是当时的设计/修改记录，新增代码会让旧行号漂移，改动后重新 grep 符号。当前行为以本段、源码和测试为准。分隔线以下是 0.22.2 及更早的历史地图，只用于追溯；其中「低置信度先拦住」「中等歧义也签收」等策略已被 0.23.0 取代。
 
 ## 1. 一分钟定位
 
@@ -9,6 +9,8 @@
 | 协作工具 / RPC / 提示注入 / 派发逻辑 / 更新检查调度接线 | `index.js`（宿主 + 编排） |
 | 输入模型提示、词典与引用保护、结果校验、自动采用与输入审核账本 | `lib/input-review.js` |
 | 原生回车预审、拦不拦、自动提交、红警示、审核卡与侧栏刷新 | `client.js` |
+| 默认安静任务台、完整详情/更多按需展开、快捷键与高级输入可见性 | `client.js` 的 `COMPACT_KEY`（`:21`）、`CodrivePage` 的 `compact`/`showAdvancedTabs`（`:2841`）、`Alt+Shift+C`（`:2872`）、`FlowTab` 紧凑内容与 `codrive-compact-toggle`（`:2342` 起）、页签「更多」（`:3038`） |
+| 主会话默认自行闭环、不把内部实现交给用户确认 | `lib/coordinator.js` 的 `policyText`（`:16`）与 `mainRoutingPrompt`（`:88`，默认闭环段 `:107`）、`test/orchestration.test.mjs` v0.27 回归 |
 | 启动立即读取、后台心跳、失败退避自动重连、入口独立连接 | `client.js` 的 `useCodriveData`、`CodrivePage` 错误横幅、`EntryButton` 错误入口；`scripts/ui-smoke.mjs` v0.26 回归 |
 | 原话解析、引用提取、目标/约束/任务草案 | `lib/intake.js` |
 | 用户词典与其他偏好 | `lib/prefs.js`（消费在 `lib/input-review.js` 与 `index.js`） |
@@ -27,7 +29,7 @@
 | 按需翻译、版本检查 | `lib/translate.js`、`lib/update.js` |
 | 测试与真实 UI 回归 | `test/*.test.mjs`、`scripts/ui-smoke.mjs` |
 
-行数（`wc -l` 实测）：`index.js` 2086、`client.js` 3684、`lib/core.js` 1888、`lib/acceptance.js` 246、`lib/attention.js` 47、`lib/progress.js` 359、`lib/journal.js` 338、`lib/coordinator.js` 191、`lib/queue.js` 148、`lib/update.js` 236、`lib/intake.js` 282、`lib/input-review.js` 613、`lib/prefs.js` 105、`lib/translate.js` 46、`scripts/ui-smoke.mjs` 1367；`test/acceptance.test.mjs` 145、`test/progress.test.mjs` 178、`test/input-review.test.mjs` 293、`test/host.test.mjs` 1381、`test/core.test.mjs` 765、`test/attention.test.mjs` 40、`test/orchestration.test.mjs` 537。文件大小变化后同步本段。
+行数（`wc -l` 实测）：`index.js` 2086、`client.js` 3721、`lib/core.js` 1888、`lib/acceptance.js` 246、`lib/attention.js` 47、`lib/progress.js` 359、`lib/journal.js` 338、`lib/coordinator.js` 191、`lib/queue.js` 148、`lib/update.js` 236、`lib/intake.js` 282、`lib/input-review.js` 613、`lib/prefs.js` 105、`lib/translate.js` 46、`scripts/ui-smoke.mjs` 1451；`test/acceptance.test.mjs` 145、`test/progress.test.mjs` 178、`test/input-review.test.mjs` 293、`test/host.test.mjs` 1381、`test/core.test.mjs` 765、`test/attention.test.mjs` 40、`test/orchestration.test.mjs` 552。文件大小变化后同步本段。
 
 ## 2. 运行形态与数据流
 
@@ -39,7 +41,23 @@
 - 数据在 `<DSH_HOME>/state/codrive/workspaces`（`defaultStateRoot`，`lib/core.js:389`）：`<hash>.json` 状态、`collab-journal/<hash>.jsonl` 账本、`settings.json` 全局设置、`input-reviews/<hash>.json` 输入审核账本。写操作只走对应 store / reviews / prefs，不直接改真实文件。
 - 纯客户端改动刷新页面；宿主改动需重载插件宿主进程或重启 DSH Desktop。测试和诊断不写真实用户状态，UI smoke 使用临时 stateDir。
 
-## v0.26.0：启动即自动读取，断线自动重连（当前修改先读这一节）
+## v0.27.0：安静任务台与主会话默认闭环（当前修改先读这一节）
+
+### 解决什么与不变量
+
+- 用户 m09731 对照 dsh-orchestrator 觉得共驾台还不够顺手；2026-12-22 对精简方向说“按你建议改”。因此不是继续加按钮，而是把默认视图收成安静任务台，同时保留全部记录、权限、实时更新与确认边界。
+- **新会话默认紧凑**：`client.js:2841` 的 `compact` 从 `readStoredFlag(COMPACT_KEY, true)` 取值，`COMPACT_KEY` 为 `codrive.compact.v1`。未存偏好的会话 `data-compact="true"`；若用户明确存过完整视图，则保留其选择。`完整详情`/`回到任务台` 按钮和 `Alt+Shift+C` 都走 `setCompact`；回到紧凑时收起高级页签、切回 `flow` 并保留旧偏好，不用清理数据。
+- **高级记录要能一步到达**：`client.js:2842` `showAdvancedTabs` 默认只在当前记忆页签属于 `ADVANCED_TABS` 时为真；完整视图默认只有「协作台」，点 `tabs-more-toggle`（`:3038`）才出现任务进度、活设计、共享简报、决策收件箱。`focus-attention` 需要 inbox/progress 时自动打开高级页签；`Alt+Shift+C`（`:2872`）回任务台并收起高级页签，`Alt+Shift+C` 再切回完整视图。旧 tab 记忆和折叠状态保留。
+- **紧凑界面什么留下**：`FlowTab`（约 `:2342`）保留结论/任务卡、任务卡标题与状态、任务结果，隐藏费用、确认策略、旧请求草案、自动处理簿、词典、逐项验收细节、内部任务说明与更新轨迹。`openQuestions` 在紧凑任务台以 `flow-question-list` 直接渲染，复用真实 `QuestionCard`；用户可填选推荐项/自填、可选附言并提交；提交走既有 `answer` RPC，成功后按服务端结果更新并让已回答项立即消失。未知选项、空选仍由既有校验兜底。未决问题在 `attention` 投影中仍按原规则显示，不需要新增 API。
+- **用户输入的入口**：紧凑模式下原 `cdv-entry-group` 的三条高级入口不再渲染；保留原生输入 EntryButton 与必要状态。默认发送规则不变：错别字自动采用，只对会改变计划的歧义拦截，不新加确认。
+- **主会话默认闭环**：`lib/coordinator.js:16` `policyText` 把“先询问”收窄为偏好或交付方向确无法推导及真实范围/预算/权限/外部阻塞；`lib/coordinator.js:88` `mainRoutingPrompt` 第 4 条是调用 `codrive_ask` 的门槛（只有真实方向/范围/成本歧义且无法合理默认），第 5 条（`:107`）明确默认自己闭环、不把活设计/简报/确认表/验收清单交给用户维护，具体实现由子 Agent 决策，只在方向或外部阻塞无法推导时打扰。只改默认路由提示，不改权限、自动放行、工具 schema、数据模型或 `renderMainContext` 缓存策略。
+
+### 当前锚点与验证
+
+- 真实 UI 回归在 `scripts/ui-smoke.mjs` 的 v0.27 段落：初始紧凑、隐藏高级页签、展开「完整详情」与「更多」、返回紧凑、Alt+Shift+C 收起、紧凑问题直接提交并即时移出未决。命令 `DSH_REACT_LIB='D:/TRAE_B~1/Temp/codrive-react-assets' npm run ui-smoke`，输出 `UI smoke OK v0.27.0`。
+- `npm test` **108 项通过 / 0 失败**（含新增的 `mainRoutingPrompt` 默认闭环断言），`npm run check` 通过。文档和版本同步到 0.27.0；无新增服务端 API 或状态数据。
+
+## v0.26.0：启动即自动读取，断线自动重连（历史锚点）
 
 ### 要解决的问题与不变量
 

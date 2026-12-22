@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Readable } from 'node:stream';
 import { apply } from '../index.js';
+import { mainRoutingPrompt } from '../lib/coordinator.js';
 
 function harness(options = {}) {
   const base = mkdtempSync(join(tmpdir(), 'codrive-orch-'));
@@ -534,4 +535,17 @@ test('u-3: internal routing uses the live Agent inbox immediately, never a delay
   assert.equal(answerEntry.message.source.kind, 'codrive-coordination');
   assert.match(answerEntry.message.content[0].text, /用户已答复|自动放行/);
   assert.equal(h.deliveries.length, 0);
+});
+
+test('v0.27 main routing prompt defaults to self closure and protects user attention', () => {
+  const prompt = mainRoutingPrompt(
+    { id: 'u-1', text: '按你建议改' },
+    { path: 'D:/work/demo' },
+    { currentSpecId: 'spec-1' },
+    { lanes: [] },
+  );
+  assert.match(prompt, /默认由你自行闭环/);
+  assert.match(prompt, /不要把活设计、简报、确认表或验收清单交给用户维护/);
+  assert.match(prompt, /具体内部实现由子 Agent 决策/);
+  assert.match(prompt, /只有用户方向\/外部阻塞确实无法推导才打扰/);
 });
