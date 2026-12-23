@@ -1,6 +1,28 @@
-# dsh-codrive 修改地图（v0.32.0）
+# dsh-codrive 修改地图（v0.33.0）
 
-> 基线：2026-12-23，`package.json` 0.32.0，Node v26.15.0。先读下面 v0.32.0；v0.31.0 及更早的行号与测试数字是当时记录，后续改动会漂移，改前用 `grep -n` 重查。当前行为以本段和 v0.32.0 为准；**v0.31.0 的自动取消／中止主会话路径已撤回，不能按旧地图恢复。**旧「发送前预审拦截、自动校订、选项签收」整条路径也早已退出 Enter 流程，旧数据只留追溯。
+> 基线：2026-12-23，`package.json` 0.33.0，Node v26.15.0。先读本文件顶部 v0.33.0；v0.31.0 及更早的行号与测试数字是当时记录，后续改动会漂移，改前用 `grep -n` 重查。当前行为以本文件顶部「v0.33.0」为准；**v0.31.0 的自动取消／中止主会话路径已撤回，不能按旧地图恢复。**旧「发送前预审拦截、自动校订、选项签收」整条路径也早已退出 Enter 流程，旧数据只留追溯。
+
+## v0.33.0：连续发送防重入、复审故障收尾与箭头同排
+
+### l-6：后台原话复审可靠收尾与恢复
+
+- **不要退回「只有成功/冲突才落盘」的写法。** `lib/continuity.js:23` `reviewFailure(error,{code,message})` 将抛错映射为不询问用户的失败结果：`AbortError`／`TimeoutError`、`MODEL_ABORTED`／`MODEL_TIMEOUT`（或显式 `interrupted:true`）为 `interrupted`，其余为 `unavailable`，附 `summary`、非空 `error` 原因与 `errorCode`。`lib/input-review.js:408` 一带在保留已有编码错误时，也把非编码的底层流异常消息（≤240 字）留给记录，别又统一压成看不出原因的通用文案。
+- **一条记录只写一次终态。** `lib/continuity.js:199` `finishReview(ws,id,review)` 先查记录，只有 `item.status === 'reviewing'` 才允许写入；任何已经是 `passed / conflict / unavailable / interrupted` 或其他既有终态的行原样返回，不改 `reviewedAt`、原因、原话，也不清空旧状态。失败态保存状态、时间、`summary / error / errorCode`；成功态要求 `needsChoice && ambiguity.planImpact` 才为冲突，其余 `passed`。`beginReview` 对同 `messageId` 返回 `duplicate:true`，接线不得把它当新任务重试。
+- **宿主代际不是版本号，更不是 TTL 定时重试。** `lib/continuity.js:119` 每次 `createContinuity` 生成新的 UUID `hostGeneration`；`:173` `beginReview(...,{ownerSessionId})` 把代际与发起会话写入新行。`:149` `recoverReviews()` 只在启动时（`:371` `const recoveredAtStartup = recoverReviews()`，在任何新复审之前同步执行）扫描已存在的 `post-reviews/*.json`，仅挑 `status === 'reviewing' && hostGeneration !== hostGeneration` 的遗留行，写 `status:'interrupted'`、`reviewedAt`、`errorCode:'HOST_GENERATION_CHANGED'`、`interruptedBy:'startup-recovery'`、统一未完成摘要。没有代际字段的旧 `reviewing` 视为上一代；已有终态包括旧 `unavailable` 无 `reviewedAt` 都不改；同代 `reviewing` 绝不能被收掉。恢复只做原子账本写，不调用 LLM、不重放原话或产生计费；目录不存在就返回，不能因只读查看创建它。`beginReview` 发现旧代同 id 的 `reviewing` 时同样只终结为 `interrupted`、返回 `{duplicate:true,recovered:true}`，不重放。
+- **后台直发不 await，失败在 finally 必落盘。** `index.js:65–66` 为模型软超时 45 秒、外层 watchdog 60 秒；`:850` `onInboxInserted` 在宿主接受原话之后仅 `void (async()=>{...})()` 一次，以 `AbortController` 驱动 `requestPlanReview` 并以 `Promise.race` 对抗忽略信号且永不 settle 的流；watchdog 会 abort 并拒绝。`catch` 仅用 `reviewFailure` 统一映射，不再自己构造漏字段的宽松对象；`finally` 清理 timer，上下文拼装也在这个后台 `try` 内，`beginReview` 写入 `reviewing` 后即便同步准备步骤抛错也会进 `finally`，不会等下次启动才收尾。总以非空对象交给 `:921` 的 `continuity.finishReview`，再以真实终态 `touchProject(...,{latest})`。`finishReview` 的异常不能逃逸成未处理拒绝；外层还有 `.catch` 日志兜底。不要在这里新增自动重试、二次模型调用、按失败重发原话或改原话；进程彻底崩溃时由下一次启动恢复兜底。
+- **侧栏提示不能升级成发送失败或计划冲突。** `client.js:2133` 仅过滤 `status` 为 `unavailable/interrupted` 且未 `acknowledgedAt` 的行，独立于红色冲突列表。`ContinuityPanel` 内用 `.cdv-postreview-notice` 中性灰卡片、`role="status"`（非 `alert`）、`data-testid="post-review-unfinished-<id>"`；标题「该条后台复审未完成」，正文按状态说明暂时不可用／被中断，并明确原话已正常送达、无需重发／重新确认／调整计划；`review.error` 仅截取 180 字作原因。按钮 `post-review-unfinished-ack-<id>` 与冲突共用只读既有 `post_review_dismiss`（只写 `acknowledgedAt`，不改终态/原因/时间/原文），`acknowledge(id,'unfinished')` 只换收起文案。`:2133` 所在组件外的 `entryAttention` 计数与 `attention.reviewIds` 不加入这些失败行。提示出现时原生输入、提交、其他原话复审全部照常；不要加遮罩、确认框、自动重发或滚动强制焦点。
+- **回归与证据。** `test/post-review-faults.test.mjs`（6 项）覆盖分类矩阵、已有终态不被改写及 reviewFile 不变、启动代际恢复只动孤行、无代际旧账本与损坏文件兼容、真实 `apply`+原生事件接线的不可用／中止、直发单次、记录时间原因、终态后不重试，以及新宿主收旧孤行且不产生模型调用、旧宿主迟到结果不能覆盖新代记录。`scripts/ui-smoke.mjs` `:1078–1222`（l-6 自有的独立块，位于计划冲突收起断言之后、l-4 安全回滚段之前）以真实 React/Edge 验证两种失败终态、原生直发不阻塞、非 alert 中性样式、独立收起与持久化审计；它不改写 l-4 的回执或项目断言。
+
+### l-4：连续发送稳定、项目行几何与无持续动画
+
+- `lib/primary-inbox.js` 不再用消息对象身份的 `WeakSet` 识别回显：真实宿主会另发同 id 的全新冻结 clone，旧判断会把回显再当待投递，循环 remove/steer 直至栈溢出。现用 `activeDeliveries = new WeakMap()`（按 agent 映射到正在同步投递的 id 集合），外层操作只在这次调用期间登记、`finally` 清除，不永久宣告某 id 已消费。`prioritizePrimaryUserMessage` 仍只处理运行中已绑定主会话的真实人类原话，先判同 id 回显，再核对确在同 id 的队列位置。steer 后核实宿主真实位置：nextStep 返 `stepped`，被正在中止的宿主按设计改排 nextTurn 则如实 `queued / rerouted:true`，两者皆无为未保留而转恢复。异常恢复先检查是否已入队，`followup` 或 `append('next-turn', message)` 不重建对象；append 可能已提交却因通知抛错，故先验证同 id 在队，绝不重复追加。全路径仍不调用 cancel/abort/prepend，不改回执 TTL 或假助手回复。`index.js:850` 的 `onInboxInserted` 只在真正完成一次优先投递（`priority.handled && priority.delivery !== 'already'`）时记一次主会话回执并提前返回；嵌套的同 id `already` 回显不重复记回执，也不在入口被提前截断，继续进入按消息 id 幂等的原话复审。l-4 的 inbox 守卫与 l-6 的后台复审在这里共存：不要重新把 `already` 提前返回，否则真实同步回显路径会漏复审；也不要在 `already` 分支补记回执。
+- `client.js` 的 ProjectItem 使用显式 12px `.cdv-project-chevron` 网格列，名称在右列第一行，完整路径与计数后续行同列对齐；不要改回依赖原生 marker 的宽度，否则箭头与名称错位。`useCodriveData` 的 `onSync`（`:1866`）先比对已有 view，相同 JSON 快照或仍无错误的相同引用保持原对象，避免重复广播触发全页重绘；依赖结构更新的调用方应确认真实变化确实序列化不同。持续型 live 圆点、回执圆点、冲突胶囊的 infinite/keyframe pulse 已移除，回执仅保留一次性入场，`prefers-reduced-motion` 仍关闭入场。
+- l-4 回归：`test/primary-inbox.test.mjs` 9 项覆盖冻结 clone 回显、真实队列位置、同级提升/轮次排队、失败恢复与 append 异常核对、不递归、不取消、不重复及回执约束；`test/client-stability.test.mjs` 2 项验证样式无持续动画、相同快照与未变回执不换引用。`scripts/ui-smoke.mjs` 的项目折叠几何、同 id clone 回显/burst 与回执稳定性断言位于 l-6 块之外，共存且独立通过。
+
+### 当前实测与共存记录
+
+- l-6 与 l-4 共用 `scripts/ui-smoke.mjs` 但按上列锚点分段合入：l-6 只改 post-review 提示场景；l-4 的 clone 回显/项目几何/稳定性断言保留，无互相覆盖。`client.js` 的 l-6 仅增中性提示 CSS 与 ContinuityPanel 分支，未修改 l-4 的 ProjectItem、onSync 或动画清理；`lib/continuity.js`、`lib/input-review.js`、`test/post-review-faults.test.mjs` 是 l-6 独占。
+- 最终实测与发布：`npm run check` 通过；`npm test` **151 项通过 / 0 失败**（基线 134 + l-4 新增 11 + l-6 新增 6；0 cancelled／skipped）；真实 React 19/无头 Edge `DSH_REACT_LIB='D:/TRAE_B~1/Temp/codrive-react-assets' npm run ui-smoke` 通过并输出 `UI smoke OK v0.33.0`。v0.33.0 已同步 `package.json`、README、CHANGELOG、本文件与 UI smoke 版本夹具。改后行数以 `grep -n` 重查；当前规模约 `index.js` 2348 行、`client.js` 3934、`lib/continuity.js` 382、`lib/input-review.js` 678、`lib/primary-inbox.js` 143、`scripts/ui-smoke.mjs` 1672、`test/post-review-faults.test.mjs` 506、`test/primary-inbox.test.mjs` 445、`test/client-stability.test.mjs` 36。
 
 ## v0.32.0：主会话不自动取消，跨项目任务自动汇总
 

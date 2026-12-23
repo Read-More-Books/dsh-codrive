@@ -21,7 +21,7 @@ import { archiveResponse, makeUpdateArchive } from '../test/update-fixture.mjs';
 const here = dirname(fileURLToPath(import.meta.url));
 const project = dirname(here);
 const pkg = JSON.parse(readFileSync(join(project, 'package.json'), 'utf8'));
-const SMOKE_LATEST = '0.32.1'; // 模拟的远端新版必须严格新于本地 package.version
+const SMOKE_LATEST = '0.33.1'; // 模拟的远端新版必须严格新于本地 package.version
 const SMOKE_CURRENT = pkg.version;
 const edge = process.env.EDGE_PATH || 'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe';
 const reactDir = process.env.DSH_REACT_LIB || 'D:/DeepSeek Harness/resources/app/dsh/node_modules/@deepseek-ai/dsh-client-ui-react/lib';
@@ -747,6 +747,64 @@ try {
   const bDone = projectStore.addLane(wsB, { title: '乙已完成验收的任务', text: '交付乙的产物', rootSessionId: 'sess-b' }, projectActor).lane;
   projectStore.patchLane(wsB, bDone.id, { status: 'done', verificationStatus: 'accepted' });
   const projectCard = (title) => `([...document.querySelectorAll('.cdv-project')].find((el) => el.querySelector('.cdv-project-name')?.textContent === ${JSON.stringify(title)}))`;
+  const readProjectCard = (title) => evaluate(`(() => {
+    const card = ${projectCard(title)};
+    if (!card) return null;
+    const summary = card.querySelector('.cdv-project-summary');
+    const chevron = card.querySelector('.cdv-project-chevron');
+    const name = card.querySelector('.cdv-project-name');
+    const path = card.querySelector('.cdv-project-path');
+    const counts = card.querySelector('.cdv-project-status');
+    const box = (el) => { const r = el.getBoundingClientRect(); return { top: r.top, bottom: r.bottom, left: r.left, right: r.right, width: r.width, height: r.height }; };
+    const marker = getComputedStyle(chevron, '::before');
+    const nativeMarker = getComputedStyle(summary, '::marker');
+    return {
+      open: card.open, bodyChildren: card.querySelector('.cdv-project-body').childElementCount,
+      name: name.textContent, nameChildren: name.childElementCount, path: path.textContent, pathTitle: path.title,
+      counts: counts.textContent, summary: box(summary), chevron: box(chevron), title: box(name), pathBox: box(path), countsBox: box(counts),
+      display: getComputedStyle(summary).display, columnGap: getComputedStyle(summary).columnGap,
+      listStyle: getComputedStyle(summary).listStyleType, nativeMarker: nativeMarker.content,
+      customMarker: { width: marker.width, height: marker.height, display: marker.display, transform: marker.transform,
+        top: marker.borderTopWidth, bottom: marker.borderBottomWidth, left: marker.borderLeftWidth, right: marker.borderRightWidth,
+        topColor: marker.borderTopColor, bottomColor: marker.borderBottomColor, leftColor: marker.borderLeftColor, style: marker.borderLeftStyle },
+      chevronChildren: chevron.childElementCount, chevronText: chevron.textContent, ariaHidden: chevron.getAttribute('aria-hidden'),
+      children: [...summary.children].map((el) => el.className), text: card.textContent,
+    };
+  })()`);
+  const assertProjectLayout = (card, expectedName) => {
+    assert.ok(card, `${expectedName}: workspace card is present`);
+    assert.equal(card.open, false, `${expectedName}: starts folded`);
+    assert.equal(card.bodyChildren, 0, `${expectedName}: folded tasks are not mounted`);
+    assert.equal(card.name, expectedName, `${expectedName}: the title is the pure workspace name, never an arrow glyph`);
+    assert.equal(card.nameChildren, 0, `${expectedName}: title contains only its text node`);
+    assert.equal(card.pathTitle, card.path, `${expectedName}: complete path remains available`);
+    assert.equal(card.path.length > 0, true, `${expectedName}: path is shown on its own row`);
+    assert.equal(card.chevronText, '', `${expectedName}: custom marker contributes no text to the title or copy buffer`);
+    assert.equal(card.chevronChildren, 0, `${expectedName}: custom marker is drawn by CSS`);
+    assert.equal(card.ariaHidden, 'true', `${expectedName}: decorative marker is hidden from assistive technology`);
+    assert.deepEqual(card.children, ['cdv-project-chevron', 'cdv-project-name', 'cdv-project-path', 'cdv-project-status'], `${expectedName}: inline marker precedes the pure name, then path and counts`);
+    assert.equal(card.display, 'grid', `${expectedName}: summary uses the controlled two-column grid`);
+    assert.equal(card.columnGap, '4px', `${expectedName}: marker and title have a compact gap, not a line break`);
+    assert.equal(card.listStyle, 'none', `${expectedName}: native summary marker is disabled`);
+    assert.deepEqual({ ...card.customMarker, transform: undefined, topColor: undefined, bottomColor: undefined, leftColor: undefined }, {
+      width: '5px', height: '8px', display: 'block', transform: undefined, topColor: undefined, bottomColor: undefined, leftColor: undefined,
+      top: '4px', bottom: '4px', left: '5px', right: '0px', style: 'solid',
+    }, `${expectedName}: the inline triangle is a real CSS border glyph, not the native marker`);
+    assert.equal(/rgba\(0, 0, 0, 0\)|transparent/.test(card.customMarker.topColor), true, `${expectedName}: transparent upper half of the triangle`);
+    assert.equal(/rgba\(0, 0, 0, 0\)|transparent/.test(card.customMarker.bottomColor), true, `${expectedName}: transparent lower half of the triangle`);
+    assert.equal(/rgba\(0, 0, 0, 0\)|transparent/.test(card.customMarker.leftColor), false, `${expectedName}: triangle is actually painted in the theme colour`);
+    assert.ok(Math.abs((card.chevron.top + card.chevron.bottom) / 2 - (card.title.top + card.title.bottom) / 2) <= 1, `${expectedName}: marker and pure name share the same centre line (${card.chevron.top}/${card.title.top})`);
+    assert.ok(card.chevron.left >= card.summary.left - 0.5 && card.chevron.right <= card.title.left + 0.5, `${expectedName}: marker sits before the name on the same row (${card.chevron.right} <= ${card.title.left})`);
+    assert.ok(card.title.right <= card.summary.right + 0.5, `${expectedName}: title stays inside the summary`);
+    assert.ok(card.pathBox.top >= card.title.bottom - 1, `${expectedName}: path is below the name`);
+    assert.ok(card.countsBox.top >= card.pathBox.bottom - 1, `${expectedName}: counts are below the path`);
+    assert.ok(Math.abs(card.pathBox.left - card.title.left) <= 0.5 && Math.abs(card.countsBox.left - card.title.left) <= 0.5, `${expectedName}: path and counts align under the title, clear of the marker column`);
+    assert.match(card.counts.replace(/^当前项目 · /, ''), /^\d+\/\d+ 个子任务完成 · \d+ 个运行中$/, `${expectedName}: done/total and running counts stay compact on the final row`);
+    assert.equal(card.text.includes('推进中') || card.text.includes('已完成 · 已验收'), false, `${expectedName}: folded card does not leak task rows`);
+  };
+  const initialProjects = JSON.parse(await evaluate(`JSON.stringify([...document.querySelectorAll('.cdv-project .cdv-project-name')].map((el) => el.textContent))`));
+  assert.ok(initialProjects.includes('Alpha') && initialProjects.includes('Beta'), 'project center lists both registered workspaces');
+  for (const title of initialProjects) assertProjectLayout(await readProjectCard(title), title);
   await waitFor('unopened beta workspace automatically shows its live task counts', () => evaluate(`(() => { const card = ${projectCard('Beta')}; return !!card && card.querySelector('.cdv-project-status').textContent.includes('1/2 个子任务完成') && card.querySelector('.cdv-project-status').textContent.includes('1 个运行中'); })()`));
   const compactBeta = await evaluate(`(() => { const card = ${projectCard('Beta')}; const title = card.querySelector('.cdv-project-name'); const path = card.querySelector('.cdv-project-path'); const body = card.querySelector('.cdv-project-body'); return { open: card.open, name: title.textContent, path: path.textContent, bodyChildren: body.childElementCount, text: card.textContent, titleBottom: title.getBoundingClientRect().bottom, pathTop: path.getBoundingClientRect().top }; })()`);
   assert.equal(compactBeta.open, false, 'other-workspace tasks are folded by default');
@@ -757,12 +815,19 @@ try {
   assert.equal(compactBeta.text.includes('乙正在推进的任务'), false, 'unexpanded projects do not leak task details');
   await evaluate(`((${projectCard('Beta')}).querySelector('summary').click())`);
   await waitFor('expanding beta shows statuses of actual running and accepted subtasks', () => evaluate(`(() => { const card = ${projectCard('Beta')}; const text = card.textContent; return card.open && text.includes('乙正在推进的任务') && text.includes('推进中') && text.includes('乙已完成验收的任务') && text.includes('已完成 · 已验收'); })()`));
+  const openedBeta = await waitFor('the controlled triangle rotates to show the expanded state', async () => {
+    const card = await readProjectCard('Beta');
+    return card?.open && card.customMarker.transform !== 'none' && !/^matrix\(1, 0, 0, 1,/.test(card.customMarker.transform) ? card : null;
+  });
+  assert.ok(Math.abs((openedBeta.chevron.top + openedBeta.chevron.bottom) / 2 - (openedBeta.title.top + openedBeta.title.bottom) / 2) <= 1, 'marker stays inline with the title while expanded');
   await evaluate(`((${projectCard('Beta')}).querySelector('summary').click())`);
   await waitFor('folding beta removes its expanded task rows again', () => evaluate(`(() => { const card = ${projectCard('Beta')}; return !card.open && card.querySelector('.cdv-project-body').childElementCount === 0; })()`));
+  await waitFor('the triangle returns to its folded orientation', async () => { const card = await readProjectCard('Beta'); return card && !card.open && (card.customMarker.transform === 'none' || /^matrix\(1, 0, 0, 1,/.test(card.customMarker.transform)); });
   projectStore.addLane(wsB, { title: '乙实时新增的第三项', text: '无需刷新或重新连接', rootSessionId: 'sess-b' }, projectActor);
   registryRows = registryRows.map((row) => row.id === 'b' ? { ...row, title: 'Beta 已更名' } : row);
   registryRows = [...registryRows, { id: 'c', title: dirC, path: dirC }];
   await waitFor('ordinary polling reflects new beta work, its renamed title, and a newly registered gamma workspace', () => evaluate(`(() => { const cards = [...document.querySelectorAll('.cdv-project')]; const beta = cards.find((el) => el.querySelector('.cdv-project-name')?.textContent === 'Beta 已更名'); const gamma = cards.find((el) => el.querySelector('.cdv-project-name')?.textContent === 'gamma'); return !!beta && beta.textContent.includes('1/3 个子任务完成') && !!gamma && gamma.querySelector('.cdv-project-path').textContent === ${JSON.stringify(realpathSync.native(dirC))} && gamma.open === false; })()`));
+  for (const title of ['Alpha', 'Beta 已更名', 'gamma']) assertProjectLayout(await readProjectCard(title), title);
 
   // Every tab exposes independent, persistent content folds. Unlike the old
   // whole-page switch, hiding one section must leave the other sections of
@@ -1010,6 +1075,152 @@ try {
   });
   modelQueue.length = 0;
 
+  // v0.32 l-6: an unfinished background review is neither a failed send nor a
+  // plan conflict. Both completions must be visible as quiet status notices,
+  // never as alerts, and must stay out of the blocking attention badges.
+  // Direct native delivery continues while the notice is on screen.
+  const originalReviewLlm = services.llm;
+  const originalReviewModel = services.agentDefaultModel;
+  let reviewFault = null;
+  services.llm = {
+    stream(input) {
+      if (reviewFault === 'abort') {
+        modelCalls += 1;
+        return (async function* () {
+          yield { type: 'text-delta', text: '{"summary":"还没复审完' };
+          const error = new Error('UI smoke injected stream abort');
+          error.name = 'AbortError';
+          throw error;
+        })();
+      }
+      return originalReviewLlm.stream(input);
+    },
+  };
+  const entryAttention = async () => JSON.parse(await evaluate(`JSON.stringify((() => {
+    const entry = document.querySelector('[data-testid="codrive-entry"]');
+    return entry ? {
+      open: entry.dataset.openCount, input: entry.dataset.inputReviewCount, progress: entry.dataset.progressReviewCount,
+      conflict: !!document.querySelector('[data-testid="codrive-entry-conflict"]'),
+    } : null;
+  })())`));
+  const unfinishedNotice = async (id) => JSON.parse(await evaluate(`JSON.stringify((() => {
+    const el = document.querySelector('[data-testid="post-review-unfinished-${id}"]');
+    if (!el) return null;
+    const cs = getComputedStyle(el);
+    const box = el.getBoundingClientRect();
+    const ack = el.querySelector('[data-testid="post-review-unfinished-ack-${id}"]');
+    return {
+      tag: el.tagName, role: el.getAttribute('role'), text: el.textContent, width: box.width, height: box.height,
+      borderWidth: cs.borderLeftWidth, borderColor: cs.borderLeftColor,
+      alert: !!el.closest('.cdv-conflict-alert,[role="alert"]'),
+      conflictCard: !!document.querySelector('[data-testid="post-review-conflict-${id}"]'),
+      ackEnabled: !!ack && !ack.disabled,
+    };
+  })())`));
+  try {
+    const attentionBeforeUnfinished = await entryAttention();
+    const callsBeforeUnavailable = modelCalls;
+    const rawUnavailable = '模型不可用时，这条新原话仍直接送达，不等后台复审。';
+    services.agentDefaultModel = { currentSelection: () => null };
+    await evaluate(`window.__ui.setNativeDraft('sess-ui', ${JSON.stringify(rawUnavailable)})`);
+    await waitFor('a new draft stays native while no model is selected', () => evaluate(`window.__ui.nativeInputs.get('sess-ui').state.draft === ${JSON.stringify(rawUnavailable)}`));
+    await evaluate(`window.__ui.nativeInputs.get('sess-ui').actions.submit()`);
+    await waitFor('the host submits the raw words once even though the background model is unavailable', async () => {
+      const texts = await submittedTexts();
+      return texts.filter((text) => text === rawUnavailable).length === 1 && modelCalls === callsBeforeUnavailable;
+    });
+    emitHost('agent/inbox/inserted', {
+      agent: sessions.get('sess-ui'),
+      message: { id: 'ui-post-review-unavailable', source: { kind: 'user' }, content: [{ type: 'text', text: rawUnavailable }] },
+    });
+    let unavailableReview;
+    await waitFor('the unavailable background review is persisted with reason and time', async () => {
+      const s = await apiState();
+      unavailableReview = s.postReviews.find((r) => r.messageId === 'ui-post-review-unavailable');
+      return unavailableReview?.status === 'unavailable' && unavailableReview.errorCode === 'MODEL_UNAVAILABLE'
+        && unavailableReview.error === '未选择当前对话模型' && Number.isFinite(Date.parse(unavailableReview.reviewedAt))
+        && unavailableReview.raw === rawUnavailable && !s.attention.reviewIds.includes(unavailableReview.id);
+    });
+    assert.equal(modelCalls, callsBeforeUnavailable, 'no model stream is attempted without a selection');
+    await waitFor('unavailable review renders as a low-key, dismissible status notice rather than a send failure or conflict', async () => {
+      const notice = await unfinishedNotice(unavailableReview.id);
+      return !!notice && notice.tag === 'DIV' && notice.role === 'status' && notice.width > 180 && notice.height > 24
+        && notice.borderWidth === '3px' && notice.borderColor === 'rgb(148, 163, 184)'
+        && notice.ackEnabled && !notice.alert && !notice.conflictCard
+        && notice.text.includes('该条后台复审未完成') && notice.text.includes('后台复审暂时不可用')
+        && notice.text.includes('原话已正常送达主会话') && notice.text.includes('无需重发、重新确认或调整计划')
+        && notice.text.includes('原因：未选择当前对话模型')
+        && !/发送失败|未发送|和计划哪里不同|需要确认方向|请重新确认|请重发/.test(notice.text);
+    }, 15_000);
+    assert.deepEqual(await entryAttention(), attentionBeforeUnfinished, 'an unavailable review does not enter the blocking attention badge');
+    assert.equal((await submittedTexts()).filter((text) => text === rawUnavailable).length, 1);
+
+    // A second real native submit while the first notice is visible is not
+    // blocked by it. Its stream aborts mid-review; the handler's finally path
+    // seals it interrupted and the sidebar renders the matching quiet notice.
+    reviewFault = 'abort';
+    services.agentDefaultModel = originalReviewModel;
+    const rawInterrupted = '复审被中断时，这条原话也照常直发，不需要重新确认。';
+    const callsBeforeInterrupted = modelCalls;
+    await evaluate(`window.__ui.setNativeDraft('sess-ui', ${JSON.stringify(rawInterrupted)})`);
+    await waitFor('typing remains available while the unfinished notice is visible', () => evaluate(`window.__ui.nativeInputs.get('sess-ui').state.draft === ${JSON.stringify(rawInterrupted)} && !!document.querySelector('[data-testid="post-review-unfinished-${unavailableReview.id}"]')`));
+    await evaluate(`window.__ui.nativeInputs.get('sess-ui').actions.submit()`);
+    await waitFor('native delivery is not blocked by the unfinished notice', async () => (await submittedTexts()).filter((text) => text === rawInterrupted).length === 1);
+    emitHost('agent/inbox/inserted', {
+      agent: sessions.get('sess-ui'),
+      message: { id: 'ui-post-review-interrupted', source: { kind: 'user' }, content: [{ type: 'text', text: rawInterrupted }] },
+    });
+    let interruptedReview;
+    await waitFor('an aborted stream is sealed interrupted with its reason and timestamp', async () => {
+      const s = await apiState();
+      interruptedReview = s.postReviews.find((r) => r.messageId === 'ui-post-review-interrupted');
+      return interruptedReview?.status === 'interrupted' && interruptedReview.errorCode === 'MODEL_ABORTED'
+        && interruptedReview.error === '模型审校取消' && Number.isFinite(Date.parse(interruptedReview.reviewedAt))
+        && interruptedReview.raw === rawInterrupted && !s.attention.reviewIds.includes(interruptedReview.id);
+    });
+    assert.equal(modelCalls, callsBeforeInterrupted + 1, 'the interrupted stream is invoked once and never retried');
+    assert.equal((await apiState()).postReviews.find((r) => r.id === unavailableReview.id).status, 'unavailable', 'the new direct send does not replace the earlier review');
+    await waitFor('interrupted review renders its own quiet notice while the first notice stays visible', async () => {
+      const notice = await unfinishedNotice(interruptedReview.id);
+      return !!notice && notice.tag === 'DIV' && notice.role === 'status' && notice.width > 180 && notice.height > 24
+        && notice.borderWidth === '3px' && notice.borderColor === 'rgb(148, 163, 184)'
+        && notice.ackEnabled && !notice.alert && !notice.conflictCard
+        && notice.text.includes('该条后台复审未完成') && notice.text.includes('后台复审被中断')
+        && notice.text.includes('原话已正常送达主会话') && notice.text.includes('无需重发、重新确认或调整计划')
+        && notice.text.includes('原因：模型审校取消')
+        && !/发送失败|未发送|和计划哪里不同|需要确认方向|请重新确认|请重发/.test(notice.text)
+        && !!(await unfinishedNotice(unavailableReview.id));
+    }, 15_000);
+    assert.deepEqual(await entryAttention(), attentionBeforeUnfinished, 'interrupted reviews never masquerade as plan conflicts or block the entry badge');
+    await sleep(250);
+    assert.equal(modelCalls, callsBeforeInterrupted + 1, 'no background retry follows either terminal state');
+    const submittedBeforeAck = (await submittedTexts()).length;
+    await evaluate(`document.querySelector('[data-testid="post-review-unfinished-ack-${unavailableReview.id}"]').click()`);
+    await waitFor('acknowledging one notice hides only that notice and leaves the raw words and other notice intact', async () => {
+      const s = await apiState();
+      const r = s.postReviews.find((item) => item.id === unavailableReview.id);
+      return !!r?.acknowledgedAt && r.status === 'unavailable' && r.raw === rawUnavailable
+        && r.error === '未选择当前对话模型' && r.reviewedAt === unavailableReview.reviewedAt
+        && !(await unfinishedNotice(unavailableReview.id)) && !!(await unfinishedNotice(interruptedReview.id))
+        && (await submittedTexts()).length === submittedBeforeAck;
+    });
+    await evaluate(`document.querySelector('[data-testid="post-review-unfinished-ack-${interruptedReview.id}"]').click()`);
+    await waitFor('acknowledging the interrupted notice only dismisses it, without rewriting audit or resending', async () => {
+      const s = await apiState();
+      const r = s.postReviews.find((item) => item.id === interruptedReview.id);
+      return !!r?.acknowledgedAt && r.status === 'interrupted' && r.raw === rawInterrupted
+        && r.error === '模型审校取消' && r.reviewedAt === interruptedReview.reviewedAt
+        && !(await unfinishedNotice(interruptedReview.id)) && (await submittedTexts()).length === submittedBeforeAck;
+    }, 15_000);
+    assert.equal((await submittedTexts()).filter((text) => text === rawUnavailable).length, 1);
+    assert.equal((await submittedTexts()).filter((text) => text === rawInterrupted).length, 1);
+    assert.equal(modelCalls, callsBeforeInterrupted + 1);
+  } finally {
+    services.agentDefaultModel = originalReviewModel;
+    services.llm = originalReviewLlm;
+  }
+  modelQueue.length = 0;
+
   // Safety rollback: a running bound main still receives human follow-ups at
   // its next step, but the plugin must never auto-cancel the live driver.
   // This fixture exposes a cancel that aborts without replaying a wake. The
@@ -1049,6 +1260,8 @@ try {
     prepend(target, message) { this[target === 'next-turn' ? 'nextTurn' : 'nextStep'].unshift(message); },
   };
   let steeredFollowUps = 0;
+  const allowedSteers = new Set([followUp, followUpTwo]);
+  const steeredOriginals = [];
   const hostCancels = [];
   primaryAgent.cancel = (cause, options = {}) => {
     hostCancels.push({ cause, options });
@@ -1062,11 +1275,22 @@ try {
     if (!primaryAgent.abort.signal.aborted) primaryAgent.abort.abort(cause);
   };
   primaryAgent.steer = (message) => {
-    assert.ok(message === followUp || message === followUpTwo, 'the host steers only the exact original human messages');
+    assert.ok(allowedSteers.has(message), 'the host steers only the exact original human messages');
+    steeredOriginals.push(message);
     const wakingAfterAbort = primaryAgent.status === 'running' && primaryAgent.abort.signal.aborted;
     primaryAgent.inbox[wakingAfterAbort ? 'nextTurn' : 'nextStep'].push(message);
     steeredFollowUps += 1;
-    emitHost('agent/inbox/inserted', { agent: primaryAgent, message });
+    // The installed host echoes a fresh frozen log object, not the object we
+    // passed to steer. Model that identity change in the browser regression.
+    const echo = structuredClone(message);
+    const freeze = (value) => {
+      if (value && typeof value === 'object') {
+        for (const child of Object.values(value)) freeze(child);
+        Object.freeze(value);
+      }
+      return value;
+    };
+    emitHost('agent/inbox/inserted', { agent: primaryAgent, message: freeze(echo) });
   };
   const receiptVisible = () => evaluate(`(() => {
     const r = document.querySelector('[data-testid="codrive-entry-receipt"]');
@@ -1112,6 +1336,104 @@ try {
         && s.postReviews.some((r) => r.messageId === followUpTwo.id);
     });
     assert.equal(await receiptVisible(), true, 'the visible receipt remains while the newest message is pending');
+
+    // v0.32 stability: the installed host echoes every steer with a freshly
+    // cloned frozen log object. Drive a rapid burst through the actual browser
+    // plugin and real React UI, not a reduced copy of the inbox logic.
+    const burstFollowUps = Array.from({ length: 36 }, (_, i) => ({
+      id: `ui-human-burst-${String(i + 1).padStart(2, '0')}`,
+      role: 'user', source: { kind: 'user' },
+      content: [{ type: 'text', text: `连续任务 ${i + 1}：保留当前方案，继续并汇报进度。` }],
+    }));
+    for (const message of burstFollowUps) {
+      allowedSteers.add(message);
+      modelQueue.push(JSON.stringify({ needsChoice: false, summary: `连续任务 ${message.id} 与当前计划一致。` }));
+    }
+    const callsBeforeBurst = modelCalls;
+    const pollsBeforeIdle = rpcRequestCounts.get('/codrive/api/primary_receipt') || 0;
+    for (const message of burstFollowUps) {
+      // Native followup appends the original to nextTurn. steer() then emits
+      // another fresh frozen clone synchronously, nested inside this handler.
+      primaryAgent.inbox.nextTurn.push(message);
+      emitHost('agent/inbox/inserted', { agent: primaryAgent, message });
+    }
+    const expectedStep = [earlierStep, followUp, followUpTwo, ...burstFollowUps];
+    const exactQueue = (actual, expected) => actual.length === expected.length && expected.every((item, i) => item === actual[i]);
+    assert.equal(hostCancels.length, 0, 'a rapid burst never auto-cancels the primary');
+    assert.equal(primaryAgent.abort.signal.aborted, false, 'the burst never aborts the host abort signal');
+    assert.equal(primaryAgent.status, 'running', 'the burst leaves the live driver running');
+    assert.equal(steeredFollowUps, 2 + burstFollowUps.length, 'each burst original is steered exactly once; nested fresh clones are not redelivered');
+    assert.equal(exactQueue(steeredOriginals, [followUp, followUpTwo, ...burstFollowUps]), true, 'steer receives the original objects in arrival order, never clones');
+    assert.equal(exactQueue(primaryAgent.inbox.nextStep, expectedStep), true, 'every burst message reaches next-step once in order beside older work');
+    assert.equal(exactQueue(primaryAgent.inbox.nextTurn, [olderTurn]), true, 'host-owned next-turn work is preserved');
+    await waitFor('the browser burst completes every review and keeps bounded receipts with no loss or duplicate', async () => {
+      const s = await apiState();
+      const lastReceipt = (await rpc('primary_receipt', { sessionId: 'sess-ui' })).json.primaryReceipt;
+      const reviews = burstFollowUps.map((message) => s.postReviews.find((review) => review.messageId === message.id));
+      return hostCancels.length === 0 && primaryAgent.abort.signal.aborted === false
+        && primaryAgent.status === 'running' && exactQueue(primaryAgent.inbox.nextStep, expectedStep)
+        && exactQueue(primaryAgent.inbox.nextTurn, [olderTurn])
+        && steeredFollowUps === 2 + burstFollowUps.length && modelCalls === callsBeforeBurst + burstFollowUps.length
+        && lastReceipt?.messageId === burstFollowUps.at(-1).id && lastReceipt.delivery === 'stepped'
+        && reviews.every((review, i) => review?.status === 'passed' && review.raw === burstFollowUps[i].content[0].text);
+    });
+    await waitFor('the final visible stepped receipt survives the rapid burst', receiptVisible);
+
+    // Observe the real composer feedback across several live 350ms receipt
+    // polls. No CSS animation may keep running, the receipt DOM node is reused,
+    // and identical server snapshots must not mutate or repeatedly redraw it.
+    const animationReport = await evaluate(`(() => {
+      const group = document.querySelector('.cdv-entry-group');
+      const receipt = group && group.querySelector('[data-testid="codrive-entry-receipt"]');
+      const dot = receipt && receipt.querySelector('.cdv-entry-receipt-dot');
+      if (!group || !receipt || !dot) return null;
+      window.__l4ReceiptNode = receipt;
+      window.__l4Observer?.disconnect();
+      window.__l4Mutations = [];
+      const observer = new MutationObserver((records) => {
+        for (const record of records) window.__l4Mutations.push(record.type);
+      });
+      observer.observe(group, { subtree: true, childList: true, characterData: true, attributes: true });
+      window.__l4Observer = observer;
+      return {
+        dotAnimation: getComputedStyle(dot).animationName,
+        receiptAnimation: getComputedStyle(receipt).animationName,
+        receiptIterations: getComputedStyle(receipt).animationIterationCount,
+      };
+    })()`);
+    assert.ok(animationReport, 'the visible receipt exists in the real composer');
+    assert.equal(animationReport.dotAnimation, 'none', 'the receipt dot has no perpetual pulse animation');
+    assert.equal(animationReport.receiptIterations, '1', 'only the one-shot receipt entrance animation is allowed');
+    await waitFor('the one-shot receipt entrance settles and no CSS animation continues', () => evaluate(`(() => {
+      const group = document.querySelector('.cdv-entry-group');
+      return !!group && group.getAnimations({ subtree: true }).every((animation) => animation.playState !== 'running');
+    })()`));
+    await evaluate(`window.__l4Mutations.length = 0`);
+    // Also deliver structurally identical fresh state snapshots, the shape a
+    // repeated event/poll produces. Object equality must short-circuit redraw.
+    const stateSnapshot = JSON.stringify(await apiState());
+    await evaluate(`(() => {
+      for (let i = 0; i < 12; i += 1) window.dispatchEvent(new CustomEvent('codrive:state', { detail: { sessionId: 'sess-ui', state: JSON.parse(${JSON.stringify(stateSnapshot)}) } }));
+    })()`);
+    await waitFor('receipt polling remains active while the UI stays idle', () => (rpcRequestCounts.get('/codrive/api/primary_receipt') || 0) >= pollsBeforeIdle + 4);
+    const stability = await evaluate(`(() => {
+      const receipt = document.querySelector('.cdv-entry-group [data-testid="codrive-entry-receipt"]');
+      window.__l4Observer?.disconnect();
+      return {
+        mutations: window.__l4Mutations.slice(),
+        sameReceiptNode: receipt === window.__l4ReceiptNode,
+        delivery: receipt?.dataset.delivery,
+        text: receipt?.textContent,
+        runningAnimations: document.querySelector('.cdv-entry-group')?.getAnimations({ subtree: true }).filter((animation) => animation.playState === 'running').length,
+      };
+    })()`);
+    assert.deepEqual(stability.mutations, [], 'active receipt polling and identical state broadcasts cause zero DOM mutations');
+    assert.equal(stability.sameReceiptNode, true, 'the receipt DOM node is reused instead of remounted on every poll');
+    assert.equal(stability.delivery, 'stepped', 'the stable final receipt keeps its delivery state');
+    assert.equal(stability.text, '已插话 · 当前模型步结束后优先处理', 'the stable receipt keeps its exact visible wording');
+    assert.equal(stability.runningAnimations, 0, 'no sustained CSS animation keeps flashing the composer');
+    assert.equal(hostCancels.length, 0, 'the settled burst still records zero automatic cancels');
+    assert.equal(primaryAgent.abort.signal.aborted, false, 'the host abort signal stays untouched after the burst settles');
   } finally {
     delete primaryAgent.status;
     delete primaryAgent.abort;
@@ -1333,7 +1655,7 @@ try {
       && await evaluate(`!([...document.querySelectorAll('[data-testid="flow-question-list"] .cdv-qcard')].some((c) => c.textContent.includes(${JSON.stringify(deskQuestion)})))`);
   });
 
-  console.log('UI smoke OK v0.32.0 safety rollback: two consecutive human follow-ups enter the running main next-step in arrival order with zero automatic cancels, preserve older host input, and show the visible stepped receipt; earlier UI regressions still pass.');
+  console.log('UI smoke OK v0.33.0: native sending stays non-blocking, rapid follow-ups are not redelivered, review failures finish cleanly, project chevrons align, and earlier UI regressions still pass.');
   console.log(`Final fixture v${st.version}: raw words=${(await apiState()).journal.rawCount}, design versions=${st.design.versions.length}, lanes=${st.lanes.length}, policy=${st.policy.mode}; ${prompts.length} prompts queued to main only.`);
 } catch (error) {
   console.error('UI smoke FAILED:', error.stack || error);

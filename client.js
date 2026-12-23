@@ -427,11 +427,16 @@ window.__ModuleLoader__.load({
 .cdv-chip-btn[data-active="true"]{border-color:var(--dsw-alias-brand-primary,#2563eb);background:rgba(37,99,235,.1);color:var(--dsw-alias-brand-primary,#2563eb);font-weight:600;}
 .cdv-hint{font-size:12px;line-height:1.55;color:var(--dsw-alias-label-tertiary,#8a94a3);}
 .cdv-project{padding:4px 0;border-bottom:1px solid rgba(127,127,127,.18);}
-.cdv-project-summary{cursor:pointer;padding:3px 0;min-width:0;border-radius:5px;}
+.cdv-project-summary{list-style:none;cursor:pointer;display:grid;grid-template-columns:12px minmax(0,1fr);column-gap:4px;align-items:start;padding:3px 0;min-width:0;border-radius:5px;}
+.cdv-project-summary::-webkit-details-marker{display:none;}
+.cdv-project-summary::marker{content:"";}
 .cdv-project-summary:focus-visible{outline:2px solid var(--dsw-alias-brand-primary,#2563eb);outline-offset:2px;}
-.cdv-project-name{display:block;font-weight:600;line-height:1.45;overflow-wrap:anywhere;}
-.cdv-project-path{display:block;margin-top:1px;font-size:12px;line-height:1.5;color:var(--dsw-alias-label-tertiary,#8a94a3);overflow-wrap:anywhere;}
-.cdv-project-status{display:block;margin-top:2px;font-size:12px;line-height:1.5;color:var(--dsw-alias-label-tertiary,#8a94a3);}
+.cdv-project-chevron{grid-column:1;grid-row:1;display:inline-flex;align-items:center;justify-content:center;width:12px;height:1.45em;color:var(--dsw-alias-label-tertiary,#8a94a3);}
+.cdv-project-chevron::before{content:"";width:0;height:0;border-top:4px solid transparent;border-bottom:4px solid transparent;border-left:5px solid currentColor;transition:transform .12s ease;}
+.cdv-project[open] > .cdv-project-summary .cdv-project-chevron::before{transform:rotate(90deg);}
+.cdv-project-name{grid-column:2;grid-row:1;display:block;font-weight:600;line-height:1.45;overflow-wrap:anywhere;}
+.cdv-project-path{grid-column:2;grid-row:2;display:block;margin-top:1px;font-size:12px;line-height:1.5;color:var(--dsw-alias-label-tertiary,#8a94a3);overflow-wrap:anywhere;}
+.cdv-project-status{grid-column:2;grid-row:3;display:block;margin-top:1px;font-size:12px;line-height:1.5;color:var(--dsw-alias-label-tertiary,#8a94a3);}
 .cdv-project-body{display:flex;flex-direction:column;gap:5px;padding:6px 0 4px 16px;}
 .cdv-project-task{display:flex;align-items:baseline;justify-content:space-between;gap:8px;font-size:12.5px;line-height:1.5;}
 .cdv-project-task-title{min-width:0;overflow-wrap:anywhere;}
@@ -557,13 +562,11 @@ window.__ModuleLoader__.load({
 .cdv-lane-status[data-status="failed"]{background:rgba(220,38,38,.12);color:#dc2626;}
 .cdv-lane-text{font-size:12.5px;line-height:1.65;color:var(--dsw-alias-label-secondary,#5b6472);white-space:pre-wrap;word-break:break-word;}
 .cdv-live{display:flex;flex-wrap:wrap;align-items:center;gap:5px 7px;padding:7px 9px;border-radius:8px;background:rgba(77,107,254,.075);border:1px solid rgba(77,107,254,.18);font-size:12px;line-height:1.55;color:var(--dsw-alias-label-secondary,#5b6472);}
-.cdv-live-dot{width:7px;height:7px;flex:none;border-radius:50%;background:#4d6bfe;box-shadow:0 0 0 3px rgba(77,107,254,.13);animation:cdv-live-pulse 1.6s ease-in-out infinite;}
+.cdv-live-dot{width:7px;height:7px;flex:none;border-radius:50%;background:#4d6bfe;box-shadow:0 0 0 3px rgba(77,107,254,.13);}
 .cdv-live b{font-weight:650;color:#3554d1;}
 .cdv-live-tool{font-size:11.5px;padding:1px 6px;border-radius:5px;background:rgba(77,107,254,.11);color:#3554d1;}
 .cdv-live-elapsed{margin-left:auto;font-size:11px;color:var(--dsw-alias-label-tertiary,#8a94a3);font-variant-numeric:tabular-nums;}
 .cdv-live-text{flex-basis:100%;white-space:pre-wrap;overflow-wrap:anywhere;max-height:5em;overflow:auto;color:var(--dsw-alias-label-primary,#1f2328);}
-@keyframes cdv-live-pulse{50%{opacity:.4;box-shadow:0 0 0 5px rgba(77,107,254,.04);}}
-@media (prefers-reduced-motion:reduce){.cdv-live-dot{animation:none;}}
 .cdv-lane-meta{display:flex;align-items:center;gap:6px;flex-wrap:wrap;font-size:11.5px;line-height:1.5;color:var(--dsw-alias-label-tertiary,#8a94a3);}
 .cdv-lane-output{font-size:12.5px;line-height:1.68;white-space:pre-wrap;word-break:break-word;overflow-wrap:anywhere;max-height:260px;overflow-y:auto;padding:9px 10px;border-radius:9px;background:var(--dsw-alias-bg-layer-2,rgba(128,128,128,.07));color:var(--dsw-alias-label-primary,#1f2328);}
 .cdv-lane-updates{display:flex;flex-direction:column;gap:5px;padding-top:7px;border-top:1px dashed var(--dsw-alias-border-l2,rgba(128,128,128,.22));}
@@ -749,18 +752,15 @@ window.__ModuleLoader__.load({
 .cdv-entry-receipt{display:inline-flex;align-items:center;gap:5px;height:28px;max-width:min(48vw,360px);padding:0 10px;border-radius:999px;border:1px solid rgba(96,165,250,.78);background:linear-gradient(110deg,rgba(37,99,235,.20),rgba(124,58,237,.16));color:var(--dsw-alias-label-primary,#1e3a8a);font:650 11.5px/1 system-ui,-apple-system,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;white-space:nowrap;box-shadow:0 0 0 3px rgba(59,130,246,.12);animation:cdv-receipt-arrive .32s ease-out both;}
 .cdv-entry-receipt[data-delivery="stepped"]{border-color:rgba(125,211,252,.78);background:linear-gradient(110deg,rgba(2,132,199,.22),rgba(37,99,235,.16));}
 .cdv-entry-receipt[data-delivery="queued"]{border-color:rgba(251,191,36,.78);background:rgba(245,158,11,.16);animation:none;}
-.cdv-entry-receipt-dot{width:7px;height:7px;border-radius:50%;background:#60a5fa;box-shadow:0 0 0 3px rgba(96,165,250,.24);flex:none;animation:cdv-receipt-pulse 1.1s ease-in-out infinite;}
+.cdv-entry-receipt-dot{width:7px;height:7px;border-radius:50%;background:#60a5fa;box-shadow:0 0 0 3px rgba(96,165,250,.24);flex:none;}
 .cdv-entry-receipt[data-delivery="queued"] .cdv-entry-receipt-dot{background:#fbbf24;box-shadow:0 0 0 3px rgba(251,191,36,.18);animation:none;}
 .cdv-entry-receipt-text{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
 @keyframes cdv-receipt-arrive{from{opacity:0;transform:translateY(3px) scale(.97);}to{opacity:1;transform:none;}}
-@keyframes cdv-receipt-pulse{50%{opacity:.42;}}
 @media (prefers-reduced-motion:reduce){.cdv-entry-receipt,.cdv-entry-receipt-dot{animation:none;}}
 .cdv-entry-preparing{display:inline-flex;align-items:center;height:24px;padding:0 7px;border-radius:999px;background:rgba(59,130,246,.12);color:var(--dsw-alias-label-secondary,#93c5fd);font:500 11px/1 system-ui,-apple-system,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;white-space:nowrap;}
-.cdv-entry-conflict{display:inline-flex;align-items:center;gap:4px;height:26px;padding:0 9px;border-radius:999px;border:1px solid rgba(248,113,113,.75);background:rgba(220,38,38,.18);color:var(--dsw-alias-label-primary,#fecaca);font:650 11px/1 system-ui,-apple-system,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;white-space:nowrap;cursor:pointer;animation:cdv-conflict-pulse 1.8s ease-in-out infinite;}
+.cdv-entry-conflict{display:inline-flex;align-items:center;gap:4px;height:26px;padding:0 9px;border-radius:999px;border:1px solid rgba(248,113,113,.75);background:rgba(220,38,38,.18);color:var(--dsw-alias-label-primary,#fecaca);font:650 11px/1 system-ui,-apple-system,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;white-space:nowrap;cursor:pointer;}
 .cdv-entry-conflict:hover{background:rgba(220,38,38,.28);}
 .cdv-entry-conflict:focus-visible{outline:2px solid #f87171;outline-offset:2px;}
-@keyframes cdv-conflict-pulse{0%,100%{box-shadow:0 0 0 0 rgba(248,113,113,.0);}50%{box-shadow:0 0 0 4px rgba(248,113,113,.24);}}
-@media (prefers-reduced-motion:reduce){.cdv-entry-conflict{animation:none;}}
 .cdv-quick-btn{padding:0 9px;min-width:0;}
 .cdv-quick-btn[data-state="on"]{color:#fca5a5;border-color:rgba(248,113,113,.38);background:rgba(248,113,113,.08);}
 .cdv-quick-btn[data-state="on"]:hover{color:#fff;background:rgba(220,38,38,.34);border-color:rgba(248,113,113,.65);}
@@ -799,6 +799,10 @@ window.__ModuleLoader__.load({
 .cdv-translation{margin-top:5px;padding:10px 11px;border-radius:9px;border:1px solid rgba(96,165,250,.32);border-left:3px solid #60a5fa;background:rgba(59,130,246,.085);display:flex;flex-direction:column;gap:5px;}
 .cdv-translation-note{font-size:11.5px;line-height:1.55;color:#93c5fd;font-weight:600;}
 .cdv-translation-text{font-size:13px;line-height:1.75;white-space:pre-wrap;overflow-wrap:anywhere;color:var(--dsw-alias-label-primary,#e5edf8);}
+.cdv-postreview-notice{display:flex;flex-direction:column;gap:3px;padding:8px 10px;border:1px solid rgba(148,163,184,.28);border-left:3px solid #94a3b8;border-radius:8px;background:rgba(148,163,184,.075);}
+.cdv-postreview-notice-title{font-size:12.5px;font-weight:600;color:var(--dsw-alias-label-primary,#cbd5e1);}
+.cdv-postreview-notice-text{font-size:12px;line-height:1.6;color:var(--dsw-alias-label-secondary,#94a3b8);}
+.cdv-postreview-notice-reason{font-size:11.5px;line-height:1.55;overflow-wrap:anywhere;opacity:.82;color:var(--dsw-alias-label-secondary,#94a3b8);}
 .cdv-settings-select{width:auto;min-width:118px;padding-right:30px;cursor:pointer;}
 .cdv-page[data-compact="true"] .cdv-lane>.cdv-lane-text,
 .cdv-page[data-compact="true"] .cdv-lane>.cdv-hint,
@@ -1863,7 +1867,14 @@ window.__ModuleLoader__.load({
           const detail = event && event.detail;
           if (!detail || detail.sessionId !== key || !detail.state) return;
           refreshSeq.current += 1;
-          patch(key, { view: detail.state, error: '' });
+          // A mutation already patched this surface before broadcasting. Other
+          // surfaces or a delayed poll may hold an equal snapshot: keep their
+          // current view object so identical broadcasts do not redraw them.
+          patch(key, (prev) => {
+            const unchanged = prev.view && !prev.error
+              && (prev.view === detail.state || JSON.stringify(prev.view) === JSON.stringify(detail.state));
+            return unchanged ? prev : { ...prev, view: detail.state, error: '' };
+          });
         };
         window.addEventListener('codrive:state', onSync);
         const onSettings = (event) => {
@@ -2100,6 +2111,7 @@ window.__ModuleLoader__.load({
       ] : null;
       return h('details', { className: 'cdv-project', 'data-testid': `project-${key}`, 'data-project-key': key, 'data-current': current ? 'true' : undefined, open: expanded },
         h('summary', { className: 'cdv-project-summary', 'data-testid': `project-summary-${key}`, onClick: (event) => { event.preventDefault(); setExpanded((value) => !value); } },
+          h('span', { className: 'cdv-project-chevron', 'data-testid': `project-chevron-${key}`, 'aria-hidden': 'true' }),
           h('span', { className: 'cdv-project-name', 'data-testid': `project-title-${key}` }, name),
           path && h('span', { className: 'cdv-project-path', 'data-testid': `project-path-${key}`, title: path }, path),
           h('span', { className: 'cdv-project-status', 'data-testid': `project-counts-${key}` }, statusLine),
@@ -2118,6 +2130,7 @@ window.__ModuleLoader__.load({
       const [saving, setSaving] = useState(false);
       const [acking, setAcking] = useState('');
       const conflicts = (Array.isArray(view.postReviews) ? view.postReviews : []).filter((r) => r && r.status === 'conflict' && !r.acknowledgedAt);
+      const unfinished = (Array.isArray(view.postReviews) ? view.postReviews : []).filter((r) => r && ['unavailable', 'interrupted'].includes(r.status) && !r.acknowledgedAt);
       const artifacts = Array.isArray(view.artifacts) ? view.artifacts : [];
       const projects = Array.isArray(view.projects) ? view.projects : [];
       const gate = view.deliveryGate || {};
@@ -2127,12 +2140,14 @@ window.__ModuleLoader__.load({
         verified: '主会话已完成最终集成验证。以下为它记录的真实证据。',
         blocked: '主会话的最终验证未通过或存在阻塞，需要处理后再交付。',
       }[gate.status];
-      const acknowledge = async (id) => {
+      const acknowledge = async (id, kind = 'conflict') => {
         if (acking) return;
         setAcking(id);
         try {
           await mutate('post_review_dismiss', { id }, `post-review:${id}`);
-          setFlash({ tone: 'info', text: '已关闭提醒；原话与任务记录都保留。如方向不对，请追加说明或叫停任务。' });
+          setFlash(kind === 'unfinished'
+            ? { tone: 'info', text: '已收起提示；原话已正常送达，后台复审未完成不会影响任务执行。' }
+            : { tone: 'info', text: '已关闭提醒；原话与任务记录都保留。如方向不对，请追加说明或叫停任务。' });
         } finally { setAcking(''); }
       };
       const submitArtifact = async (event) => {
@@ -2145,7 +2160,7 @@ window.__ModuleLoader__.load({
           setFlash({ tone: 'ok', text: '产物已登记到当前工作区的交付空间，并同步到跨项目目录。' });
         } finally { setSaving(false); }
       };
-      if (!conflicts.length && !gateText && !projects.length && !artifacts.length && !(!compact)) return null;
+      if (!conflicts.length && !unfinished.length && !gateText && !projects.length && !artifacts.length && !(!compact)) return null;
       return h('section', { className: 'cdv-card', 'data-testid': 'continuity-panel', style: { display: 'flex', flexDirection: 'column', gap: '10px' } },
         conflicts.map((review) => h('div', { key: review.id, role: 'alert', 'data-testid': `post-review-conflict-${review.id}`, style: { border: '2px solid #d94b4b', borderRadius: '8px', padding: '10px', background: 'rgba(217,75,75,.09)' } },
           h('div', { style: { fontWeight: 700, color: '#b42323' } }, '这条原话已送达主会话，但插件发现它和当前计划有分歧'),
@@ -2155,6 +2170,16 @@ window.__ModuleLoader__.load({
           review.planDifference && h('div', { style: { marginTop: '4px' } }, h('b', null, '和计划哪里不同：'), review.planDifference),
           h('div', { className: 'cdv-compose-actions', style: { marginTop: '7px' } },
             h('button', { type: 'button', className: 'cdv-btn cdv-btn-primary', 'data-testid': `post-review-ack-${review.id}`, disabled: !!acking, onClick: () => acknowledge(review.id) }, acking === review.id ? '关闭中…' : '我知道了，关闭提醒'),
+          ),
+        )),
+        unfinished.map((review) => h('div', { key: review.id, role: 'status', className: 'cdv-postreview-notice', 'data-testid': `post-review-unfinished-${review.id}`, 'data-review-status': review.status },
+          h('div', { className: 'cdv-postreview-notice-title' }, '该条后台复审未完成'),
+          h('div', { className: 'cdv-postreview-notice-text' }, review.status === 'interrupted'
+            ? '后台复审被中断，原话已正常送达主会话；无需重发、重新确认或调整计划。'
+            : '后台复审暂时不可用，原话已正常送达主会话；无需重发、重新确认或调整计划。'),
+          review.error && h('div', { className: 'cdv-postreview-notice-reason' }, `原因：${excerpt(review.error, 180)}`),
+          h('div', { className: 'cdv-compose-actions', style: { marginTop: '4px' } },
+            h('button', { type: 'button', className: 'cdv-btn cdv-btn-soft', 'data-testid': `post-review-unfinished-ack-${review.id}`, disabled: !!acking, onClick: () => acknowledge(review.id, 'unfinished') }, acking === review.id ? '处理中…' : '知道了，收起提示'),
           ),
         )),
         gateText && h('div', { 'data-testid': 'delivery-gate', 'data-status': gate.status, style: { padding: '8px', borderRadius: '6px', background: 'rgba(46,125,50,.09)' } }, h('b', null, '最终交付 · '), gateText,

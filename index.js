@@ -34,7 +34,7 @@ import { explainLanes, orderedLanes } from './lib/queue.js';
 import { analyzeRequest } from './lib/intake.js';
 import { deriveAttention } from './lib/attention.js';
 import { createInputReviews, requestInputReview, requestPlanReview } from './lib/input-review.js';
-import { createContinuity, deliveryGate, postReviewContext } from './lib/continuity.js';
+import { createContinuity, deliveryGate, postReviewContext, reviewFailure } from './lib/continuity.js';
 import { createLiveActivity, attachLiveActivity } from './lib/live-activity.js';
 import { createPrimaryReceipts, prioritizePrimaryUserMessage } from './lib/primary-inbox.js';
 import {
@@ -60,6 +60,10 @@ const PROMPT_ORDER = 128;
 const API_MARKER = '/codrive/api/';
 const MAX_BODY = 256 * 1024;
 const ROUTER_TIMEOUT_MS = 90_000;
+// The model call has its own soft AbortSignal timeout. The watchdog also seals
+// the review if a broken stream ignores that signal and never settles.
+const POST_REVIEW_TIMEOUT_MS = 45_000;
+const POST_REVIEW_WATCHDOG_MS = 60_000;
 const PREFS = new WeakMap();
 // Quick pause is deliberately ephemeral and scoped to one DSH session. It is
 // not a lower permission level, and never rewrites the global settings file.
@@ -876,29 +880,60 @@ function onInboxInserted(ctx, prefs, store, journal, continuity, primaryReceipts
     const state = store.load(workspace);
     if (!state.goal?.text && !(state.lanes || []).length && !(c.specs || []).length) return;
     const messageId = typeof message.id === 'string' && message.id ? message.id : `anon-${Date.now()}`;
-    const saved = continuity.beginReview(workspace, messageId, raw);
+    const saved = continuity.beginReview(workspace, messageId, raw, { ownerSessionId: agent.id });
     if (saved.duplicate) return;
-    const context = `${postReviewContext(state, raw)}\n当前活设计：${JSON.stringify(currentSpec(c) || null).slice(0, 6000)}`;
     void (async () => {
-      let review;
+      let review = null;
+      let watchdog = null;
       try {
-        review = await requestPlanReview({
-          llm: service(ctx, 'llm'),
-          selection: service(ctx, 'agentDefaultModel')?.currentSelection?.(),
-          context, sessionId: agent.id,
+        // Context assembly is inside the guarded background task too: after
+        // beginReview persisted "reviewing", even a setup failure must reach
+        // finally and seal the row instead of waiting for a later host boot.
+        const context = `${postReviewContext(state, raw)}\n当前活设计：${JSON.stringify(currentSpec(c) || null).slice(0, 6000)}`;
+        const controller = new AbortController();
+        const limit = new Promise((_, reject) => {
+          watchdog = setTimeout(() => {
+            const timeoutError = new Error('后台计划审校超时，未完成判定。');
+            timeoutError.name = 'TimeoutError';
+            timeoutError.code = 'MODEL_TIMEOUT';
+            controller.abort(timeoutError);
+            reject(timeoutError);
+          }, POST_REVIEW_WATCHDOG_MS);
+          watchdog.unref?.();
         });
+        // Promise.race also covers a stream that ignores its abort signal.
+        review = await Promise.race([
+          requestPlanReview({
+            llm: service(ctx, 'llm'),
+            selection: service(ctx, 'agentDefaultModel')?.currentSelection?.(),
+            context, sessionId: agent.id, signal: controller.signal, timeoutMs: POST_REVIEW_TIMEOUT_MS,
+          }),
+          limit,
+        ]);
       } catch (error) {
-        review = { needsChoice: false, status: 'unavailable', summary: '后台审校暂时不可用，原消息已正常发出。', error: errText(error) };
-        logWarn(ctx, '[codrive] 发送后计划审校不可用:', errText(error));
+        review = reviewFailure(error, { code: 'REVIEW_FAILED', message: '后台计划审校失败' });
+        logWarn(ctx, review.status === 'interrupted' ? '[codrive] 发送后计划审校被中断:' : '[codrive] 发送后计划审校不可用:', `${review.errorCode} · ${errText(error)}`);
+      } finally {
+        // Every exit path above — resolved, rejected/cancelled, timeout or an
+        // unexpected throw — seals the durable "reviewing" row exactly once.
+        // finishReview is idempotent and never overwrites an existing terminal.
+        if (watchdog) clearTimeout(watchdog);
+        try {
+          const outcome = review && typeof review === 'object' && !Array.isArray(review)
+            ? review : reviewFailure(null, { code: 'REVIEW_FAILED', message: '后台计划审校没有返回结果' });
+          const item = continuity.finishReview(workspace, saved.item.id, outcome);
+          if (item?.status === 'conflict') {
+            logWarn(ctx, `[codrive] 发送后发现原话与当前计划冲突：${String(item.alert).slice(0, 300)}`);
+          }
+          if (item) {
+            const latest = item.status === 'conflict' ? `需要确认方向：${String(item.ambiguity?.question || '').slice(0, 120)}`
+              : item.status === 'passed' ? '已完成后台审核'
+              : ['unavailable', 'interrupted'].includes(item.status) ? '该条后台复审未完成，原话已正常送达。' : '已保存后台复审结果';
+            continuity.touchProject(workspace, store.load(workspace), journal.load(workspace), { latest });
+          }
+        } catch (error) { logWarn(ctx, '[codrive] 保存发送后审校结果失败:', errText(error)); }
       }
-      try {
-        const item = continuity.finishReview(workspace, saved.item.id, review);
-        if (item?.status === 'conflict') {
-          logWarn(ctx, `[codrive] 发送后发现原话与当前计划冲突：${String(item.alert).slice(0, 300)}`);
-        }
-        continuity.touchProject(workspace, store.load(workspace), journal.load(workspace), { latest: item?.status === 'conflict' ? `需要确认方向：${String(review.ambiguity.question).slice(0, 120)}` : '已完成后台审核' });
-      } catch (error) { logWarn(ctx, '[codrive] 保存发送后审校结果失败:', errText(error)); }
-    })();
+    })().catch((error) => { logWarn(ctx, '[codrive] 发送后审校后台任务异常:', errText(error)); });
   } catch (error) { logWarn(ctx, '[codrive] 安排发送后审校失败:', errText(error)); }
 }
 
