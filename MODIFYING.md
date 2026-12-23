@@ -1,6 +1,17 @@
-# dsh-codrive 修改地图（v0.29.0）
+# dsh-codrive 修改地图（v0.30.0）
 
-> 基线：2026-12-22，`package.json` 0.29.0，Node v26.15.0。先读下面 v0.29.0 一节；v0.28.0 及更早的行号是当时地图，后续新增代码会漂移，改动前用 `grep -n` 重查。当前行为以本段、v0.29.0 和源码为准。旧「发送前预审拦截、自动校订、选项签收」整条路径已退出运行，旧数据保留追溯，不要按旧地图接入新 Enter 流程。
+> 基线：2026-12-23，`package.json` 0.30.0，Node v26.15.0。先读下面 v0.30.0 与 v0.29.0 两节；v0.28.0 及更早的行号是当时地图，后续新增代码会漂移，改动前用 `grep -n` 重查。当前行为以本段、v0.30.0、v0.29.0 和源码为准。旧「发送前预审拦截、自动校订、选项签收」整条路径已退出运行，旧数据保留追溯，不要按旧地图接入新 Enter 流程。
+
+## v0.30.0：子任务实时进度，主会话新原话不排队
+
+- 用户反馈 m11647：看不到子任务正在进行什么；任务在主会话里为什么还要排队，主会话只是协调派发的，用户可以一直连续交代新任务，协调交给它。本版因此补两块真实宿主运行能力，不是加假进度或另起调度器。主会话只做拆解、保存活设计、分派；子任务完成后宿主单独唤醒它验收，全部通过后的最终集成也回到主会话完成，不再创建占并发名额的「总控集成」子任务。
+- **真实运行活动**：新增 `lib/live-activity.js`，`createLiveActivity()` 默认不记录任何 LLM 请求体，只接收宿主事件 `agent/status`、`session/event`、`tools/result`、`agent/created`、`subagent/end`、`session/disposed`。对子会话从 `turn/start`、`step/start`、`assistant/message` 到 `tool/call`、`tool/result`、`turn/end` 汇总轻量快照；只保留有界助手文字（≤1800 字符，工具流式增量仅记工具名与阶段，不拼接参数）、工具名（≤60）、当前阶段、开始/更新时间与耗时；忽略思考（reasoning）、工具参数和工具输出；最多保留 120 个会话，完成后删除。快照字段 `running/phase/tool/text/startedAt/updatedAt/elapsedMs` 等以实现为准。
+- **宿主接线**：`index.js` 导入 `createLiveActivity / attachLiveActivity`，`apply` 中实例化，`state` RPC 给每个 lane 附 `live: live.snapshot(lane.ownerSessionId)`，`subagent/end` 清除对应会话、插件销毁 detach。`attachLiveActivity(ctx, live, { enabled })` 必须原样透传 `llm/stream` 与 `tools/execute` 返回值，观察生成器不能改内容或顺序；禁用状态全部旁路。`llm/stream` 观测只识别已知子会话，遇到带 `purpose` 的辅助调用或未登记会话不跟踪。`tools/execute` 须先调用不带参数的 `next()` 再记录工具名，异常不影响真实工具执行。定位：`lib/live-activity.js:16` 工厂、`:143` 宿主接线；`index.js:984` 状态投影，:~1738 `apply` 后创建/挂载（改前重查）。
+- **任务卡实时显示**：`client.js` 约 `:2663` 的 `lane-live-${lane.id}`（同时带 `data-phase`）仅在任务 running 且存在 live 时出现；显示中文阶段「正在启动／思考／撰写进展／操作／整理结果／收尾」、工具名、已用时间、最多约 5em 高的进展文本，带脉冲小点。思考、工具参数与输出不会到达浏览器，结束/子任务消失后实时信息立即收起；任务卡原有紧凑样式不变。主面板可见时 `useCodriveData` 刷新从约 4000ms 提至 1200ms，页面隐藏仍走低频心跳。改外观先改 `laneLive` 附近样式与 `livePhase` 映射，别改快照的隐私边界。
+- **主会话连续原话立即进入下一步**：新增 `lib/primary-inbox.js` 的 `steerPrimaryUserMessage(agent, message)`。只对同时满足以下条件的消息生效：绑定主会话 `agent.status === 'running'`；`message.source.kind === 'user'` 且有 id；`agent.inbox.nextTurn` 含同 id、`nextStep` 不含；有 `agent.inbox.remove` 与 `agent.steer`。用官方 `remove(id)` 从下一轮队列移除原对象，再 `agent.steer(message)` 立即送入下一步（running 时只插入 nextStep 不重复唤醒）。原对象不复制不改写，保留用户原话；steer 失败则 `agent.followup(message)` 放回原队列后重抛。`WeakSet` 只看同消息对象，避免 steer 再次触发 `inserted` 后循环处理。`index.js` 约 `:860` 的 `onInboxInserted` 在确认本工作区且为本工作区绑定主会话之后、看到 utterance/design 前先调它；暂停会话不提升；空闲会话本来就不排队，其他顶层会话与 worker 不改。返回 true 本次不再重复开始计划复核，第二次 inserted 继续原有发送后计划对照；无效果的普通消息不显示额外提示，用户可在原生聊天界面立刻看到它进入运行。
+- **最终集成回主会话**：`index.js:897` `ensureIntegrationLane` 创建 `kind:'integration'`、`ownerSessionId:null` 的验收记录，但不进入执行子任务队列、不占并发；所有工作子任务通过后，用内部通知唤醒主会话直接对照原始需求检查并 `codrive_verify`。`coordinator.js` 的 `mainRoutingPrompt` 第 5–7 条明确主会话是纯拆解/协调/分派，派完立即结束、不轮询、不 sleep；新原话逐条立即增量派发，最终由主会话亲自验收，不再交给另一个 worker。
+- **证据与验证**：`test/live-activity.test.mjs` 3 项覆盖快照字段边界、隐私过滤、生成器透传/禁用旁路、上限及释放；`test/orchestration.test.mjs` 增加主会话即时插入用例和最终集成不占槽回归；`test/coordinator-prompt.test.mjs` 校验提示。`npm run check` 与 `npm test` **126 项通过 / 0 失败**。`scripts/ui-smoke.mjs` 注入真实形状的宿主状态和流式事件，断言任务卡出现实时阶段、中文工具文案、文字进展且无 secret，完成后清除；随后模拟运行中主会话 inbox 连续 arrivals，断言按顺序移除下一轮队列、进入下一步、steer 一次且计划复核仅触发一次。UI smoke 使用临时 stateDir，不访问网络。
+- **当前源码规模**（`wc -l`，仅作改前核对）：`index.js` 2289、`client.js` 3747、`lib/live-activity.js` 178、`lib/primary-inbox.js` 33、`lib/coordinator.js` 193、`scripts/ui-smoke.mjs` 1236。改代码后同步 `package.json` 描述、README 顶部与 testing 基线、本文件入口和数字；真实宿主重载后再确认实际页面显示，不把离线测试当实际运行结果。
 
 ## v0.29.0：原话直发，只在计划分歧时明显提醒
 

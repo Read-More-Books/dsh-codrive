@@ -35,6 +35,8 @@ import { analyzeRequest } from './lib/intake.js';
 import { deriveAttention } from './lib/attention.js';
 import { createInputReviews, requestInputReview, requestPlanReview } from './lib/input-review.js';
 import { createContinuity, deliveryGate, postReviewContext } from './lib/continuity.js';
+import { createLiveActivity, attachLiveActivity } from './lib/live-activity.js';
+import { steerPrimaryUserMessage } from './lib/primary-inbox.js';
 import {
   createJournal, currentSpec, diffSpecs, renderDiff, renderSpec,
   searchHistory,
@@ -850,6 +852,15 @@ function onInboxInserted(ctx, prefs, store, journal, continuity, { agent, messag
     if (!workspace) return;
     const c = journal.load(workspace);
     if (c.primary?.sessionId !== agent.id) return;
+    if (isSessionPaused(ctx, agent.id)) return;
+    // The primary session is the coordinator, so human follow-ups must not sit
+    // behind its current turn. Only the host's own running message in nextTurn
+    // is moved; workers, unbound sessions and idle sessions are untouched.
+    try {
+      if (steerPrimaryUserMessage(agent, message)) return;
+    } catch (error) {
+      logWarn(ctx, '[codrive] 主会话消息即时插队失败，保留原队列:', errText(error));
+    }
     const state = store.load(workspace);
     if (!state.goal?.text && !(state.lanes || []).length && !(c.specs || []).length) return;
     const messageId = typeof message.id === 'string' && message.id ? message.id : `anon-${Date.now()}`;
@@ -880,8 +891,9 @@ function onInboxInserted(ctx, prefs, store, journal, continuity, { agent, messag
 }
 
 // Once every work lane has passed real verification, hand the merged result
-// back to the main session as an explicit integration task. A coordinator
-// saying "all done" is not enough: this final lane must pass its own checks.
+// back to the main session. Final coordination belongs to the main session,
+// not to another worker in the execution queue. The integration record keeps
+// the same delivery gate and evidence trail without consuming a worker slot.
 function ensureIntegrationLane(ctx, store, journal, continuity, workspace) {
   if (!continuity) return null;
   const state = store.load(workspace);
@@ -900,13 +912,24 @@ function ensureIntegrationLane(ctx, store, journal, continuity, workspace) {
     acceptance: '所有工作产物已实际整合，端到端结果符合原始目标；验收证据可核对，不能只汇总自报完成。',
     acceptanceItems: [{ id: 'integration-e2e', text: '所有工作产物已实际整合；按原目标完成端到端验证并记录真实证据。' }],
   };
-  const { lane } = store.addLane(workspace, newLaneInput(workspace, agent, { id: 'auto-integration', text: brief, rootSessionId: agent.id }, extra), { role: 'agent', name: '共驾台' });
-  continuity.touchProject(workspace, store.load(workspace), c, { latest: '所有子任务已验收，自动进入总控集成' });
-  schedulePump(ctx, store, workspace);
+  const { lane } = store.addLane(workspace, newLaneInput(workspace, agent, { text: brief, rootSessionId: agent.id }, extra), { role: 'agent', name: '共驾台' });
+  // No ownerSessionId and never scheduled: this is the main coordinator's
+  // responsibility, not a queued execution lane. Keep status running until
+  // the main session records actual verification evidence.
+  store.patchLane(workspace, lane.id, { status: 'running', ownerName: '主会话 · 最终协调', startedAt: new Date().toISOString(), endedAt: null }, '主会话直接负责最终集成，不占用执行队列');
+  continuity.touchProject(workspace, store.load(workspace), c, { latest: '所有子任务已验收，等待主会话最终集成验证' });
+  const notice = [
+    `【共驾台 · 最终集成交接｜${lane.id}】`,
+    brief,
+    `本次最终集成由你主会话直接负责，不占执行队列；不要再次分派。检查完成后调用 codrive_verify，laneId="${lane.id}"，逐项提交真实证据（验收项 integration-e2e）。`,
+  ].join('\n');
+  void deliverAnswer(ctx, agent.id, notice, { kind: 'codrive-integration', summary: '所有子任务已验收，主会话请直接做最终集成验证' }).then((result) => {
+    if (!result.delivered) logWarn(ctx, '[codrive] 未能唤醒主会话做最终集成:', result.error);
+  }).catch((error) => logWarn(ctx, '[codrive] 最终集成交接失败:', errText(error)));
   return lane;
 }
 
-async function rpc(ctx, prefs, store, journal, method, body, onUpdateIntervalChange, reviews, continuity) {
+async function rpc(ctx, prefs, store, journal, method, body, onUpdateIntervalChange, reviews, continuity, live) {
   if (method === 'settings') return { settings: settingsPayload(ctx, prefs, store, body.sessionId) };
   if (method === 'set_settings') {
     if (body.enabled !== undefined && typeof body.enabled !== 'boolean') throw new CoDriveError('INVALID_FIELD', 'enabled 必须是布尔值');
@@ -957,7 +980,9 @@ async function rpc(ctx, prefs, store, journal, method, body, onUpdateIntervalCha
     if (continuity) continuity.touchProject(workspace, state, c);
     return {
       state: {
-        ...state, laneQueue: laneQueueFor(ctx, state),
+        ...state,
+        lanes: (state.lanes || []).map((lane) => ({ ...lane, live: live ? live.snapshot(lane.ownerSessionId) : null })),
+        laneQueue: laneQueueFor(ctx, state),
         eventLimit: prefs.eventLimit,
         userDictionary: prefs.userDictionary.slice(),
         inputReviews,
@@ -1419,7 +1444,7 @@ function sendJson(res, status, payload) {
   res.end(JSON.stringify(payload));
 }
 
-function makeHandler(ctx, prefs, store, journal, updates, onUpdateIntervalChange, reviews, updateRuntime, continuity) {
+function makeHandler(ctx, prefs, store, journal, updates, onUpdateIntervalChange, reviews, updateRuntime, continuity, live) {
   return async function handleCodrive(req, res) {
     try {
       if (req.method !== 'POST') {
@@ -1478,7 +1503,7 @@ function makeHandler(ctx, prefs, store, journal, updates, onUpdateIntervalChange
         sendJson(res, 200, { ok: true, update: updateRuntime.decorate(update) });
         return;
       }
-      const result = await rpc(ctx, prefs, store, journal, method, body, onUpdateIntervalChange, reviews, continuity);
+      const result = await rpc(ctx, prefs, store, journal, method, body, onUpdateIntervalChange, reviews, continuity, live);
       sendJson(res, 200, { ok: true, ...result });
     } catch (error) {
       if (error instanceof CoDriveError) {
@@ -1721,6 +1746,7 @@ export function apply(ctx, config = {}) {
   const prefs = createPrefs(configRoot ? { root: configRoot } : {});
   const reviews = createInputReviews(configRoot ? { root: configRoot } : {});
   const continuity = createContinuity(configRoot ? { root: configRoot } : {});
+  const live = createLiveActivity();
   PREFS.set(ctx, prefs);
   // A positive config interval is kept as the initial test/embedding override.
   // Otherwise the persisted user choice (six hours by default) owns the timer.
@@ -1875,13 +1901,14 @@ export function apply(ctx, config = {}) {
         if (!lane) return `codrive_verify 失败：找不到任务 ${String(args.laneId || '').slice(0, 40)}。`;
         if (lane.ownerSessionId && lane.ownerSessionId === exec?.agent?.id) return 'codrive_verify 失败：验收者不能是结果的作者。';
         const structured = Array.isArray(lane.acceptanceItems) && lane.acceptanceItems.length > 0;
+        const coordinatorIntegration = lane.kind === 'integration' && !lane.ownerSessionId;
         if (!structured && args.verdict === 'accepted') {
-          if (lane.status !== 'done') return `codrive_verify：${lane.id} 当前${LANE_STATUSES[lane.status] || lane.status}，只能验收已完成自报的任务。`;
+          if (lane.status !== 'done' && !coordinatorIntegration) return `codrive_verify：${lane.id} 当前${LANE_STATUSES[lane.status] || lane.status}，只能验收已完成自报的任务。`;
           if (lane.verificationStatus === 'stale') return `codrive_verify：${lane.id} 的需求基线已被新版设计修改，旧结果不能直接通过；请通知其按新验收条件重新验证/返工。`;
           if (lane.verificationStatus === 'accepted') return `codrive_verify：${lane.id} 已经验收通过，没有重复记账。`;
         }
         if (structured && args.verdict === 'accepted') {
-          if (lane.status !== 'done') return `codrive_verify：${lane.id} 当前${LANE_STATUSES[lane.status] || lane.status}，只能验收已完成自报的任务。`;
+          if (lane.status !== 'done' && !coordinatorIntegration) return `codrive_verify：${lane.id} 当前${LANE_STATUSES[lane.status] || lane.status}，只能验收已完成自报的任务。`;
           if (lane.verificationStatus === 'accepted' && summarizeAcceptance(lane).status === 'accepted') return `codrive_verify：${lane.id} 已经验收通过，没有重复记账。`;
         }
         if (args.verdict === 'rejected' && ['cancelled'].includes(lane.status)) return `codrive_verify：${lane.id} 已被取消，无需验收。`;
@@ -1902,7 +1929,10 @@ export function apply(ctx, config = {}) {
         const verification = { laneId: lane.id, verdict: args.verdict, specVersion: spec?.id || lane.specVersion || c.currentSpecId || null, summary: args.summary, evidence: args.evidence || '', by, ...(structured ? { checks } : {}) };
         journal.addVerification(workspace, verification, actorOf(exec));
         if (args.verdict === 'accepted') {
-          store.patchLane(workspace, lane.id, { verificationStatus: 'accepted', resultStatus: 'accepted', verification: { ...verification, at } }, `${lane.id} 已验收通过：${String(args.summary).slice(0, 120)}`);
+          store.patchLane(workspace, lane.id, {
+            verificationStatus: 'accepted', resultStatus: 'accepted', verification: { ...verification, at },
+            ...(coordinatorIntegration ? { status: 'done', endedAt: at } : {}),
+          }, `${lane.id} 已验收通过：${String(args.summary).slice(0, 120)}`);
           let integration = null;
           try { integration = ensureIntegrationLane(ctx, store, journal, continuity, workspace); }
           catch (error) { logWarn(ctx, '[codrive] 自动创建集成任务失败:', errText(error)); }
@@ -2240,15 +2270,18 @@ export function apply(ctx, config = {}) {
   });
 
   if (typeof ctx.on === 'function') {
+    const detachLive = attachLiveActivity(ctx, live, { enabled: () => prefs.enabled });
     ctx.on('agent/inbox/inserted', (payload) => onInboxInserted(ctx, prefs, store, journal, continuity, payload));
     ctx.on('subagent/end', (info) => {
+      live.finish(info);
       if (!prefs.enabled) return;
       void onSubagentFinished(ctx, store, info).catch((error) => logWarn(ctx, '[codrive] 处理 subagent/end 失败:', errText(error)));
     });
+    if (typeof detachLive === 'function' && typeof ctx.effect === 'function') ctx.effect(() => detachLive);
   }
 
   if (ctx.webServer?.register) {
-    const handler = makeHandler(ctx, prefs, store, journal, updates, applyUpdateInterval, reviews, updateRuntime, continuity);
+    const handler = makeHandler(ctx, prefs, store, journal, updates, applyUpdateInterval, reviews, updateRuntime, continuity, live);
     ctx.effect(() => ctx.webServer.register({ kind: 'prefix', path: '/codrive/api', handler }));
   } else {
     logWarn(ctx, '[codrive] webServer 不可用：只看简报工具时无妨，但界面面板不可用');

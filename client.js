@@ -546,6 +546,14 @@ window.__ModuleLoader__.load({
 .cdv-lane-status[data-status="done"]{background:rgba(22,163,74,.13);color:#15803d;}
 .cdv-lane-status[data-status="failed"]{background:rgba(220,38,38,.12);color:#dc2626;}
 .cdv-lane-text{font-size:12.5px;line-height:1.65;color:var(--dsw-alias-label-secondary,#5b6472);white-space:pre-wrap;word-break:break-word;}
+.cdv-live{display:flex;flex-wrap:wrap;align-items:center;gap:5px 7px;padding:7px 9px;border-radius:8px;background:rgba(77,107,254,.075);border:1px solid rgba(77,107,254,.18);font-size:12px;line-height:1.55;color:var(--dsw-alias-label-secondary,#5b6472);}
+.cdv-live-dot{width:7px;height:7px;flex:none;border-radius:50%;background:#4d6bfe;box-shadow:0 0 0 3px rgba(77,107,254,.13);animation:cdv-live-pulse 1.6s ease-in-out infinite;}
+.cdv-live b{font-weight:650;color:#3554d1;}
+.cdv-live-tool{font-size:11.5px;padding:1px 6px;border-radius:5px;background:rgba(77,107,254,.11);color:#3554d1;}
+.cdv-live-elapsed{margin-left:auto;font-size:11px;color:var(--dsw-alias-label-tertiary,#8a94a3);font-variant-numeric:tabular-nums;}
+.cdv-live-text{flex-basis:100%;white-space:pre-wrap;overflow-wrap:anywhere;max-height:5em;overflow:auto;color:var(--dsw-alias-label-primary,#1f2328);}
+@keyframes cdv-live-pulse{50%{opacity:.4;box-shadow:0 0 0 5px rgba(77,107,254,.04);}}
+@media (prefers-reduced-motion:reduce){.cdv-live-dot{animation:none;}}
 .cdv-lane-meta{display:flex;align-items:center;gap:6px;flex-wrap:wrap;font-size:11.5px;line-height:1.5;color:var(--dsw-alias-label-tertiary,#8a94a3);}
 .cdv-lane-output{font-size:12.5px;line-height:1.68;white-space:pre-wrap;word-break:break-word;overflow-wrap:anywhere;max-height:260px;overflow-y:auto;padding:9px 10px;border-radius:9px;background:var(--dsw-alias-bg-layer-2,rgba(128,128,128,.07));color:var(--dsw-alias-label-primary,#1f2328);}
 .cdv-lane-updates{display:flex;flex-direction:column;gap:5px;padding-top:7px;border-top:1px dashed var(--dsw-alias-border-l2,rgba(128,128,128,.22));}
@@ -2032,10 +2040,10 @@ window.__ModuleLoader__.load({
       const projects = Array.isArray(view.projects) ? view.projects : [];
       const gate = view.deliveryGate || {};
       const gateText = {
-        needs_integration: '子任务已全部通过验收，主会话正在自动创建总控集成与最终验证任务。',
-        integrating: '最终总控正在整合全部产物并做端到端验证；完成前不算整项交付完成。',
-        verified: '最终总控已完成集成验证。以下为它记录的真实证据。',
-        blocked: '最终总控验证未通过或存在阻塞，需要处理后再交付。',
+        needs_integration: '子任务已全部通过验收，主会话将直接做最终集成与验证（不占执行队列）。',
+        integrating: '主会话正在做最终集成与端到端验证；完成前不算整项交付完成。',
+        verified: '主会话已完成最终集成验证。以下为它记录的真实证据。',
+        blocked: '主会话的最终验证未通过或存在阻塞，需要处理后再交付。',
       }[gate.status];
       const acknowledge = async (id) => {
         if (acking) return;
@@ -2632,6 +2640,9 @@ window.__ModuleLoader__.load({
                 const laneBusy = (key) => busy === `${key}:${lane.id}`;
                 const waitingFor = Array.isArray(lane.dependsOn) && lane.dependsOn.length ? lane.dependsOn.join('、') : '';
                 const updates = Array.isArray(lane.updates) ? lane.updates : [];
+                const live = lane.live && status === 'running' ? lane.live : null;
+                const livePhase = { starting: '正在启动', thinking: '正在思考', writing: '正在撰写进展', tool: '正在操作', 'tool-result': '正在整理结果', finishing: '正在收尾' }[live?.phase] || '正在处理';
+                const liveSeconds = live ? Math.max(0, Math.floor((live.elapsedMs || 0) / 1000)) : 0;
                 return h(
                   'article',
                   { key: lane.id, className: 'cdv-lane', 'data-status': status, 'data-next': isNext ? 'true' : undefined, 'data-verified': lane.verificationStatus === 'accepted' ? 'true' : undefined, 'data-testid': `lane-${lane.id}` },
@@ -2649,6 +2660,13 @@ window.__ModuleLoader__.load({
                     isNext && h('span', { className: 'cdv-chip cdv-chip-brand', 'data-testid': `lane-next-${lane.id}` }, '下一位'),
                   ),
                   (lane.text || lane.brief) && h('div', { className: 'cdv-lane-text', title: [lane.text, lane.brief].filter(Boolean).join('\n\n') }, excerpt(lane.brief || lane.text, 280)),
+                  live && h('div', { className: 'cdv-live', 'data-testid': `lane-live-${lane.id}`, 'data-phase': live.phase || 'working', 'aria-label': `${lane.id} 实时进展：${livePhase}${live.tool ? `，工具 ${live.tool}` : ''}` },
+                    h('span', { className: 'cdv-live-dot', 'aria-hidden': 'true' }),
+                    h('b', null, livePhase),
+                    live.tool && h('span', { className: 'cdv-live-tool' }, live.tool),
+                    h('span', { className: 'cdv-live-elapsed' }, liveSeconds < 60 ? `${liveSeconds}s` : `${Math.floor(liveSeconds / 60)}m ${liveSeconds % 60}s`),
+                    live.text && h('span', { className: 'cdv-live-text' }, live.text),
+                  ),
                   lane.acceptance && h('div', { className: 'cdv-hint' }, `验收条件：${lane.acceptance}`),
                   renderAcceptance(lane),
                   queueInfo && h('div', { className: 'cdv-queue-reason', 'data-code': queueInfo.code, 'data-testid': `lane-why-${lane.id}` }, h('b', null, '为什么排在这里'), h('span', null, queueInfo.reason)),
@@ -2971,7 +2989,7 @@ window.__ModuleLoader__.load({
       const sessionId = props.sessionId;
       const info = typeof props.useTabInfo === 'function' ? props.useTabInfo() : null;
       const visible = !info || !info.tab || info.tab.visible !== false;
-      const { view, error, refresh, busy, mutate, flash, setFlash } = useCodriveData(sessionId, 4000);
+      const { view, error, refresh, busy, mutate, flash, setFlash } = useCodriveData(sessionId, 1200);
       const updateNotice = useUpdateStatus();
       const [tab, setTab] = useState(() => readTab(sessionId));
       const [attentionFocus, setAttentionFocus] = useState(0);

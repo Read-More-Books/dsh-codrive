@@ -20,7 +20,7 @@ import { archiveResponse, makeUpdateArchive } from '../test/update-fixture.mjs';
 const here = dirname(fileURLToPath(import.meta.url));
 const project = dirname(here);
 const pkg = JSON.parse(readFileSync(join(project, 'package.json'), 'utf8'));
-const SMOKE_LATEST = '0.29.1'; // 模拟的远端新版必须严格新于本地 package.version
+const SMOKE_LATEST = '0.30.1'; // 模拟的远端新版必须严格新于本地 package.version
 const SMOKE_CURRENT = pkg.version;
 const edge = process.env.EDGE_PATH || 'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe';
 const reactDir = process.env.DSH_REACT_LIB || 'D:/DeepSeek Harness/resources/app/dsh/node_modules/@deepseek-ai/dsh-client-ui-react/lib';
@@ -439,8 +439,38 @@ try {
   await evaluate(`T.click('任务台', T.panel())`);
   await waitFor('collab card shows scoped worker, P2, binding and explanation', () => evaluate(`(() => { const l = document.querySelector('[data-testid="lane-l-1"]'); const w = document.querySelector('[data-testid="lane-why-l-1"]'); return !!l && l.dataset.status === 'running' && l.textContent.includes('设置页按钮改蓝') && l.textContent.includes('P2') && l.textContent.includes('spec-v1') && l.textContent.includes('r-1') && !!w && w.dataset.code === 'running'; })()`));
 
-  // Worker can write its own bounded handoff; it cannot self-accept.
+  // v0.31: real host events feed the row while the worker is still running.
+  // The browser receives assistant deltas and a tool name, never hidden
+  // reasoning or tool arguments, through the real plugin route and poll.
   const childId = st.lanes[0].ownerSessionId;
+  const emitHost = (event, ...args) => { for (const listener of listeners.get(event) || []) listener(...args); };
+  emitHost('agent/status', { agent: { id: childId }, status: 'running' });
+  emitHost('session/event', { id: childId }, { type: 'turn/start' });
+  const secretReasoning = 'SECRET-REASONING-DO-NOT-RENDER';
+  const secretArgument = 'SECRET-TOOL-ARGUMENT-DO-NOT-RENDER';
+  const streamHandler = (listeners.get('llm/stream') || [])[0];
+  assert.equal(typeof streamHandler, 'function', 'the plugin observes the real model-stream waterfall');
+  const observed = streamHandler({ sessionId: childId }, () => (async function* () {
+    yield { type: 'reasoning-delta', index: 0, text: secretReasoning };
+    yield { type: 'text-delta', index: 1, text: '正在检查登录配置' };
+    yield { type: 'tool-call-delta', index: 2, name: 'read_file', argumentsDelta: secretArgument };
+    yield { type: 'finish', reason: 'tool_use' };
+  })());
+  for await (const _chunk of observed) { /* consume the wrapped host stream */ }
+  let liveState;
+  await waitFor('lane live activity is served as read-only data while still running', async () => {
+    liveState = (await apiState()).lanes[0].live;
+    return liveState?.phase === 'tool' && liveState.tool === 'read_file' && liveState.text.includes('正在检查登录配置');
+  });
+  assert.doesNotMatch(JSON.stringify(liveState), /SECRET-REASONING|SECRET-TOOL-ARGUMENT/);
+  await waitFor('running task card shows what the child is doing and hides internal details', () => evaluate(`(() => {
+    const live = document.querySelector('[data-testid="lane-live-l-1"]');
+    return !!live && live.dataset.phase === 'tool' && live.textContent.includes('正在检查登录配置')
+      && live.textContent.includes('read_file') && live.textContent.includes('正在操作')
+      && !live.textContent.includes('SECRET-REASONING') && !live.textContent.includes('SECRET-TOOL-ARGUMENT');
+  })()`));
+
+  // Worker can write its own bounded handoff; it cannot self-accept.
   out = await tool('codrive_lane', { action: 'checkpoint', summary: '按钮颜色已实现并补充截图脚本', verified: '组件测试 3/3 通过', open: '需主会话看真实截图', next: '等待主会话验收' }, childId);
   assert.match(out, /交接点 v1/);
   assert.match(await tool('codrive_verify', { laneId: 'l-1', verdict: 'accepted', summary: '子会话自称完成', evidence: '无' }, childId), /只由唯一主会话|主会话/);
@@ -450,6 +480,7 @@ try {
   // Completion is only a self report until the main verifies with evidence.
   subagentRuntime.finish(childId, 'completed', '实现完成：主按钮 #2563eb，附截图 screenshot.png。');
   await waitFor('finished worker becomes done but not accepted', async () => { const s = await apiState(); return s.lanes[0].status === 'done' && s.lanes[0].verificationStatus === 'pending' && s.lanes[0].lastOutput.includes('screenshot.png'); });
+  assert.equal((await apiState()).lanes[0].live, null, 'the finished worker leaves no stale live progress behind');
   await waitFor('UI labels completion as self-reported, not accepted', () => evaluate(`(() => { const l = document.querySelector('[data-testid="lane-l-1"]'); return !!l && l.dataset.status === 'done' && !document.querySelector('[data-testid="lane-verified-l-1"]') && l.textContent.includes('自报结果（待主会话验收）'); })()`));
   assert.equal(await evaluate(`localStorage.getItem('codrive.activeTab.v1:sess-ui')`), 'flow', 'active tab is persisted across plugin hot reloads');
   await evaluate(`window.dispatchEvent(new KeyboardEvent('keydown',{key:'C',altKey:true,shiftKey:true,bubbles:true}))`);
@@ -932,6 +963,49 @@ try {
   });
   modelQueue.length = 0;
 
+  // v0.31: the bound main session is a dispatcher. A follow-up the host first
+  // put in nextTurn moves to nextStep through the real public inbox API and
+  // keeps the exact host-owned message; no user turn or duplicate is created.
+  const primaryAgent = sessions.get('sess-ui');
+  const followUp = {
+    id: 'ui-human-follow-up', role: 'user', source: { kind: 'user' },
+    content: [{ type: 'text', text: '新的独立任务：继续用并行子会话做。' }],
+  };
+  primaryAgent.status = 'running';
+  primaryAgent.inbox = {
+    nextTurn: [followUp], nextStep: [],
+    remove(id) {
+      const at = this.nextTurn.findIndex((item) => item.id === id);
+      if (at < 0) return false;
+      this.nextTurn.splice(at, 1);
+      return true;
+    },
+  };
+  let steeredFollowUps = 0;
+  primaryAgent.steer = (message) => {
+    assert.equal(message, followUp, 'the host steers the exact original human message');
+    primaryAgent.inbox.nextStep.push(message);
+    steeredFollowUps += 1;
+    emitHost('agent/inbox/inserted', { agent: primaryAgent, message });
+  };
+  try {
+    modelQueue.push(JSON.stringify({ needsChoice: false, summary: '补充任务，不与当前计划冲突。' }));
+    const callsBeforeFollowUp = modelCalls;
+    emitHost('agent/inbox/inserted', { agent: primaryAgent, message: followUp });
+    await waitFor('the bound coordinator receives a human follow-up without waiting behind its turn', async () => {
+      const s = await apiState();
+      return primaryAgent.inbox.nextTurn.length === 0
+        && primaryAgent.inbox.nextStep.length === 1 && primaryAgent.inbox.nextStep[0] === followUp
+        && steeredFollowUps === 1 && modelCalls === callsBeforeFollowUp + 1
+        && s.postReviews.some((r) => r.messageId === followUp.id);
+    });
+    assert.equal(primaryAgent.inbox.nextTurn.length, 0, 'nothing is left waiting for a whole extra turn');
+  } finally {
+    delete primaryAgent.status;
+    delete primaryAgent.inbox;
+    delete primaryAgent.steer;
+  }
+
   // v0.22: a real progress plan is written by the main agent tool, then the
   // native sidebar shows step-level status. Only the buttons in that UI can
   // verify or reopen; the assistant's tool can only submit evidence.
@@ -1145,7 +1219,7 @@ try {
       && await evaluate(`!([...document.querySelectorAll('[data-testid="flow-question-list"] .cdv-qcard')].some((c) => c.textContent.includes(${JSON.stringify(deskQuestion)})))`);
   });
 
-  console.log('UI smoke OK v0.29.0: native Enter delivers the raw message once without model preflight or confirmation; after a real inbox delivery the model checks plan continuity and a concrete plan conflict raises a high-contrast red alert; closing the alert keeps the raw message intact. Existing real UI regressions still cover update download, acceptance evidence, live coordination and reconnect.');
+  console.log('UI smoke OK v0.30.0: the lane shows live host-progress events without exposing reasoning or tool arguments, clears them when done, and a running primary session receives consecutive user messages immediately instead of leaving them queued. Existing real UI regressions still cover post-send plan alerts, update download, acceptance evidence and reconnect.');
   console.log(`Final fixture v${st.version}: raw words=${(await apiState()).journal.rawCount}, design versions=${st.design.versions.length}, lanes=${st.lanes.length}, policy=${st.policy.mode}; ${prompts.length} prompts queued to main only.`);
 } catch (error) {
   console.error('UI smoke FAILED:', error.stack || error);

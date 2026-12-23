@@ -32,12 +32,38 @@ function harness(options = {}) {
   const warnings = [];
   const inbox = [];
   let seq = 0;
-  if (options.liveInbox) {
+  const emit = (event, ...args) => listeners.get(event)?.(...args);
+  if (options.liveInbox || options.humanInbox) {
     for (const id of ['sess-a', 'sess-b']) {
       const root = sessions.get(id);
       root.status = options.rootStatus || 'running';
-      root.steer = (message) => inbox.push({ id, mode: 'steer', message });
-      root.followup = (message) => inbox.push({ id, mode: 'followup', message });
+      root.steer = (message) => {
+        inbox.push({ id, mode: 'steer', message });
+        if (options.humanInbox) {
+          root.inbox.nextStep.push(message);
+          emit('agent/inbox/inserted', { agent: root, message });
+        }
+      };
+      root.followup = (message) => {
+        inbox.push({ id, mode: 'followup', message });
+        if (options.humanInbox) {
+          root.inbox.nextTurn.push(message);
+          emit('agent/inbox/inserted', { agent: root, message });
+        }
+      };
+      if (options.humanInbox) {
+        root.inbox = {
+          nextTurn: [], nextStep: [],
+          remove(id) {
+            const index = [...this.nextTurn, ...this.nextStep].findIndex((item) => item.id === id);
+            if (index < 0) return false;
+            const turnIndex = this.nextTurn.findIndex((item) => item.id === id);
+            if (turnIndex >= 0) this.nextTurn.splice(turnIndex, 1);
+            else this.nextStep.splice(index - this.nextTurn.length, 1);
+            return true;
+          },
+        };
+      }
     }
   }
   const subagents = {
@@ -127,7 +153,7 @@ function harness(options = {}) {
     }
     throw new Error(`timed out waiting for ${label}`);
   };
-  return { base, dirA, dirB, sessions, tools, prompts, deliveries, inbox, activations, sent, interrupts, warnings, post, execFor, end, stateOf, waitFor, activeByRoot, subagents };
+  return { base, dirA, dirB, sessions, tools, prompts, deliveries, inbox, activations, sent, interrupts, warnings, post, execFor, end, stateOf, waitFor, activeByRoot, subagents, emit };
 }
 
 async function firstLane(h, text = '实现登录页面并运行测试') {
@@ -355,11 +381,14 @@ test('main-only update, design revision invalidation, restore-as-new-version and
   await saveDesign(h, v4, { parentVersion: 'spec-v3', changeKind: 'amend', changeSummary: '恢复蓝色并新增文档任务', sourceUtteranceIds: ['u-3'] });
   await h.tools.get('codrive_dispatch').execute({ utteranceId: 'u-3', action: 'create', title: '更新文档', brief: '只更新 README 的使用章节', requirementIds: ['r-3'], acceptance: '文档存在对应章节' }, h.execFor('sess-a'));
   await h.waitFor(() => h.activations.length === 2, 'second worker');
-  const vetoed = await h.tools.get('codrive_dispatch').execute({ utteranceId: 'u-3', action: 'veto', targetLaneId: 'l-2' }, h.execFor('sess-a'));
-  assert.match(vetoed, /已否决并取消 l-2/);
+  st = await h.stateOf();
+  const docsLane = st.lanes.find((l) => l.title === '更新文档');
+  assert.ok(docsLane, 'the new work lane is created independently of the main-session integration record');
+  const vetoed = await h.tools.get('codrive_dispatch').execute({ utteranceId: 'u-3', action: 'veto', targetLaneId: docsLane.id }, h.execFor('sess-a'));
+  assert.match(vetoed, /已否决并取消/);
   assert.ok(h.interrupts.some((x) => x.id === h.activations[1].childId && x.opts.kind === 'user'));
   st = await h.stateOf();
-  assert.equal(st.lanes.find((l) => l.id === 'l-2').status, 'cancelled');
+  assert.equal(st.lanes.find((l) => l.id === docsLane.id).status, 'cancelled');
   assert.notEqual(st.lanes.find((l) => l.id === 'l-1').status, 'cancelled');
 });
 
@@ -537,6 +566,38 @@ test('u-3: internal routing uses the live Agent inbox immediately, never a delay
   assert.equal(h.deliveries.length, 0);
 });
 
+test('the bound primary receives human follow-ups immediately instead of leaving them queued', async () => {
+  const h = harness({ humanInbox: true });
+  await h.post('state', { sessionId: 'sess-a' });
+  const main = h.sessions.get('sess-a');
+  const other = h.sessions.get('sess-b');
+  const human = (id, text) => ({ id, role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text }] });
+
+  const first = human('human-next-turn', '先别继续原来的，马上改做这个');
+  main.inbox.nextTurn.push(first);
+  h.emit('agent/inbox/inserted', { agent: main, message: first });
+  assert.deepEqual(main.inbox.nextTurn, [], 'the human message no longer waits for a whole extra turn');
+  assert.equal(main.inbox.nextStep[0], first, 'the exact host-owned message is moved without cloning or editing');
+  assert.equal(h.inbox.filter((item) => item.message === first).length, 1, 'only the host message is steered once');
+
+  const second = human('human-second', '再补一个独立任务');
+  main.inbox.nextTurn.push(second);
+  h.emit('agent/inbox/inserted', { agent: main, message: second });
+  assert.deepEqual(main.inbox.nextTurn, []);
+  assert.deepEqual(main.inbox.nextStep, [first, second], 'follow-ups keep their original arrival order');
+
+  const workerLike = human('not-main', '别人的消息不能动');
+  other.inbox.nextTurn.push(workerLike);
+  h.emit('agent/inbox/inserted', { agent: other, message: workerLike });
+  assert.deepEqual(other.inbox.nextTurn, [workerLike], 'a session bound to another workspace is untouched');
+
+  main.status = 'idle';
+  const idle = human('human-idle', '空闲时本来就会立即开始');
+  main.inbox.nextTurn.push(idle);
+  h.emit('agent/inbox/inserted', { agent: main, message: idle });
+  assert.deepEqual(main.inbox.nextTurn, [idle], 'idle turns start natively and are never touched');
+});
+
 test('v0.27 main routing prompt defaults to self closure and protects user attention', () => {
   const prompt = mainRoutingPrompt(
     { id: 'u-1', text: '按你建议改' },
@@ -548,4 +609,48 @@ test('v0.27 main routing prompt defaults to self closure and protects user atten
   assert.match(prompt, /不要把活设计、简报、确认表或验收清单交给用户维护/);
   assert.match(prompt, /具体内部实现由子 Agent 决策/);
   assert.match(prompt, /只有用户方向\/外部阻塞确实无法推导才打扰/);
+});
+
+test('final integration belongs to the main session and never consumes an execution slot', async () => {
+  const h = harness();
+  await h.post('state', { sessionId: 'sess-a' });
+  await h.post('utterance', { sessionId: 'sess-a', text: '改好主按钮并实际截图验收。' });
+  await saveDesign(h, {
+    title: '按钮改色', goals: ['主按钮改成蓝色'],
+    requirements: [{ id: 'r-1', text: '主按钮蓝色', acceptance: '截图证明颜色', kind: 'requirement', sources: ['u-1'] }],
+  }, { parentVersion: null, changeKind: 'initial', sourceUtteranceIds: ['u-1'] });
+  assert.match(await h.tools.get('codrive_dispatch').execute({
+    utteranceId: 'u-1', action: 'create', title: '改按钮', brief: '只改主按钮并截图。', requirementIds: ['r-1'],
+    acceptance: '真实截图满足要', acceptanceItems: [{ id: 'color', requirementId: 'r-1', text: '真实截图主按钮为蓝色' }],
+  }, h.execFor('sess-a')), /已创建 l-1/);
+  await h.waitFor(() => h.activations.length === 1, 'one worker');
+  h.end('child-1', 'completed', '已改好');
+  await h.waitFor(async () => (await h.stateOf()).lanes[0]?.status === 'done', 'worker self report');
+
+  const verified = await h.tools.get('codrive_verify').execute({
+    laneId: 'l-1', verdict: 'accepted', summary: '截图与颜色符合', evidence: '检查实际截图，主按钮为蓝色',
+    checks: [{ itemId: 'color', verdict: 'accepted', evidence: '截图像素检查通过' }],
+  }, h.execFor('sess-a'));
+  assert.match(verified, /已记录 l-1 验收通过/);
+  let st = await h.stateOf();
+  let integration = st.lanes.find((lane) => lane.kind === 'integration');
+  assert.ok(integration, 'a main-owned integration record follows the last accepted worker');
+  assert.equal(integration.ownerSessionId, null);
+  assert.equal(integration.status, 'running');
+  assert.equal(h.activations.length, 1, 'no additional runtime agent was started');
+  assert.equal(h.interrupts.length, 0);
+  assert.ok(h.deliveries.some((item) => JSON.stringify(item).includes('最终集成交接')), 'the main session receives the integration handoff');
+  // A finished worker is no longer the blocker. Take the slot as if a new independent task arrived.
+  const slotsBefore = h.activations.length;
+  const accepted = await h.tools.get('codrive_verify').execute({
+    laneId: integration.id, verdict: 'accepted', summary: '已实际完成合并回归', evidence: '主会话运行端到端验证并核对原始目标与交付产物',
+    checks: [{ itemId: 'integration-e2e', verdict: 'accepted', evidence: '端到端运行结果与产物一致，覆盖原始需求' }],
+  }, h.execFor('sess-a'));
+  assert.match(accepted, new RegExp(`已记录 ${integration.id} 验收通过`));
+  st = await h.stateOf();
+  integration = st.lanes.find((lane) => lane.id === integration.id);
+  assert.equal(integration.status, 'done');
+  assert.equal(integration.verificationStatus, 'accepted');
+  assert.equal(h.activations.length, slotsBefore);
+  assert.equal(st.lanes.filter((lane) => lane.kind === 'integration').length, 1, 'an accepted integration is not queued or regenerated');
 });
