@@ -20,7 +20,7 @@ import { archiveResponse, makeUpdateArchive } from '../test/update-fixture.mjs';
 const here = dirname(fileURLToPath(import.meta.url));
 const project = dirname(here);
 const pkg = JSON.parse(readFileSync(join(project, 'package.json'), 'utf8'));
-const SMOKE_LATEST = '0.30.2'; // 模拟的远端新版必须严格新于本地 package.version
+const SMOKE_LATEST = '0.31.1'; // 模拟的远端新版必须严格新于本地 package.version
 const SMOKE_CURRENT = pkg.version;
 const edge = process.env.EDGE_PATH || 'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe';
 const reactDir = process.env.DSH_REACT_LIB || 'D:/DeepSeek Harness/resources/app/dsh/node_modules/@deepseek-ai/dsh-client-ui-react/lib';
@@ -978,46 +978,112 @@ try {
   });
   modelQueue.length = 0;
 
-  // v0.31: the bound main session is a dispatcher. A follow-up the host first
-  // put in nextTurn moves to nextStep through the real public inbox API and
-  // keeps the exact host-owned message; no user turn or duplicate is created.
+  // v0.31: a running bound main is a dispatcher, not a serial worker. Human
+  // follow-ups use the installed host's Stop-then-send primitives: cancel the
+  // active coordination with keepInbox, steer the exact original message,
+  // latch a wake after abort, and put it ahead of older queued turns. The
+  // plugin's own status pill must appear without a new assistant message.
   const primaryAgent = sessions.get('sess-ui');
+  const earlierStep = {
+    id: 'ui-earlier-steer', role: 'user', source: { kind: 'user' },
+    content: [{ type: 'text', text: '更早的原生下一步插话。' }],
+  };
+  const olderTurn = {
+    id: 'ui-older-turn', role: 'user', source: { kind: 'user' },
+    content: [{ type: 'text', text: '更早排队的下一轮任务。' }],
+  };
   const followUp = {
     id: 'ui-human-follow-up', role: 'user', source: { kind: 'user' },
     content: [{ type: 'text', text: '新的独立任务：继续用并行子会话做。' }],
   };
-  primaryAgent.status = 'running';
-  primaryAgent.inbox = {
-    nextTurn: [followUp], nextStep: [],
-    remove(id) {
-      const at = this.nextTurn.findIndex((item) => item.id === id);
-      if (at < 0) return false;
-      this.nextTurn.splice(at, 1);
-      return true;
-    },
+  const followUpTwo = {
+    id: 'ui-human-follow-up-2', role: 'user', source: { kind: 'user' },
+    content: [{ type: 'text', text: '连续补充：先回复我当前进度。' }],
   };
+  primaryAgent.status = 'running';
+  primaryAgent.abort = new AbortController();
+  primaryAgent.inbox = {
+    nextTurn: [olderTurn, followUp], nextStep: [earlierStep],
+    remove(id) {
+      for (const queue of [this.nextTurn, this.nextStep]) {
+        const at = queue.findIndex((item) => item.id === id);
+        if (at >= 0) { queue.splice(at, 1); return true; }
+      }
+      return false;
+    },
+    append(target, message) { this[target === 'next-turn' ? 'nextTurn' : 'nextStep'].push(message); },
+    prepend(target, message) { this[target === 'next-turn' ? 'nextTurn' : 'nextStep'].unshift(message); },
+  };
+  let wakeRequested = false;
   let steeredFollowUps = 0;
+  const hostCancels = [];
+  primaryAgent.cancel = (cause, options = {}) => {
+    hostCancels.push({ cause, options });
+    if (primaryAgent.status === 'running') {
+      if (!options.keepInbox) {
+        primaryAgent.inbox.nextTurn.length = 0;
+        primaryAgent.inbox.nextStep.length = 0;
+        wakeRequested = false;
+      }
+      if (!primaryAgent.abort.signal.aborted) primaryAgent.abort.abort(cause);
+    }
+  };
   primaryAgent.steer = (message) => {
-    assert.equal(message, followUp, 'the host steers the exact original human message');
-    primaryAgent.inbox.nextStep.push(message);
+    assert.ok(message === followUp || message === followUpTwo, 'the host steers only the exact original human messages');
+    const wakingAfterAbort = primaryAgent.status === 'running' && primaryAgent.abort.signal.aborted;
+    primaryAgent.inbox[wakingAfterAbort ? 'nextTurn' : 'nextStep'].push(message);
+    if (wakingAfterAbort) wakeRequested = true;
     steeredFollowUps += 1;
     emitHost('agent/inbox/inserted', { agent: primaryAgent, message });
   };
+  const receiptVisible = () => evaluate(`(() => {
+    const r = document.querySelector('[data-testid="codrive-entry-receipt"]');
+    if (!r) return false;
+    const box = r.getBoundingClientRect();
+    return r.dataset.delivery === 'preempted' && r.getAttribute('role') === 'status'
+      && r.getAttribute('aria-live') === 'polite' && box.width > 120 && box.height > 10
+      && r.textContent.includes('已收到新消息') && r.textContent.includes('优先插话')
+      && r.title.includes('取消需要宿主配合');
+  })()`);
   try {
     modelQueue.push(JSON.stringify({ needsChoice: false, summary: '补充任务，不与当前计划冲突。' }));
     const callsBeforeFollowUp = modelCalls;
     emitHost('agent/inbox/inserted', { agent: primaryAgent, message: followUp });
-    await waitFor('the bound coordinator receives a human follow-up without waiting behind its turn', async () => {
+    await waitFor('the first human follow-up preempts coordination, preserves pending input, and latches a wake', async () => {
       const s = await apiState();
-      return primaryAgent.inbox.nextTurn.length === 0
-        && primaryAgent.inbox.nextStep.length === 1 && primaryAgent.inbox.nextStep[0] === followUp
+      return hostCancels.length === 1 && hostCancels[0].cause.kind === 'user'
+        && hostCancels[0].options.keepInbox === true && primaryAgent.abort.signal.aborted && wakeRequested
+        && primaryAgent.inbox.nextStep.length === 1 && primaryAgent.inbox.nextStep[0] === earlierStep
+        && primaryAgent.inbox.nextTurn.length === 2
+        && primaryAgent.inbox.nextTurn[0] === followUp && primaryAgent.inbox.nextTurn[1] === olderTurn
         && steeredFollowUps === 1 && modelCalls === callsBeforeFollowUp + 1
         && s.postReviews.some((r) => r.messageId === followUp.id);
     });
-    assert.equal(primaryAgent.inbox.nextTurn.length, 0, 'nothing is left waiting for a whole extra turn');
+    await waitFor('the composer shows an immediate plugin-owned preemption receipt without a model reply', receiptVisible);
+
+    modelQueue.push(JSON.stringify({ needsChoice: false, summary: '连续补充，仍不与当前计划冲突。' }));
+    const callsBeforeSecond = modelCalls;
+    // Native follow-up first appends to nextTurn; the plugin then takes the
+    // same original object and puts the newest human input back at the head.
+    primaryAgent.inbox.nextTurn.push(followUpTwo);
+    wakeRequested = true;
+    emitHost('agent/inbox/inserted', { agent: primaryAgent, message: followUpTwo });
+    await waitFor('a second human follow-up preempts again without losing or clearing the first one', async () => {
+      const s = await apiState();
+      return hostCancels.length === 2 && wakeRequested
+        && primaryAgent.inbox.nextStep.length === 1 && primaryAgent.inbox.nextStep[0] === earlierStep
+        && primaryAgent.inbox.nextTurn.length === 3
+        && primaryAgent.inbox.nextTurn[0] === followUpTwo && primaryAgent.inbox.nextTurn[1] === followUp
+        && primaryAgent.inbox.nextTurn[2] === olderTurn
+        && steeredFollowUps === 2 && modelCalls === callsBeforeSecond + 1
+        && s.postReviews.some((r) => r.messageId === followUpTwo.id);
+    });
+    assert.equal(await receiptVisible(), true, 'the visible receipt remains while the newest message is pending');
   } finally {
     delete primaryAgent.status;
+    delete primaryAgent.abort;
     delete primaryAgent.inbox;
+    delete primaryAgent.cancel;
     delete primaryAgent.steer;
   }
 
@@ -1234,7 +1300,7 @@ try {
       && await evaluate(`!([...document.querySelectorAll('[data-testid="flow-question-list"] .cdv-qcard')].some((c) => c.textContent.includes(${JSON.stringify(deskQuestion)})))`);
   });
 
-  console.log('UI smoke OK v0.30.1: the More and Collapse controls use the blue utility palette in both states, and the remaining native UI regressions still pass.');
+  console.log('UI smoke OK v0.31.0: two consecutive human follow-ups preempt the bound main with host cancel+steer, preserve prior steering and arrival order, and show the visible preemption receipt; earlier UI regressions still pass.');
   console.log(`Final fixture v${st.version}: raw words=${(await apiState()).journal.rawCount}, design versions=${st.design.versions.length}, lanes=${st.lanes.length}, policy=${st.policy.mode}; ${prompts.length} prompts queued to main only.`);
 } catch (error) {
   console.error('UI smoke FAILED:', error.stack || error);

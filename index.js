@@ -36,7 +36,7 @@ import { deriveAttention } from './lib/attention.js';
 import { createInputReviews, requestInputReview, requestPlanReview } from './lib/input-review.js';
 import { createContinuity, deliveryGate, postReviewContext } from './lib/continuity.js';
 import { createLiveActivity, attachLiveActivity } from './lib/live-activity.js';
-import { steerPrimaryUserMessage } from './lib/primary-inbox.js';
+import { createPrimaryReceipts, prioritizePrimaryUserMessage } from './lib/primary-inbox.js';
 import {
   createJournal, currentSpec, diffSpecs, renderDiff, renderSpec,
   searchHistory,
@@ -67,7 +67,7 @@ const PAUSED_SESSIONS = new WeakMap();
 const DISABLED_TEXT = '共驾台已在「DSH 设置 → 共驾台」中停用。当前操作未执行；启用后再使用。';
 const PAUSED_TEXT = '共驾台已在当前会话暂时关闭。原生输入与任务继续由 DSH 管理；点击输入框旁的「恢复共驾台」即可继续协作。';
 const SETTINGS_READ_METHODS = new Set(['state', 'settings', 'set_settings', 'set_session_paused', 'set_workspace_override', 'cost_summary']);
-const PAUSE_ALLOWED_METHODS = new Set(['state', 'settings', 'set_settings', 'set_session_paused', 'intake_analyze', 'cost_summary']);
+const PAUSE_ALLOWED_METHODS = new Set(['state', 'settings', 'set_settings', 'set_session_paused', 'intake_analyze', 'cost_summary', 'primary_receipt']);
 
 // Read-only bridge to the installed dsh-cost-meter ledger. Costs are actual
 // recorded amounts, never estimated from tokens. Missing ledger => unavailable.
@@ -231,8 +231,9 @@ function renderMainContext(workspace, c, core) {
   return [
     `【共驾台 · 唯一主会话｜工作区 ${workspace.path}｜修订 ${core.version}.${c.version}】`,
     '开工或接手前先读最新状态：codrive_brief action=read（目标/共识/问题/任务/原话）；需要设计时 codrive_spec action=read。',
-    '你是本工作区唯一总协调者，完整原话与全局状态由你处理；执行子会话只拿自己的切片。流程：原话→codrive_spec save→codrive_dispatch→回执→实际检查后 codrive_verify。',
-    '关键任务可先用 codrive_progress action=plan 建立步骤，推进中用 start / update / complete 如实报告；complete 必须附实际证据，只会到「待核对」，写入「已验证」只能由用户在右侧栏核对。每轮回复用一句话报当前进度。',
+    '收到用户原话先立刻用一两句可见回复报当前状态：已完成什么/正在做什么/卡在哪/下一步由谁做；不要等工具或旧任务结束才开口。',
+    '你是管家，不是亲自干活的大员工：只理解需求、保存设计、codrive_dispatch 分派和验收；不亲自改项目代码、文档或配置，不跑长实现。唯一例外：子任务全部通过后的最终集成验证可在主会话实际检查并修复集成缺陷，须报真实证据；普通缺陷必须分派。',
+    '流程：原话→回执→codrive_spec save→codrive_dispatch→回执→实际检查后 codrive_verify。关键任务可用 codrive_progress action=plan 建步骤，推进中用 start / update / complete 如实报告；complete 必须附实际证据，只会到「待核对」，写入「已验证」只能由用户在右侧栏核对。每轮回复用一句话报当前进度。',
     '用户手写的目标与条目受保护；细节以工具返回与工具说明为准。',
   ].join('\n');
 }
@@ -842,7 +843,7 @@ function rawUserText(message) {
 // The browser's composer is no longer intercepted. Review is a read-only
 // consequence of the host's real inbox insertion, so it cannot alter, hold or
 // duplicate the words the user actually sent.
-function onInboxInserted(ctx, prefs, store, journal, continuity, { agent, message } = {}) {
+function onInboxInserted(ctx, prefs, store, journal, continuity, primaryReceipts, { agent, message } = {}) {
   if (!prefs.enabled || !continuity || !agent?.id || message?.source?.kind !== 'user') return;
   const raw = rawUserText(message);
   if (!raw) return;
@@ -853,14 +854,25 @@ function onInboxInserted(ctx, prefs, store, journal, continuity, { agent, messag
     const c = journal.load(workspace);
     if (c.primary?.sessionId !== agent.id) return;
     if (isSessionPaused(ctx, agent.id)) return;
-    // The primary session is the coordinator, so human follow-ups must not sit
-    // behind its current turn. Only the host's own running message in nextTurn
-    // is moved; workers, unbound sessions and idle sessions are untouched.
+    // The primary session is the coordinator, so a new human message must not
+    // sit behind its active turn. Only a real user message already accepted by
+    // the running, bound primary is prioritized; workers, unbound/paused/idle
+    // sessions are untouched. The plugin records its own receipt for the UI,
+    // never a synthetic assistant message, and never waits for modelRead.
+    let priority;
     try {
-      if (steerPrimaryUserMessage(agent, message)) return;
+      priority = prioritizePrimaryUserMessage(agent, message);
     } catch (error) {
-      logWarn(ctx, '[codrive] 主会话消息即时插队失败，保留原队列:', errText(error));
+      logWarn(ctx, '[codrive] 主会话消息优先送达失败，保留原队列:', errText(error));
     }
+    if (priority?.handled && priority.delivery !== 'already') {
+      primaryReceipts?.record(agent.id, { messageId: message.id, delivery: priority.delivery });
+      if (priority.error) logWarn(ctx, '[codrive] 主会话优先插入未完成，已保留原话并回退队列:', errText(priority.error));
+      if (priority.cancelError) logWarn(ctx, '[codrive] 主会话取消旧活动失败，保留已接受的新消息:', errText(priority.cancelError));
+      if (priority.orderError) logWarn(ctx, '[codrive] 主会话已收到新消息，但未能前置到队首:', errText(priority.orderError));
+      return;
+    }
+    if (priority?.error) logWarn(ctx, '[codrive] 主会话消息未能优先送达:', errText(priority.error));
     const state = store.load(workspace);
     if (!state.goal?.text && !(state.lanes || []).length && !(c.specs || []).length) return;
     const messageId = typeof message.id === 'string' && message.id ? message.id : `anon-${Date.now()}`;
@@ -929,7 +941,7 @@ function ensureIntegrationLane(ctx, store, journal, continuity, workspace) {
   return lane;
 }
 
-async function rpc(ctx, prefs, store, journal, method, body, onUpdateIntervalChange, reviews, continuity, live) {
+async function rpc(ctx, prefs, store, journal, method, body, onUpdateIntervalChange, reviews, continuity, live, primaryReceipts) {
   if (method === 'settings') return { settings: settingsPayload(ctx, prefs, store, body.sessionId) };
   if (method === 'set_settings') {
     if (body.enabled !== undefined && typeof body.enabled !== 'boolean') throw new CoDriveError('INVALID_FIELD', 'enabled 必须是布尔值');
@@ -953,7 +965,11 @@ async function rpc(ctx, prefs, store, journal, method, body, onUpdateIntervalCha
     return { settings: settingsPayload(ctx, prefs, store, body.sessionId) };
   }
   const workspace = workspaceForSession(ctx, body.sessionId);
-  let ident = identifyIn(ctx, store, journal, workspace, body.sessionId, { bind: prefs.enabled && !isSessionPaused(ctx, body.sessionId) });
+  // Composer receipt polling is read-only. A background tab must never claim
+  // an unbound workspace just by asking whether its primary has a receipt.
+  let ident = identifyIn(ctx, store, journal, workspace, body.sessionId, {
+    bind: prefs.enabled && method !== 'primary_receipt' && !isSessionPaused(ctx, body.sessionId),
+  });
   if (!prefs.enabled && !SETTINGS_READ_METHODS.has(method) && method !== 'set_policy') {
     throw new CoDriveError('PLUGIN_DISABLED', DISABLED_TEXT);
   }
@@ -1016,6 +1032,10 @@ async function rpc(ctx, prefs, store, journal, method, body, onUpdateIntervalCha
   switch (method) {
     case 'state':
       return persisted();
+    case 'primary_receipt':
+      // Lightweight, read-only feed for the composer receipt. The general RPC
+      // guard has already rejected workers and non-primary sessions.
+      return { primaryReceipt: primaryReceipts ? primaryReceipts.latest(body.sessionId) : null };
     case 'cost_summary':
       return { cost: costSummary(body.sessionId) };
     case 'progress_review': {
@@ -1444,7 +1464,7 @@ function sendJson(res, status, payload) {
   res.end(JSON.stringify(payload));
 }
 
-function makeHandler(ctx, prefs, store, journal, updates, onUpdateIntervalChange, reviews, updateRuntime, continuity, live) {
+function makeHandler(ctx, prefs, store, journal, updates, onUpdateIntervalChange, reviews, updateRuntime, continuity, live, primaryReceipts) {
   return async function handleCodrive(req, res) {
     try {
       if (req.method !== 'POST') {
@@ -1503,7 +1523,7 @@ function makeHandler(ctx, prefs, store, journal, updates, onUpdateIntervalChange
         sendJson(res, 200, { ok: true, update: updateRuntime.decorate(update) });
         return;
       }
-      const result = await rpc(ctx, prefs, store, journal, method, body, onUpdateIntervalChange, reviews, continuity, live);
+      const result = await rpc(ctx, prefs, store, journal, method, body, onUpdateIntervalChange, reviews, continuity, live, primaryReceipts);
       sendJson(res, 200, { ok: true, ...result });
     } catch (error) {
       if (error instanceof CoDriveError) {
@@ -1747,6 +1767,7 @@ export function apply(ctx, config = {}) {
   const reviews = createInputReviews(configRoot ? { root: configRoot } : {});
   const continuity = createContinuity(configRoot ? { root: configRoot } : {});
   const live = createLiveActivity();
+  const primaryReceipts = createPrimaryReceipts();
   PREFS.set(ctx, prefs);
   // A positive config interval is kept as the initial test/embedding override.
   // Otherwise the persisted user choice (six hours by default) owns the timer.
@@ -2271,7 +2292,7 @@ export function apply(ctx, config = {}) {
 
   if (typeof ctx.on === 'function') {
     const detachLive = attachLiveActivity(ctx, live, { enabled: () => prefs.enabled });
-    ctx.on('agent/inbox/inserted', (payload) => onInboxInserted(ctx, prefs, store, journal, continuity, payload));
+    ctx.on('agent/inbox/inserted', (payload) => onInboxInserted(ctx, prefs, store, journal, continuity, primaryReceipts, payload));
     ctx.on('subagent/end', (info) => {
       live.finish(info);
       if (!prefs.enabled) return;
@@ -2281,7 +2302,7 @@ export function apply(ctx, config = {}) {
   }
 
   if (ctx.webServer?.register) {
-    const handler = makeHandler(ctx, prefs, store, journal, updates, applyUpdateInterval, reviews, updateRuntime, continuity, live);
+    const handler = makeHandler(ctx, prefs, store, journal, updates, applyUpdateInterval, reviews, updateRuntime, continuity, live, primaryReceipts);
     ctx.effect(() => ctx.webServer.register({ kind: 'prefix', path: '/codrive/api', handler }));
   } else {
     logWarn(ctx, '[codrive] webServer 不可用：只看简报工具时无妨，但界面面板不可用');

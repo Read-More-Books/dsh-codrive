@@ -31,17 +31,24 @@ function harness(options = {}) {
   const listeners = new Map();
   const warnings = [];
   const inbox = [];
+  const cancels = [];
   let seq = 0;
   const emit = (event, ...args) => listeners.get(event)?.(...args);
   if (options.liveInbox || options.humanInbox) {
     for (const id of ['sess-a', 'sess-b']) {
       const root = sessions.get(id);
       root.status = options.rootStatus || 'running';
+      if (options.preemptInbox) root.abort = new AbortController();
       root.steer = (message) => {
         inbox.push({ id, mode: 'steer', message });
         if (options.humanInbox) {
-          root.inbox.nextStep.push(message);
+          // Exact installed-host send(): the waking-after-abort decision is
+          // made before insertion, abort reroutes steering to next-turn, and
+          // wakeDriver(true) latches a wake only while still running.
+          const wakingAfterAbort = Boolean(options.preemptInbox && root.status === 'running' && root.abort.signal.aborted);
+          root.inbox[wakingAfterAbort ? 'nextTurn' : 'nextStep'].push(message);
           emit('agent/inbox/inserted', { agent: root, message });
+          if (wakingAfterAbort && root.status === 'running') root.wakeRequested = true;
         }
       };
       root.followup = (message) => {
@@ -62,7 +69,26 @@ function harness(options = {}) {
             else this.nextStep.splice(index - this.nextTurn.length, 1);
             return true;
           },
+          append(target, message) {
+            this[target === 'next-step' ? 'nextStep' : 'nextTurn'].push(message);
+            emit('agent/inbox/inserted', { agent: root, message });
+          },
+          prepend(target, message) {
+            this[target === 'next-step' ? 'nextStep' : 'nextTurn'].unshift(message);
+            emit('agent/inbox/inserted', { agent: root, message });
+          },
         };
+        if (options.preemptInbox) {
+          root.cancel = (cause, cancelOptions = {}) => {
+            cancels.push({ id, cause, options: cancelOptions });
+            if (options.cancelError) throw options.cancelError;
+            if (!cancelOptions.keepInbox) { root.inbox.nextStep.length = 0; root.inbox.nextTurn.length = 0; }
+            if (root.status !== 'idle') {
+              if (!cancelOptions.keepInbox) root.wakeRequested = false;
+              if (!root.abort.signal.aborted) root.abort.abort(cause);
+            }
+          };
+        }
       }
     }
   }
@@ -153,7 +179,7 @@ function harness(options = {}) {
     }
     throw new Error(`timed out waiting for ${label}`);
   };
-  return { base, dirA, dirB, sessions, tools, prompts, deliveries, inbox, activations, sent, interrupts, warnings, post, execFor, end, stateOf, waitFor, activeByRoot, subagents, emit };
+  return { base, dirA, dirB, sessions, tools, prompts, deliveries, inbox, activations, sent, interrupts, cancels, warnings, post, execFor, end, stateOf, waitFor, activeByRoot, subagents, emit };
 }
 
 async function firstLane(h, text = '实现登录页面并运行测试') {
@@ -566,7 +592,7 @@ test('u-3: internal routing uses the live Agent inbox immediately, never a delay
   assert.equal(h.deliveries.length, 0);
 });
 
-test('the bound primary receives human follow-ups immediately instead of leaving them queued', async () => {
+test('a running primary without cancel support still moves human follow-ups to the next step and shows a stepped receipt', async () => {
   const h = harness({ humanInbox: true });
   await h.post('state', { sessionId: 'sess-a' });
   const main = h.sessions.get('sess-a');
@@ -579,23 +605,142 @@ test('the bound primary receives human follow-ups immediately instead of leaving
   assert.deepEqual(main.inbox.nextTurn, [], 'the human message no longer waits for a whole extra turn');
   assert.equal(main.inbox.nextStep[0], first, 'the exact host-owned message is moved without cloning or editing');
   assert.equal(h.inbox.filter((item) => item.message === first).length, 1, 'only the host message is steered once');
+  let receipt = await h.post('primary_receipt', { sessionId: 'sess-a' });
+  assert.equal(receipt.status, 200);
+  assert.equal(receipt.json.primaryReceipt.messageId, first.id);
+  assert.equal(receipt.json.primaryReceipt.delivery, 'stepped');
+  assert.ok(receipt.json.primaryReceipt.expiresAt > receipt.json.primaryReceipt.at);
+  const unboundPoll = await h.post('primary_receipt', { sessionId: 'sess-b' });
+  assert.notEqual(unboundPoll.status, 200);
+  assert.equal(unboundPoll.json.primaryReceipt, undefined, 'receipt polling cannot claim or leak into an unbound workspace');
 
   const second = human('human-second', '再补一个独立任务');
   main.inbox.nextTurn.push(second);
   h.emit('agent/inbox/inserted', { agent: main, message: second });
   assert.deepEqual(main.inbox.nextTurn, []);
   assert.deepEqual(main.inbox.nextStep, [first, second], 'follow-ups keep their original arrival order');
+  receipt = await h.post('primary_receipt', { sessionId: 'sess-a' });
+  assert.equal(receipt.json.primaryReceipt.messageId, second.id, 'the latest human message owns the single visible receipt');
+  assert.equal(receipt.json.primaryReceipt.delivery, 'stepped');
 
   const workerLike = human('not-main', '别人的消息不能动');
   other.inbox.nextTurn.push(workerLike);
   h.emit('agent/inbox/inserted', { agent: other, message: workerLike });
   assert.deepEqual(other.inbox.nextTurn, [workerLike], 'a session bound to another workspace is untouched');
+  assert.equal((await h.post('primary_receipt', { sessionId: 'sess-a' })).json.primaryReceipt.messageId, second.id);
+  assert.notEqual((await h.post('primary_receipt', { sessionId: 'sess-b' })).status, 200);
 
   main.status = 'idle';
   const idle = human('human-idle', '空闲时本来就会立即开始');
   main.inbox.nextTurn.push(idle);
   h.emit('agent/inbox/inserted', { agent: main, message: idle });
   assert.deepEqual(main.inbox.nextTurn, [idle], 'idle turns start natively and are never touched');
+  assert.equal((await h.post('primary_receipt', { sessionId: 'sess-a' })).json.primaryReceipt.messageId, second.id);
+});
+
+test('installed-host cancel then steer latches a wake, keeps other pending input, and puts the new human message at the turn head', async () => {
+  const h = harness({ humanInbox: true, preemptInbox: true });
+  await h.post('state', { sessionId: 'sess-a' });
+  const main = h.sessions.get('sess-a');
+  const other = h.sessions.get('sess-b');
+  const human = (id, text) => ({ id, role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text }] });
+  const olderTurn = human('older-queued-turn', '更早排入下一轮的消息');
+  const olderStep = human('older-native-steer', '更早的下一步插话');
+  main.inbox.nextTurn.push(olderTurn);
+  main.inbox.nextStep.push(olderStep);
+  assert.equal((await h.post('primary_receipt', { sessionId: 'sess-a' })).json.primaryReceipt, null);
+
+  const incoming = human('fresh-human', '正在做很长的任务时用户补充的新要求');
+  main.inbox.nextTurn.push(incoming);
+  h.emit('agent/inbox/inserted', { agent: main, message: incoming });
+
+  assert.equal(h.cancels.length, 1, 'the plugin asks the host to stop only the active old activity');
+  assert.deepEqual(h.cancels[0], { id: 'sess-a', cause: { kind: 'user' }, options: { keepInbox: true } });
+  assert.equal(main.abort.signal.aborted, true);
+  assert.equal(main.abort.signal.reason.kind, 'user');
+  assert.equal(main.wakeRequested, true, 'steer after abort takes the host latch path; steering first would not wake');
+  assert.deepEqual(main.inbox.nextStep, [olderStep], 'keepInbox preserves an earlier native next-step insertion');
+  assert.deepEqual(main.inbox.nextTurn, [incoming, olderTurn], 'the exact new human message is at the head, not behind an old queued turn');
+  assert.ok(h.inbox.every((item) => item.message !== incoming || item.mode === 'steer'), 'only host steer is used for the original object');
+  const r = await h.post('primary_receipt', { sessionId: 'sess-a' });
+  assert.equal(r.json.primaryReceipt.messageId, incoming.id);
+  assert.equal(r.json.primaryReceipt.delivery, 'preempted', 'the UI can acknowledge immediately, before any model read or turn boundary');
+
+  // Exact ReactLoopInbox.claim('next-turn') order: preserved next-step batch
+  // first, then one next-turn from the head. The new message is not behind
+  // older queued turns and no copy was created.
+  main.status = 'idle';
+  main.wakeRequested = false;
+  const claimed = [...main.inbox.nextStep.splice(0), main.inbox.nextTurn.shift()];
+  assert.deepEqual(claimed, [olderStep, incoming]);
+  assert.deepEqual(main.inbox.nextTurn, [olderTurn]);
+  assert.equal(h.inbox.filter((item) => item.message === incoming).length, 1);
+
+  // A second human message before the native driver settles keeps arrival
+  // order at the head and never lets an internal source or another workspace
+  // trigger cancellation or overwrite the receipt.
+  main.status = 'running';
+  const second = human('fresh-second', '还没处理完时的第二句原话');
+  main.inbox.nextTurn.push(second);
+  h.emit('agent/inbox/inserted', { agent: main, message: second });
+  assert.deepEqual(main.inbox.nextTurn, [second, olderTurn]);
+  assert.equal(h.cancels.length, 2);
+  assert.equal((await h.post('primary_receipt', { sessionId: 'sess-a' })).json.primaryReceipt.messageId, second.id);
+
+  const notice = { id: 'internal', role: 'user', source: { kind: 'codrive-coordination', form: 'notice' }, content: [{ type: 'text', text: '内部协调，不是用户原话' }] };
+  main.inbox.nextTurn.push(notice);
+  h.emit('agent/inbox/inserted', { agent: main, message: notice });
+  // Before B has a bound main, an unrelated top-level session stays untouched.
+  const unboundForeign = human('unbound-foreign', '未绑定的另一个会话');
+  other.inbox.nextTurn.push(unboundForeign);
+  h.emit('agent/inbox/inserted', { agent: other, message: unboundForeign });
+  assert.deepEqual(other.inbox.nextTurn, [unboundForeign]);
+  assert.equal(h.cancels.length, 2);
+  other.inbox.nextTurn.length = 0;
+  const betaBound = await h.post('state', { sessionId: 'sess-b' });
+  assert.equal(betaBound.status, 200);
+  const foreign = human('foreign-human', '另一个工作区的用户原话');
+  other.inbox.nextTurn.push(foreign);
+  h.emit('agent/inbox/inserted', { agent: other, message: foreign });
+  assert.ok(main.inbox.nextTurn.includes(notice));
+  // Once B is a separate bound workspace, its own primary is preempted by B's
+  // human only. A's queue and newest receipt remain isolated.
+  assert.equal(h.cancels.length, 3, 'B preempts only B, not the original primary A');
+  assert.equal(h.cancels[2].id, 'sess-b');
+  assert.deepEqual(other.inbox.nextTurn, [foreign]);
+  const receiptB = await h.post('primary_receipt', { sessionId: 'sess-b' });
+  assert.equal(receiptB.json.primaryReceipt.messageId, foreign.id);
+  assert.equal(receiptB.json.primaryReceipt.delivery, 'preempted');
+  assert.equal((await h.post('primary_receipt', { sessionId: 'sess-a' })).json.primaryReceipt.messageId, second.id);
+
+  assert.equal((await h.post('set_session_paused', { sessionId: 'sess-a', paused: true })).status, 200);
+  const paused = human('paused-human', '暂停期间，保持原本的宿主队列');
+  main.inbox.nextTurn.push(paused);
+  h.emit('agent/inbox/inserted', { agent: main, message: paused });
+  assert.equal(h.cancels.length, 3, 'paused primary is never preempted');
+  assert.ok(main.inbox.nextTurn.includes(paused));
+  assert.equal((await h.post('primary_receipt', { sessionId: 'sess-a' })).json.primaryReceipt.messageId, second.id);
+});
+
+test('v0.31 coordinator prompt requires an immediate visible status and delegates implementation', () => {
+  const prompt = mainRoutingPrompt(
+    { id: 'u-1', text: '把配色修一下，做完就发版' },
+    { path: 'D:/work/demo' },
+    { currentSpecId: 'spec-1' },
+    { lanes: [] },
+  );
+  assert.match(prompt, /第一动作必须是先给用户一条立即可见的简短回复/);
+  assert.match(prompt, /已收到/);
+  assert.match(prompt, /已完成什么.*正在做什么.*卡在哪.*下一步由谁做/);
+  assert.match(prompt, /不要等.*旧任务结束才开口/);
+  assert.match(prompt, /你是管家，不是亲自干活的大员工/);
+  assert.match(prompt, /绝不要亲自修改项目代码、配置或文档/);
+  assert.match(prompt, /任何实现或修复.*必须 codrive_dispatch/);
+  assert.match(prompt, /所有子任务都通过.*最终集成验证/);
+  assert.match(prompt, /默认由你自行闭环/);
+  assert.match(prompt, /自行判断复用现有未完成任务还是新建/);
+  assert.match(prompt, /不要把先前被取消的协调当成完成/);
+  assert.match(prompt, /不要取消仍在独立工作的后台子任务/);
 });
 
 test('v0.27 main routing prompt defaults to self closure and protects user attention', () => {
