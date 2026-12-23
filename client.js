@@ -426,6 +426,16 @@ window.__ModuleLoader__.load({
 .cdv-chip-btn:hover{background:var(--dsw-alias-interactive-bg-hover,rgba(128,128,128,.12));color:var(--dsw-alias-label-primary,#1f2328);}
 .cdv-chip-btn[data-active="true"]{border-color:var(--dsw-alias-brand-primary,#2563eb);background:rgba(37,99,235,.1);color:var(--dsw-alias-brand-primary,#2563eb);font-weight:600;}
 .cdv-hint{font-size:12px;line-height:1.55;color:var(--dsw-alias-label-tertiary,#8a94a3);}
+.cdv-project{padding:4px 0;border-bottom:1px solid rgba(127,127,127,.18);}
+.cdv-project-summary{cursor:pointer;padding:3px 0;min-width:0;border-radius:5px;}
+.cdv-project-summary:focus-visible{outline:2px solid var(--dsw-alias-brand-primary,#2563eb);outline-offset:2px;}
+.cdv-project-name{display:block;font-weight:600;line-height:1.45;overflow-wrap:anywhere;}
+.cdv-project-path{display:block;margin-top:1px;font-size:12px;line-height:1.5;color:var(--dsw-alias-label-tertiary,#8a94a3);overflow-wrap:anywhere;}
+.cdv-project-status{display:block;margin-top:2px;font-size:12px;line-height:1.5;color:var(--dsw-alias-label-tertiary,#8a94a3);}
+.cdv-project-body{display:flex;flex-direction:column;gap:5px;padding:6px 0 4px 16px;}
+.cdv-project-task{display:flex;align-items:baseline;justify-content:space-between;gap:8px;font-size:12.5px;line-height:1.5;}
+.cdv-project-task-title{min-width:0;overflow-wrap:anywhere;}
+.cdv-project-task-status{flex-shrink:0;font-size:11.5px;color:var(--dsw-alias-label-tertiary,#8a94a3);}
 .cdv-draft-note{display:inline-flex;align-items:center;gap:4px;color:var(--dsw-alias-label-tertiary,#8a94a3);}
 .cdv-chip{display:inline-flex;align-items:center;height:21px;padding:0 7px;border-radius:5px;font-size:12px;font-weight:600;line-height:1;white-space:nowrap;}
 .cdv-chip-brand{color:var(--dsw-alias-brand-primary,#2563eb);background:rgba(37,99,235,.12);}
@@ -2041,6 +2051,65 @@ window.__ModuleLoader__.load({
 
     // Everything that outlives one conversation: cross-project navigation,
     // delivered artifacts, final integration state, and post-send plan review.
+    // Renderer-side guard as well as the host projection: an old or malformed
+    // directory row can never turn a path/goal into the workspace title.
+    function cleanProjectName(value) {
+      if (typeof value !== 'string') return '';
+      const name = value.replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim();
+      if (!name || name === '.' || name === '..' || /[\\/]/.test(name) || /^[A-Za-z]:/.test(name)) return '';
+      return name.slice(0, 180);
+    }
+    function projectLabel(project) {
+      const path = typeof project?.path === 'string' ? project.path : '';
+      const explicit = cleanProjectName(project?.displayName) || cleanProjectName(project?.name) || cleanProjectName(project?.title);
+      if (explicit) return explicit;
+      const parts = path.replace(/[\\/]+$/, '').split(/[\\/]/).filter((part) => part && part !== '.' && part !== '..');
+      return cleanProjectName(parts.at(-1)) || '工作区';
+    }
+    const PROJECT_TASK_STATUS = { ready: '待启动', running: '推进中', parked: '已挂起', done: '已完成', failed: '遇到错误', cancelled: '已否决' };
+    function projectTaskLabel(lane) {
+      if (lane?.status === 'done') {
+        if (lane.verificationStatus === 'accepted') return '已完成 · 已验收';
+        if (lane.verificationStatus === 'rejected') return '已完成 · 验收退回';
+        if (lane.verificationStatus === 'stale') return '已完成 · 待复验';
+        return '已完成 · 待验收';
+      }
+      return PROJECT_TASK_STATUS[lane?.status] || '未知状态';
+    }
+    function ProjectItem({ project, current, openSession }) {
+      const [expanded, setExpanded] = useState(false);
+      const p = project || {};
+      const key = String(p.key || '');
+      const name = projectLabel(p);
+      const path = typeof p.path === 'string' ? p.path : '';
+      const lanes = Array.isArray(p.lanes) ? p.lanes.filter((lane) => lane && typeof lane === 'object') : [];
+      const counts = p.counts || {};
+      const total = Number.isFinite(Number(counts.total)) ? Number(counts.total) : lanes.length;
+      const done = Number.isFinite(Number(counts.done)) ? Number(counts.done) : lanes.filter((lane) => lane.status === 'done').length;
+      const running = Number.isFinite(Number(counts.running)) ? Number(counts.running) : lanes.filter((lane) => lane.status === 'running').length;
+      const statusLine = `${current ? '当前项目 · ' : ''}${done}/${total} 个子任务完成 · ${running} 个运行中`;
+      const body = expanded ? [
+        lanes.length === 0
+          ? h('div', { key: 'empty', className: 'cdv-hint', 'data-testid': `project-empty-${key}` }, '这个工作区还没有任务。')
+          : lanes.map((lane) => h('div', { key: lane.id || lane.title, className: 'cdv-project-task', 'data-testid': `project-task-${key}-${lane.id || ''}`, 'data-status': lane.status || '' },
+            h('span', { className: 'cdv-project-task-title' }, lane.title || lane.id || '未命名任务'),
+            h('span', { className: 'cdv-project-task-status' }, projectTaskLabel(lane)),
+          )),
+        p.latest && h('div', { key: 'latest', className: 'cdv-hint' }, `最近动态：${p.latest}`),
+        !current && p.primarySessionId && typeof openSession === 'function' && h('button', { key: 'open', type: 'button', className: 'cdv-actionbtn', style: { alignSelf: 'flex-start' }, 'data-testid': `project-open-${key}`, onClick: () => openSession(p.primarySessionId) }, '打开这个项目 →'),
+      ] : null;
+      return h('details', { className: 'cdv-project', 'data-testid': `project-${key}`, 'data-project-key': key, 'data-current': current ? 'true' : undefined, open: expanded },
+        h('summary', { className: 'cdv-project-summary', 'data-testid': `project-summary-${key}`, onClick: (event) => { event.preventDefault(); setExpanded((value) => !value); } },
+          h('span', { className: 'cdv-project-name', 'data-testid': `project-title-${key}` }, name),
+          path && h('span', { className: 'cdv-project-path', 'data-testid': `project-path-${key}`, title: path }, path),
+          h('span', { className: 'cdv-project-status', 'data-testid': `project-counts-${key}` }, statusLine),
+        ),
+        // Only mount task titles after the human expands this workspace. This
+        // also keeps other boards' private-looking task text out of a folded
+        // panel's textContent (important for the workspace-isolation smoke).
+        h('div', { className: 'cdv-project-body', 'data-testid': `project-body-${key}` }, body),
+      );
+    }
     function ContinuityPanel({ view, sessionId, mutate, setFlash, compact, openSession }) {
       const [title, setTitle] = useState('');
       const [ref, setRef] = useState('');
@@ -2094,15 +2163,8 @@ window.__ModuleLoader__.load({
         ),
         h('details', { open: !compact || undefined, 'data-testid': 'projects-center' },
           h('summary', { style: { fontWeight: 700, cursor: 'pointer' } }, `跨项目任务中心（${projects.length}）`),
-          projects.length === 0 ? h('div', { className: 'cdv-hint' }, '完成第一条原话解析后，这里会出现项目目录与实时任务状态。') : projects.map((p) => {
-            const current = p.key === view.workspace;
-            return h('div', { key: p.key, 'data-testid': `project-${p.key}`, style: { padding: '6px 0', borderBottom: '1px solid rgba(127,127,127,.18)' } },
-              h('div', { style: { fontWeight: 600 } }, current ? '当前项目 · ' : '', p.goal || p.path || p.key),
-              h('div', { className: 'cdv-hint' }, `${p.counts?.done || 0}/${p.counts?.total || 0} 个子任务完成 · ${p.counts?.running || 0} 个运行中${p.latest ? ` · ${excerpt(p.latest, 100)}` : ''}`),
-              p.path && h('div', { className: 'cdv-hint' }, p.path),
-              !current && p.primarySessionId && typeof openSession === 'function' && h('button', { type: 'button', className: 'cdv-actionbtn', 'data-testid': `project-open-${p.key}`, onClick: () => openSession(p.primarySessionId) }, '打开这个项目 →'),
-            );
-          }),
+          projects.length === 0 ? h('div', { className: 'cdv-hint' }, '完成第一条原话解析后，这里会出现项目目录与实时任务状态。')
+            : projects.map((p) => h(ProjectItem, { key: p.key, project: p, current: p.key === view.workspace, openSession })),
         ),
         h('details', { open: !compact || undefined, 'data-testid': 'artifact-space' },
           h('summary', { style: { fontWeight: 700, cursor: 'pointer' } }, `产物空间（${artifacts.length}）`),

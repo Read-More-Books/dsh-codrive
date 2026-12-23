@@ -7,7 +7,7 @@
 //           UI_SMOKE_SCREENSHOT=<png output path>
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { connect as tcpConnect } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -15,12 +15,13 @@ import { dirname, join } from 'node:path';
 import { Readable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import { apply } from '../index.js';
+import { createStore, resolveWorkspace } from '../lib/core.js';
 import { archiveResponse, makeUpdateArchive } from '../test/update-fixture.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const project = dirname(here);
 const pkg = JSON.parse(readFileSync(join(project, 'package.json'), 'utf8'));
-const SMOKE_LATEST = '0.31.1'; // 模拟的远端新版必须严格新于本地 package.version
+const SMOKE_LATEST = '0.32.1'; // 模拟的远端新版必须严格新于本地 package.version
 const SMOKE_CURRENT = pkg.version;
 const edge = process.env.EDGE_PATH || 'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe';
 const reactDir = process.env.DSH_REACT_LIB || 'D:/DeepSeek Harness/resources/app/dsh/node_modules/@deepseek-ai/dsh-client-ui-react/lib';
@@ -54,8 +55,10 @@ for (const name of ['client.rolldown-runtime.js', 'client.react.js', 'client.rea
 const base = mkdtempSync(join(tmpdir(), 'codrive-ui-smoke-'));
 const dirA = join(base, 'alpha');
 const dirB = join(base, 'beta');
+const dirC = join(base, 'gamma');
 mkdirSync(dirA, { recursive: true });
 mkdirSync(dirB, { recursive: true });
+mkdirSync(dirC, { recursive: true });
 const sessions = new Map([
   ['sess-ui', { id: 'sess-ui', session: { header: { cwd: dirA, title: 'UI 验收会话', agentPreset: 'orch-executor' } } }],
   ['sess-worker', { id: 'sess-worker', session: { header: { cwd: dirA, agentPreset: 'orch-executor' } } }],
@@ -114,10 +117,11 @@ const subagentRuntime = {
     for (const listener of listeners.get('subagent/end') || []) listener(info);
   },
 };
+let registryRows = [{ id: 'a', title: 'Alpha', path: dirA }, { id: 'b', title: 'Beta', path: dirB }];
 const services = {
   agents: { get: (id) => sessions.get(id) },
   subagents: subagentRuntime,
-  workspaceRegistry: { list: () => [{ id: 'a', title: 'Alpha', path: dirA }, { id: 'b', title: 'Beta', path: dirB }] },
+  workspaceRegistry: { list: () => registryRows },
   sessionController: {
     async prompt(request, signal) {
       signals.push(signal);
@@ -732,6 +736,34 @@ try {
   await evaluate(`window.__ui.showTab('sess-ui')`);
   await waitFor('alpha returns with its own durable history while the project directory stays global', () => evaluate(`!!document.querySelector('[data-testid="lane-l-1"]') && T.text().includes('设置页按钮改蓝') && T.text().includes('998 元') && !!document.querySelector('[data-testid="projects-center"]') && T.text().includes('刚才颜色太冷了')`));
 
+  // v0.32: the project directory discovers every registered workspace on its
+  // own. Rows are compact by default (name, path on its own line, counts),
+  // expand to show real task progress, and update from ordinary polling.
+  const projectStore = createStore({ root: stateDir });
+  const wsB = resolveWorkspace(dirB, []);
+  const projectActor = { role: 'agent', name: '跨项目集成测试' };
+  const bRunning = projectStore.addLane(wsB, { title: '乙正在推进的任务', text: '实现乙的切片', rootSessionId: 'sess-b' }, projectActor).lane;
+  projectStore.patchLane(wsB, bRunning.id, { status: 'running' });
+  const bDone = projectStore.addLane(wsB, { title: '乙已完成验收的任务', text: '交付乙的产物', rootSessionId: 'sess-b' }, projectActor).lane;
+  projectStore.patchLane(wsB, bDone.id, { status: 'done', verificationStatus: 'accepted' });
+  const projectCard = (title) => `([...document.querySelectorAll('.cdv-project')].find((el) => el.querySelector('.cdv-project-name')?.textContent === ${JSON.stringify(title)}))`;
+  await waitFor('unopened beta workspace automatically shows its live task counts', () => evaluate(`(() => { const card = ${projectCard('Beta')}; return !!card && card.querySelector('.cdv-project-status').textContent.includes('1/2 个子任务完成') && card.querySelector('.cdv-project-status').textContent.includes('1 个运行中'); })()`));
+  const compactBeta = await evaluate(`(() => { const card = ${projectCard('Beta')}; const title = card.querySelector('.cdv-project-name'); const path = card.querySelector('.cdv-project-path'); const body = card.querySelector('.cdv-project-body'); return { open: card.open, name: title.textContent, path: path.textContent, bodyChildren: body.childElementCount, text: card.textContent, titleBottom: title.getBoundingClientRect().bottom, pathTop: path.getBoundingClientRect().top }; })()`);
+  assert.equal(compactBeta.open, false, 'other-workspace tasks are folded by default');
+  assert.equal(compactBeta.name, 'Beta', 'the name line is only the workspace name');
+  assert.equal(compactBeta.path, realpathSync.native(dirB), 'the complete path is shown separately');
+  assert.ok(compactBeta.pathTop >= compactBeta.titleBottom - 1, 'the path has its own line below the name');
+  assert.equal(compactBeta.bodyChildren, 0, 'task rows are not mounted while folded');
+  assert.equal(compactBeta.text.includes('乙正在推进的任务'), false, 'unexpanded projects do not leak task details');
+  await evaluate(`((${projectCard('Beta')}).querySelector('summary').click())`);
+  await waitFor('expanding beta shows statuses of actual running and accepted subtasks', () => evaluate(`(() => { const card = ${projectCard('Beta')}; const text = card.textContent; return card.open && text.includes('乙正在推进的任务') && text.includes('推进中') && text.includes('乙已完成验收的任务') && text.includes('已完成 · 已验收'); })()`));
+  await evaluate(`((${projectCard('Beta')}).querySelector('summary').click())`);
+  await waitFor('folding beta removes its expanded task rows again', () => evaluate(`(() => { const card = ${projectCard('Beta')}; return !card.open && card.querySelector('.cdv-project-body').childElementCount === 0; })()`));
+  projectStore.addLane(wsB, { title: '乙实时新增的第三项', text: '无需刷新或重新连接', rootSessionId: 'sess-b' }, projectActor);
+  registryRows = registryRows.map((row) => row.id === 'b' ? { ...row, title: 'Beta 已更名' } : row);
+  registryRows = [...registryRows, { id: 'c', title: dirC, path: dirC }];
+  await waitFor('ordinary polling reflects new beta work, its renamed title, and a newly registered gamma workspace', () => evaluate(`(() => { const cards = [...document.querySelectorAll('.cdv-project')]; const beta = cards.find((el) => el.querySelector('.cdv-project-name')?.textContent === 'Beta 已更名'); const gamma = cards.find((el) => el.querySelector('.cdv-project-name')?.textContent === 'gamma'); return !!beta && beta.textContent.includes('1/3 个子任务完成') && !!gamma && gamma.querySelector('.cdv-project-path').textContent === ${JSON.stringify(realpathSync.native(dirC))} && gamma.open === false; })()`));
+
   // Every tab exposes independent, persistent content folds. Unlike the old
   // whole-page switch, hiding one section must leave the other sections of
   // that same tab mounted and readable. Folding is local preference only and
@@ -978,11 +1010,13 @@ try {
   });
   modelQueue.length = 0;
 
-  // v0.31: a running bound main is a dispatcher, not a serial worker. Human
-  // follow-ups use the installed host's Stop-then-send primitives: cancel the
-  // active coordination with keepInbox, steer the exact original message,
-  // latch a wake after abort, and put it ahead of older queued turns. The
-  // plugin's own status pill must appear without a new assistant message.
+  // Safety rollback: a running bound main still receives human follow-ups at
+  // its next step, but the plugin must never auto-cancel the live driver.
+  // This fixture exposes a cancel that aborts without replaying a wake. The
+  // old cancel-then-steer implementation would strand the new input in
+  // nextTurn; the safe path only uses the public remove + steer into nextStep,
+  // preserving arrival order and older host-owned work. Its visible receipt
+  // is the existing "stepped" pill, not the withdrawn preemption claim.
   const primaryAgent = sessions.get('sess-ui');
   const earlierStep = {
     id: 'ui-earlier-steer', role: 'user', source: { kind: 'user' },
@@ -1003,7 +1037,7 @@ try {
   primaryAgent.status = 'running';
   primaryAgent.abort = new AbortController();
   primaryAgent.inbox = {
-    nextTurn: [olderTurn, followUp], nextStep: [earlierStep],
+    nextTurn: [olderTurn], nextStep: [earlierStep],
     remove(id) {
       for (const queue of [this.nextTurn, this.nextStep]) {
         const at = queue.findIndex((item) => item.id === id);
@@ -1014,25 +1048,23 @@ try {
     append(target, message) { this[target === 'next-turn' ? 'nextTurn' : 'nextStep'].push(message); },
     prepend(target, message) { this[target === 'next-turn' ? 'nextTurn' : 'nextStep'].unshift(message); },
   };
-  let wakeRequested = false;
   let steeredFollowUps = 0;
   const hostCancels = [];
   primaryAgent.cancel = (cause, options = {}) => {
     hostCancels.push({ cause, options });
-    if (primaryAgent.status === 'running') {
-      if (!options.keepInbox) {
-        primaryAgent.inbox.nextTurn.length = 0;
-        primaryAgent.inbox.nextStep.length = 0;
-        wakeRequested = false;
-      }
-      if (!primaryAgent.abort.signal.aborted) primaryAgent.abort.abort(cause);
+    if (!options.keepInbox) {
+      primaryAgent.inbox.nextTurn.length = 0;
+      primaryAgent.inbox.nextStep.length = 0;
     }
+    // Representative failure mode: abort is delivered but the driver never
+    // converges to replay a latched wake. Calling this automatically can leave
+    // the primary unable to continue even though the new words were queued.
+    if (!primaryAgent.abort.signal.aborted) primaryAgent.abort.abort(cause);
   };
   primaryAgent.steer = (message) => {
     assert.ok(message === followUp || message === followUpTwo, 'the host steers only the exact original human messages');
     const wakingAfterAbort = primaryAgent.status === 'running' && primaryAgent.abort.signal.aborted;
     primaryAgent.inbox[wakingAfterAbort ? 'nextTurn' : 'nextStep'].push(message);
-    if (wakingAfterAbort) wakeRequested = true;
     steeredFollowUps += 1;
     emitHost('agent/inbox/inserted', { agent: primaryAgent, message });
   };
@@ -1040,41 +1072,42 @@ try {
     const r = document.querySelector('[data-testid="codrive-entry-receipt"]');
     if (!r) return false;
     const box = r.getBoundingClientRect();
-    return r.dataset.delivery === 'preempted' && r.getAttribute('role') === 'status'
+    return r.dataset.delivery === 'stepped' && r.getAttribute('role') === 'status'
       && r.getAttribute('aria-live') === 'polite' && box.width > 120 && box.height > 10
-      && r.textContent.includes('已收到新消息') && r.textContent.includes('优先插话')
-      && r.title.includes('取消需要宿主配合');
+      && r.textContent.includes('已插话') && r.textContent.includes('当前模型步结束后优先处理')
+      && r.title.includes('原话已进入主会话的下一步优先消息');
   })()`);
   try {
     modelQueue.push(JSON.stringify({ needsChoice: false, summary: '补充任务，不与当前计划冲突。' }));
     const callsBeforeFollowUp = modelCalls;
+    // Native followup appends the original to nextTurn, then emits inserted.
+    primaryAgent.inbox.nextTurn.push(followUp);
     emitHost('agent/inbox/inserted', { agent: primaryAgent, message: followUp });
-    await waitFor('the first human follow-up preempts coordination, preserves pending input, and latches a wake', async () => {
+    await waitFor('the first human follow-up enters next-step without cancelling the live primary', async () => {
       const s = await apiState();
-      return hostCancels.length === 1 && hostCancels[0].cause.kind === 'user'
-        && hostCancels[0].options.keepInbox === true && primaryAgent.abort.signal.aborted && wakeRequested
-        && primaryAgent.inbox.nextStep.length === 1 && primaryAgent.inbox.nextStep[0] === earlierStep
-        && primaryAgent.inbox.nextTurn.length === 2
-        && primaryAgent.inbox.nextTurn[0] === followUp && primaryAgent.inbox.nextTurn[1] === olderTurn
+      return hostCancels.length === 0 && primaryAgent.abort.signal.aborted === false
+        && primaryAgent.status === 'running'
+        && primaryAgent.inbox.nextTurn.length === 1 && primaryAgent.inbox.nextTurn[0] === olderTurn
+        && primaryAgent.inbox.nextStep.length === 2
+        && primaryAgent.inbox.nextStep[0] === earlierStep && primaryAgent.inbox.nextStep[1] === followUp
         && steeredFollowUps === 1 && modelCalls === callsBeforeFollowUp + 1
         && s.postReviews.some((r) => r.messageId === followUp.id);
     });
-    await waitFor('the composer shows an immediate plugin-owned preemption receipt without a model reply', receiptVisible);
+    await waitFor('the composer shows a visible stepped receipt without claiming cancellation or a model reply', receiptVisible);
 
     modelQueue.push(JSON.stringify({ needsChoice: false, summary: '连续补充，仍不与当前计划冲突。' }));
     const callsBeforeSecond = modelCalls;
-    // Native follow-up first appends to nextTurn; the plugin then takes the
-    // same original object and puts the newest human input back at the head.
+    // Native follow-up again appends to nextTurn before emitting inserted.
     primaryAgent.inbox.nextTurn.push(followUpTwo);
-    wakeRequested = true;
     emitHost('agent/inbox/inserted', { agent: primaryAgent, message: followUpTwo });
-    await waitFor('a second human follow-up preempts again without losing or clearing the first one', async () => {
+    await waitFor('a second consecutive human follow-up is also added to next-step without cancelling or losing the first', async () => {
       const s = await apiState();
-      return hostCancels.length === 2 && wakeRequested
-        && primaryAgent.inbox.nextStep.length === 1 && primaryAgent.inbox.nextStep[0] === earlierStep
-        && primaryAgent.inbox.nextTurn.length === 3
-        && primaryAgent.inbox.nextTurn[0] === followUpTwo && primaryAgent.inbox.nextTurn[1] === followUp
-        && primaryAgent.inbox.nextTurn[2] === olderTurn
+      return hostCancels.length === 0 && primaryAgent.abort.signal.aborted === false
+        && primaryAgent.status === 'running'
+        && primaryAgent.inbox.nextTurn.length === 1 && primaryAgent.inbox.nextTurn[0] === olderTurn
+        && primaryAgent.inbox.nextStep.length === 3
+        && primaryAgent.inbox.nextStep[0] === earlierStep && primaryAgent.inbox.nextStep[1] === followUp
+        && primaryAgent.inbox.nextStep[2] === followUpTwo
         && steeredFollowUps === 2 && modelCalls === callsBeforeSecond + 1
         && s.postReviews.some((r) => r.messageId === followUpTwo.id);
     });
@@ -1300,7 +1333,7 @@ try {
       && await evaluate(`!([...document.querySelectorAll('[data-testid="flow-question-list"] .cdv-qcard')].some((c) => c.textContent.includes(${JSON.stringify(deskQuestion)})))`);
   });
 
-  console.log('UI smoke OK v0.31.0: two consecutive human follow-ups preempt the bound main with host cancel+steer, preserve prior steering and arrival order, and show the visible preemption receipt; earlier UI regressions still pass.');
+  console.log('UI smoke OK v0.32.0 safety rollback: two consecutive human follow-ups enter the running main next-step in arrival order with zero automatic cancels, preserve older host input, and show the visible stepped receipt; earlier UI regressions still pass.');
   console.log(`Final fixture v${st.version}: raw words=${(await apiState()).journal.rawCount}, design versions=${st.design.versions.length}, lanes=${st.lanes.length}, policy=${st.policy.mode}; ${prompts.length} prompts queued to main only.`);
 } catch (error) {
   console.error('UI smoke FAILED:', error.stack || error);

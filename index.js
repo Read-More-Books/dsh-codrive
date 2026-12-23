@@ -992,8 +992,11 @@ async function rpc(ctx, prefs, store, journal, method, body, onUpdateIntervalCha
     const canAct = fresh.role === 'main' && prefs.enabled === true && !isSessionPaused(ctx, body.sessionId);
     const postReviews = continuity ? continuity.listReviews(workspace) : [];
     const artifacts = continuity ? continuity.listArtifacts(workspace) : [];
-    const projects = continuity ? continuity.readProjects() : [];
-    if (continuity) continuity.touchProject(workspace, state, c);
+    // Every state poll rediscovers the host's registered workspaces and reads
+    // their persisted boards, so no per-project "connect" action is required.
+    const projects = continuity
+      ? continuity.syncProjects({ registry: service(ctx, 'workspaceRegistry'), current: workspace, currentState: state, currentCollab: c })
+      : [];
     return {
       state: {
         ...state,

@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { Readable } from 'node:stream';
 import { apply } from '../index.js';
 import { mainRoutingPrompt } from '../lib/coordinator.js';
+import { createPrimaryReceipts, prioritizePrimaryUserMessage } from '../lib/primary-inbox.js';
 
 function harness(options = {}) {
   const base = mkdtempSync(join(tmpdir(), 'codrive-orch-'));
@@ -42,13 +43,14 @@ function harness(options = {}) {
       root.steer = (message) => {
         inbox.push({ id, mode: 'steer', message });
         if (options.humanInbox) {
-          // Exact installed-host send(): the waking-after-abort decision is
-          // made before insertion, abort reroutes steering to next-turn, and
-          // wakeDriver(true) latches a wake only while still running.
+          // Installed-host send(): a live, non-aborted driver takes next-step.
+          // Only steering after an abort reroutes to next-turn and needs the
+          // conditional wake latch. cancelNeverWakes models a host whose
+          // aborted activity never replays that latch (the stuck regression).
           const wakingAfterAbort = Boolean(options.preemptInbox && root.status === 'running' && root.abort.signal.aborted);
           root.inbox[wakingAfterAbort ? 'nextTurn' : 'nextStep'].push(message);
           emit('agent/inbox/inserted', { agent: root, message });
-          if (wakingAfterAbort && root.status === 'running') root.wakeRequested = true;
+          if (wakingAfterAbort && root.status === 'running' && !options.cancelNeverWakes) root.wakeRequested = true;
         }
       };
       root.followup = (message) => {
@@ -638,8 +640,8 @@ test('a running primary without cancel support still moves human follow-ups to t
   assert.equal((await h.post('primary_receipt', { sessionId: 'sess-a' })).json.primaryReceipt.messageId, second.id);
 });
 
-test('installed-host cancel then steer latches a wake, keeps other pending input, and puts the new human message at the turn head', async () => {
-  const h = harness({ humanInbox: true, preemptInbox: true });
+test('a representative running primary with host cancel available is never auto-cancelled, even when cancel would throw', async () => {
+  const h = harness({ humanInbox: true, preemptInbox: true, cancelError: new Error('simulated abort-hook failure') });
   await h.post('state', { sessionId: 'sess-a' });
   const main = h.sessions.get('sess-a');
   const other = h.sessions.get('sess-b');
@@ -650,76 +652,180 @@ test('installed-host cancel then steer latches a wake, keeps other pending input
   main.inbox.nextStep.push(olderStep);
   assert.equal((await h.post('primary_receipt', { sessionId: 'sess-a' })).json.primaryReceipt, null);
 
+  // Native followup already inserted the original into nextTurn and emitted
+  // the event before the plugin is called. A throwing cancel must never run.
   const incoming = human('fresh-human', '正在做很长的任务时用户补充的新要求');
   main.inbox.nextTurn.push(incoming);
   h.emit('agent/inbox/inserted', { agent: main, message: incoming });
-
-  assert.equal(h.cancels.length, 1, 'the plugin asks the host to stop only the active old activity');
-  assert.deepEqual(h.cancels[0], { id: 'sess-a', cause: { kind: 'user' }, options: { keepInbox: true } });
-  assert.equal(main.abort.signal.aborted, true);
-  assert.equal(main.abort.signal.reason.kind, 'user');
-  assert.equal(main.wakeRequested, true, 'steer after abort takes the host latch path; steering first would not wake');
-  assert.deepEqual(main.inbox.nextStep, [olderStep], 'keepInbox preserves an earlier native next-step insertion');
-  assert.deepEqual(main.inbox.nextTurn, [incoming, olderTurn], 'the exact new human message is at the head, not behind an old queued turn');
-  assert.ok(h.inbox.every((item) => item.message !== incoming || item.mode === 'steer'), 'only host steer is used for the original object');
-  const r = await h.post('primary_receipt', { sessionId: 'sess-a' });
-  assert.equal(r.json.primaryReceipt.messageId, incoming.id);
-  assert.equal(r.json.primaryReceipt.delivery, 'preempted', 'the UI can acknowledge immediately, before any model read or turn boundary');
-
-  // Exact ReactLoopInbox.claim('next-turn') order: preserved next-step batch
-  // first, then one next-turn from the head. The new message is not behind
-  // older queued turns and no copy was created.
-  main.status = 'idle';
-  main.wakeRequested = false;
-  const claimed = [...main.inbox.nextStep.splice(0), main.inbox.nextTurn.shift()];
-  assert.deepEqual(claimed, [olderStep, incoming]);
-  assert.deepEqual(main.inbox.nextTurn, [olderTurn]);
+  assert.equal(h.cancels.length, 0, 'the default delivery path never requests cancellation');
+  assert.equal(main.abort.signal.aborted, false, 'the active host activity is not aborted');
+  assert.equal(Boolean(main.wakeRequested), false, 'no post-abort wake latch is needed or created');
+  assert.equal(main.status, 'running', 'the main stays live and can keep receiving input');
+  assert.deepEqual(main.inbox.nextTurn, [olderTurn], 'only this message is moved; older queued turns stay owned by the host');
+  assert.deepEqual(main.inbox.nextStep, [olderStep, incoming], 'the exact original enters the next-step batch after earlier native input');
+  assert.equal(main.inbox.nextStep[1] === incoming, true, 'no clone or rewrite of human words');
+  assert.deepEqual(h.inbox.map((item) => item.mode), ['steer'], 'only the public steer primitive is used');
   assert.equal(h.inbox.filter((item) => item.message === incoming).length, 1);
+  let receipt = await h.post('primary_receipt', { sessionId: 'sess-a' });
+  assert.equal(receipt.status, 200);
+  assert.equal(receipt.json.primaryReceipt.messageId, incoming.id);
+  assert.equal(receipt.json.primaryReceipt.delivery, 'stepped');
+  assert.ok(receipt.json.primaryReceipt.expiresAt > receipt.json.primaryReceipt.at);
 
-  // A second human message before the native driver settles keeps arrival
-  // order at the head and never lets an internal source or another workspace
-  // trigger cancellation or overwrite the receipt.
-  main.status = 'running';
+  // Consecutive human follow-ups arrive while the same driver is still live.
+  // Both stay in FIFO order and neither removes, overwrites nor wakes anything.
   const second = human('fresh-second', '还没处理完时的第二句原话');
   main.inbox.nextTurn.push(second);
   h.emit('agent/inbox/inserted', { agent: main, message: second });
-  assert.deepEqual(main.inbox.nextTurn, [second, olderTurn]);
-  assert.equal(h.cancels.length, 2);
-  assert.equal((await h.post('primary_receipt', { sessionId: 'sess-a' })).json.primaryReceipt.messageId, second.id);
+  assert.deepEqual(main.inbox.nextStep, [olderStep, incoming, second], 'consecutive inputs preserve arrival order');
+  assert.deepEqual(main.inbox.nextTurn, [olderTurn]);
+  assert.equal(h.cancels.length, 0);
+  assert.equal(main.abort.signal.aborted, false);
+  assert.equal(Boolean(main.wakeRequested), false);
+  receipt = await h.post('primary_receipt', { sessionId: 'sess-a' });
+  assert.equal(receipt.json.primaryReceipt.messageId, second.id, 'the latest human input owns the visible stepped receipt');
+  assert.equal(receipt.json.primaryReceipt.delivery, 'stepped');
+  assert.equal(h.inbox.filter((item) => item.message === incoming).length, 1);
+  assert.equal(h.inbox.filter((item) => item.message === second).length, 1);
 
+  // Exact host claim order: every next-step entry is taken in FIFO order into
+  // the live driver without waiting for another wake or dropping older input.
+  const claimed = main.inbox.nextStep.splice(0);
+  assert.deepEqual(claimed, [olderStep, incoming, second]);
+  assert.deepEqual(main.inbox.nextTurn, [olderTurn]);
+
+  // Internal notices, unbound/other workspaces and paused primaries keep their
+  // host-owned queue. They cannot trigger a cancel or overwrite A's receipt.
+  main.status = 'running';
   const notice = { id: 'internal', role: 'user', source: { kind: 'codrive-coordination', form: 'notice' }, content: [{ type: 'text', text: '内部协调，不是用户原话' }] };
   main.inbox.nextTurn.push(notice);
   h.emit('agent/inbox/inserted', { agent: main, message: notice });
-  // Before B has a bound main, an unrelated top-level session stays untouched.
+  assert.deepEqual(main.inbox.nextTurn, [olderTurn, notice]);
   const unboundForeign = human('unbound-foreign', '未绑定的另一个会话');
   other.inbox.nextTurn.push(unboundForeign);
   h.emit('agent/inbox/inserted', { agent: other, message: unboundForeign });
-  assert.deepEqual(other.inbox.nextTurn, [unboundForeign]);
-  assert.equal(h.cancels.length, 2);
+  assert.equal(other.inbox.nextTurn[0], unboundForeign);
+  assert.deepEqual(other.inbox.nextStep, []);
   other.inbox.nextTurn.length = 0;
   const betaBound = await h.post('state', { sessionId: 'sess-b' });
   assert.equal(betaBound.status, 200);
   const foreign = human('foreign-human', '另一个工作区的用户原话');
   other.inbox.nextTurn.push(foreign);
   h.emit('agent/inbox/inserted', { agent: other, message: foreign });
-  assert.ok(main.inbox.nextTurn.includes(notice));
-  // Once B is a separate bound workspace, its own primary is preempted by B's
-  // human only. A's queue and newest receipt remain isolated.
-  assert.equal(h.cancels.length, 3, 'B preempts only B, not the original primary A');
-  assert.equal(h.cancels[2].id, 'sess-b');
-  assert.deepEqual(other.inbox.nextTurn, [foreign]);
+  assert.deepEqual(main.inbox.nextTurn, [olderTurn, notice], 'B input does not move A input');
+  assert.deepEqual(main.inbox.nextStep, [], 'A queue is isolated from B delivery');
+  assert.deepEqual(other.inbox.nextStep, [foreign], 'B own primary receives its human input in B live next-step');
+  assert.equal(h.cancels.length, 0, 'neither workspace requests cancellation');
   const receiptB = await h.post('primary_receipt', { sessionId: 'sess-b' });
   assert.equal(receiptB.json.primaryReceipt.messageId, foreign.id);
-  assert.equal(receiptB.json.primaryReceipt.delivery, 'preempted');
+  assert.equal(receiptB.json.primaryReceipt.delivery, 'stepped');
   assert.equal((await h.post('primary_receipt', { sessionId: 'sess-a' })).json.primaryReceipt.messageId, second.id);
 
   assert.equal((await h.post('set_session_paused', { sessionId: 'sess-a', paused: true })).status, 200);
   const paused = human('paused-human', '暂停期间，保持原本的宿主队列');
   main.inbox.nextTurn.push(paused);
   h.emit('agent/inbox/inserted', { agent: main, message: paused });
-  assert.equal(h.cancels.length, 3, 'paused primary is never preempted');
-  assert.ok(main.inbox.nextTurn.includes(paused));
+  assert.equal(h.cancels.length, 0, 'paused primary is never touched');
+  assert.deepEqual(main.inbox.nextTurn, [olderTurn, notice, paused]);
+  assert.deepEqual(main.inbox.nextStep, []);
   assert.equal((await h.post('primary_receipt', { sessionId: 'sess-a' })).json.primaryReceipt.messageId, second.id);
+});
+
+test('regression: a host that strands abort wake still receives new human input at next step without any cancel', async () => {
+  const h = harness({ humanInbox: true, preemptInbox: true, cancelNeverWakes: true });
+  await h.post('state', { sessionId: 'sess-a' });
+  const main = h.sessions.get('sess-a');
+  const human = (id, text) => ({ id, role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text }] });
+  const first = human('live-first', '不要取消当前任务，我把下一件事加到下一步');
+  const second = human('live-second', '再连续补充一句，别丢任何原话');
+
+  main.inbox.nextTurn.push(first);
+  h.emit('agent/inbox/inserted', { agent: main, message: first });
+  assert.equal(h.cancels.length, 0, 'old cancel-then-steer would enter the stranded aborted-nextTurn path here');
+  assert.equal(main.abort.signal.aborted, false);
+  assert.equal(main.status, 'running');
+  assert.deepEqual(main.inbox.nextStep, [first], 'the live driver already owns a claimable next-step entry');
+  assert.deepEqual(main.inbox.nextTurn, [], 'nothing is parked in the post-abort next-turn latch path');
+  assert.equal(main.wakeRequested, undefined, 'delivery must not rely on a wake after abort convergence');
+
+  // While that driver is still live, another followup follows the exact same
+  // safe path. The first claimable entry is not lost or duplicated.
+  main.inbox.nextTurn.push(second);
+  h.emit('agent/inbox/inserted', { agent: main, message: second });
+  assert.equal(h.cancels.length, 0);
+  assert.equal(main.abort.signal.aborted, false);
+  assert.deepEqual(main.inbox.nextStep, [first, second]);
+  assert.equal(main.inbox.nextStep[0] === first && main.inbox.nextStep[1] === second, true);
+  const receipt = await h.post('primary_receipt', { sessionId: 'sess-a' });
+  assert.equal(receipt.json.primaryReceipt.messageId, second.id);
+  assert.equal(receipt.json.primaryReceipt.delivery, 'stepped');
+
+  // At the next boundary the still-running driver needs no new wake to take
+  // both original human messages in order; after consuming them neither is
+  // stuck in an aborted next-turn queue.
+  const claimed = main.inbox.nextStep.splice(0);
+  assert.deepEqual(claimed, [first, second]);
+  assert.equal(main.status, 'running');
+  assert.equal(main.wakeRequested, undefined);
+  assert.deepEqual(main.inbox.nextTurn, []);
+});
+
+test('safe delivery restores the same original exactly once when steer throws and never uses cancel on fallback', () => {
+  const makeAgent = (withAppend) => {
+    const original = { id: `restore-original-${withAppend ? 'append' : 'no-append'}`, role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '原话不能丢' }] };
+    const nextTurn = [original];
+    const nextStep = [];
+    const calls = [];
+    const abort = new AbortController();
+    const agent = {
+      status: 'running', abort,
+      inbox: {
+        nextTurn, nextStep,
+        remove(id) {
+          const at = nextTurn.findIndex((item) => item.id === id);
+          if (at < 0) return false;
+          nextTurn.splice(at, 1);
+          return true;
+        },
+        ...(withAppend ? { append(target, message) { calls.push(['append', target, message]); (target === 'next-turn' ? nextTurn : nextStep).push(message); } } : {}),
+      },
+      steer(message) {
+        calls.push(['steer', message]);
+        throw new Error('steer rejected');
+      },
+      followup(message) {
+        calls.push(['followup', message]);
+        throw new Error('followup also rejected');
+      },
+      cancel() { calls.push(['cancel']); throw new Error('cancel must be unreachable'); },
+    };
+    return { agent, original, calls, nextTurn, nextStep, abort };
+  };
+  const withAppend = makeAgent(true);
+  const restored = prioritizePrimaryUserMessage(withAppend.agent, withAppend.original);
+  assert.equal(restored.handled, true);
+  assert.equal(restored.delivery, 'queued');
+  assert.equal(restored.restored, true);
+  assert.match(restored.error.message, /steer rejected/);
+  assert.deepEqual(withAppend.calls.map((call) => call[0]), ['steer', 'followup', 'append']);
+  assert.equal(withAppend.nextTurn.length, 1);
+  assert.equal(withAppend.nextTurn[0] === withAppend.original, true, 'the exact original is restored once');
+  assert.equal(withAppend.abort.signal.aborted, false);
+
+  const withoutAppend = makeAgent(false);
+  const failed = prioritizePrimaryUserMessage(withoutAppend.agent, withoutAppend.original);
+  assert.equal(failed.handled, false);
+  assert.equal(failed.delivery, 'failed');
+  assert.match(failed.error.message, /steer rejected/);
+  assert.equal(withoutAppend.calls.some((call) => call[0] === 'cancel'), false);
+  assert.equal(withoutAppend.abort.signal.aborted, false);
+
+  // Receipts can no longer claim the withdrawn automatic-preemption outcome.
+  const receipts = createPrimaryReceipts({ now: () => 1000 });
+  assert.equal(receipts.record('sess-a', { messageId: withAppend.original.id, delivery: 'preempted' }), null);
+  assert.equal(receipts.latest('sess-a'), null);
+  assert.equal(receipts.record('sess-a', { messageId: withAppend.original.id, delivery: 'queued' }).delivery, 'queued');
+  assert.equal(receipts.latest('sess-a').messageId, withAppend.original.id);
 });
 
 test('v0.31 coordinator prompt requires an immediate visible status and delegates implementation', () => {
