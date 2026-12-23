@@ -1,6 +1,13 @@
-# dsh-codrive 修改地图（v0.30.0）
+# dsh-codrive 修改地图（v0.30.1）
 
-> 基线：2026-12-23，`package.json` 0.30.0，Node v26.15.0。先读下面 v0.30.0 与 v0.29.0 两节；v0.28.0 及更早的行号是当时地图，后续新增代码会漂移，改动前用 `grep -n` 重查。当前行为以本段、v0.30.0、v0.29.0 和源码为准。旧「发送前预审拦截、自动校订、选项签收」整条路径已退出运行，旧数据保留追溯，不要按旧地图接入新 Enter 流程。
+> 基线：2026-12-23，`package.json` 0.30.1，Node v26.15.0。先读下面 v0.30.1、v0.30.0 与 v0.29.0 三节；v0.28.0 及更早的行号是当时地图，后续新增代码会漂移，改动前用 `grep -n` 重查。当前行为以本段、v0.30.1、v0.30.0、v0.29.0 和源码为准。旧「发送前预审拦截、自动校订、选项签收」整条路径已退出运行，旧数据保留追溯，不要按旧地图接入新 Enter 流程。
+
+## v0.30.1：补齐「更多 / 收起高级」配色
+
+- 用户指出侧栏「更多」「收起高级」没加颜色，是 v0.30.0 颜色覆盖漏掉的真实缺陷，不是已完成。按钮由 `client.js` 约 `:3198` 渲染，class 为 `cdv-tab cdv-tab-more`，`data-testid="tabs-more-toggle"`，`aria-expanded` 区分折叠(`false`，文案「更多」)与展开(`true`，文案「收起高级」)。它原来只有灰色 `.cdv-tab` 继承，且后段的 `.cdv-tab-more` 旧规则把颜色覆盖为 tertiary 灰/展开 primary，所以看起来没有配色。
+- 修复在 `client.js` 约 `:590–594`：新增蓝色 utility 规则，折叠态 `color: var(--dsw-alias-brand-primary,#2563eb)`、`background: rgba(59,130,246,.12)`、浅蓝边；展开态 `[aria-expanded="true"]` 用 `linear-gradient(135deg,#2563eb,#4f46e5)`、白字、蓝色阴影；hover/focus-visible 也覆盖。关键是同时删除原本在后段约 `:798–799` 的旧 `.cdv-tab-more` 灰/primary 覆盖，否则后定义同优先级仍会胜出。改配色时用 `aria-expanded` 状态而不是给按钮加 active 混淆已选高级页签。
+- 真实界面回归在 `scripts/ui-smoke.mjs` 约 `:341`（折叠时 computed color/background）和 `:357`（点击后 computed color/backgroundImage），断言初始 `rgb(37, 99, 235)` / `rgba(59, 130, 246, 0.12)`，收起时白字及蓝靛渐变。该 smoke 不测试 hover 像素，但验证两种稳定状态；`SMOKE_LATEST` 提升到 `0.30.2`，避免与本地0.30.1相等导致更新按钮不显示。测试基线保持126项单测/0失败，文档基线同步为 v0.30.1。
+- 这是配色修复，不改任务协调、宿主接线或持久化结构。原文 v0.30.0 的行号地图仍是改前参考，当前 `client.js`/`scripts/ui-smoke.mjs` 行数以重查为准。
 
 ## v0.30.0：子任务实时进度，主会话新原话不排队
 

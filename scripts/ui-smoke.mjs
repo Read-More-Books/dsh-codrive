@@ -20,7 +20,7 @@ import { archiveResponse, makeUpdateArchive } from '../test/update-fixture.mjs';
 const here = dirname(fileURLToPath(import.meta.url));
 const project = dirname(here);
 const pkg = JSON.parse(readFileSync(join(project, 'package.json'), 'utf8'));
-const SMOKE_LATEST = '0.30.1'; // 模拟的远端新版必须严格新于本地 package.version
+const SMOKE_LATEST = '0.30.2'; // 模拟的远端新版必须严格新于本地 package.version
 const SMOKE_CURRENT = pkg.version;
 const edge = process.env.EDGE_PATH || 'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe';
 const reactDir = process.env.DSH_REACT_LIB || 'D:/DeepSeek Harness/resources/app/dsh/node_modules/@deepseek-ai/dsh-client-ui-react/lib';
@@ -338,6 +338,12 @@ try {
       && !document.querySelector('[data-testid="utterance-input"]') && !document.querySelector('[data-testid="policy-mode"]') && !document.querySelector('[data-testid="column-folds"]') && !document.querySelector('[data-testid="review-dictionary"]') && !document.querySelector('[data-testid="input-review-auto-log"]')
       && !!document.querySelector('[data-testid="sidebar-quick-toggle"][data-state="on"]') && !!document.querySelector('[data-testid="new-session-advice"]');
   })()`));
+  const moreClosed = await evaluate(`(() => {
+    const more = document.querySelector('[data-testid="tabs-more-toggle"]');
+    const style = getComputedStyle(more);
+    return { text: more.textContent.trim(), color: style.color, background: style.backgroundColor };
+  })()`);
+  assert.deepEqual(moreClosed, { text: '更多', color: 'rgb(37, 99, 235)', background: 'rgba(59, 130, 246, 0.12)' }, 'the collapsed More control has the visible blue utility colour, not the neutral gray tab style');
   assert.equal(await evaluate(`!!document.querySelector('.cdv-layer,.cdv-panel,[role="dialog"]')`), false, 'no floating modal');
   assert.equal((await apiState()).identity.role, 'main');
 
@@ -348,6 +354,15 @@ try {
   await waitFor('完整详情 restores the composer and editing controls on demand', () => evaluate(`document.querySelector('.cdv-page').dataset.compact === 'false' && !!document.querySelector('[data-testid="utterance-input"]') && !!document.querySelector('[data-testid="policy-mode"]') && !!document.querySelector('[data-testid="column-folds"]') && !!document.querySelector('[data-testid="review-dictionary"]')`));
   await evaluate(`document.querySelector('[data-testid="tabs-more-toggle"]').click()`);
   await waitFor('更多 expands the advanced records tabs', () => evaluate(`document.querySelector('[data-testid="tabs-more-toggle"]').getAttribute('aria-expanded') === 'true' && ['progress','design','brief','inbox'].every((id) => !!document.querySelector('[data-testid="tab-'+id+'"]'))`));
+  await waitFor('收起高级 visually settles on the filled blue-indigo state', () => evaluate(`(() => { const style = getComputedStyle(document.querySelector('[data-testid="tabs-more-toggle"]')); return style.color === 'rgb(255, 255, 255)' && /^linear-gradient\\(135deg, rgb\\(37, 99, 235\\), rgb\\(79, 70, 229\\)\\)$/.test(style.backgroundImage); })()`));
+  const moreExpanded = await evaluate(`(() => {
+    const more = document.querySelector('[data-testid="tabs-more-toggle"]');
+    const style = getComputedStyle(more);
+    return { text: more.textContent.trim(), color: style.color, backgroundImage: style.backgroundImage };
+  })()`);
+  assert.equal(moreExpanded.text, '收起高级');
+  assert.equal(moreExpanded.color, 'rgb(255, 255, 255)', 'the expanded 收起高级 control switches to white text');
+  assert.match(moreExpanded.backgroundImage, /^linear-gradient\(135deg, rgb\(37, 99, 235\), rgb\(79, 70, 229\)\)$/, 'the expanded 收起高级 control switches to the solid blue-indigo fill');
   await evaluate(`T.click('任务台', T.panel())`);
 
   // Native composer ⇄ collaboration page draft sync: edits in the real DSH
@@ -1219,7 +1234,7 @@ try {
       && await evaluate(`!([...document.querySelectorAll('[data-testid="flow-question-list"] .cdv-qcard')].some((c) => c.textContent.includes(${JSON.stringify(deskQuestion)})))`);
   });
 
-  console.log('UI smoke OK v0.30.0: the lane shows live host-progress events without exposing reasoning or tool arguments, clears them when done, and a running primary session receives consecutive user messages immediately instead of leaving them queued. Existing real UI regressions still cover post-send plan alerts, update download, acceptance evidence and reconnect.');
+  console.log('UI smoke OK v0.30.1: the More and Collapse controls use the blue utility palette in both states, and the remaining native UI regressions still pass.');
   console.log(`Final fixture v${st.version}: raw words=${(await apiState()).journal.rawCount}, design versions=${st.design.versions.length}, lanes=${st.lanes.length}, policy=${st.policy.mode}; ${prompts.length} prompts queued to main only.`);
 } catch (error) {
   console.error('UI smoke FAILED:', error.stack || error);
