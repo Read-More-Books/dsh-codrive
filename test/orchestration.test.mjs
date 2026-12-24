@@ -1,12 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync } from 'node:fs';
+import { readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Readable } from 'node:stream';
 import { apply } from '../index.js';
 import { mainRoutingPrompt } from '../lib/coordinator.js';
-import { createPrimaryReceipts, prioritizePrimaryUserMessage } from '../lib/primary-inbox.js';
 
 function harness(options = {}) {
   const base = mkdtempSync(join(tmpdir(), 'codrive-orch-'));
@@ -33,6 +33,8 @@ function harness(options = {}) {
   const warnings = [];
   const inbox = [];
   const cancels = [];
+  const guards = [];
+  const settlement = [];
   let seq = 0;
   const emit = (event, ...args) => listeners.get(event)?.(...args);
   if (options.liveInbox || options.humanInbox) {
@@ -103,7 +105,7 @@ function harness(options = {}) {
     async startActivation(req) {
       req.signal?.throwIfAborted?.();
       assert.equal(req.provider, 'spawn');
-      assert.equal(req.delivery, 'caller');
+      assert.ok(['caller', 'parent'].includes(req.delivery), 'host accepts only cataloged delivery modes');
       if (capacityLimit !== null) {
         const running = activeByRoot.get(req.parent.id) || 0;
         if (running >= capacityLimit) {
@@ -116,6 +118,7 @@ function harness(options = {}) {
       const childId = `child-${++seq}`;
       sessions.set(childId, { id: childId, parentId: req.parent.id, session: { header: { cwd: req.parent.session.header.cwd, title: req.label, agentPreset: 'subagent' } } });
       activations.push({ childId, name: req.name, label: req.label, parentId: req.parent.id, text: req.prompt[0].text });
+      activations.at(-1).delivery = req.delivery;
       return { childId, name: req.name };
     },
     async sendMessage(sender, targetId, content, opts) {
@@ -144,6 +147,12 @@ function harness(options = {}) {
     effect(fn) { return fn(); },
     get(key) { return services[key]; },
   };
+  if (options.guard) {
+    ctx.tools.guard = (fn) => {
+      guards.push(fn);
+      return () => { const index = guards.indexOf(fn); if (index >= 0) guards.splice(index, 1); };
+    };
+  }
   apply(ctx, { stateDir: join(base, 'state') });
   const route = routes[0];
   const post = async (method, body) => {
@@ -158,12 +167,40 @@ function harness(options = {}) {
   };
   const execFor = (id) => ({ agent: sessions.get(id) });
   const end = (childId, stopReason = 'completed', text = '') => {
+    const child = sessions.get(childId);
+    const activation = activations.find((item) => item.childId === childId);
+    const parent = child?.parentId ? sessions.get(child.parentId) : undefined;
+    // Event-layer host model: dsh-subagent notifySettlement delivers the final
+    // closing report to a parent-delivered child's direct parent before emitting
+    // subagent/end. An idle parent is woken into a new native turn; a running
+    // parent receives it in nextStep. This is NOT the real DSH runtime.
+    if (activation?.delivery === 'parent' && parent && !endedChildren.has(`settled:${childId}`)) {
+      endedChildren.add(`settled:${childId}`);
+      const message = {
+        id: `settlement-${childId}-${seq}`,
+        role: 'user',
+        source: { kind: 'agent', senderId: childId, senderName: activation.name },
+        content: [{ type: 'text', text: `Agent ${activation.name} sent a message:\n${text || `(${stopReason}; no closing text)`}` }],
+      };
+      settlement.push({ childId, parentId: parent.id, stopReason, message });
+      if (parent.inbox) {
+        if (parent.status === 'idle') {
+          parent.inbox.nextTurn.push(message);
+          parent.status = 'running';
+          parent.wakeCount = (parent.wakeCount || 0) + 1;
+          emit('agent/inbox/inserted', { agent: parent, message });
+        } else {
+          parent.inbox.nextStep.push(message);
+          emit('agent/inbox/inserted', { agent: parent, message });
+        }
+      }
+    }
     if (capacityLimit !== null && !endedChildren.has(childId)) {
       endedChildren.add(childId);
-      const parentId = sessions.get(childId)?.parentId;
+      const parentId = child?.parentId;
       if (parentId) activeByRoot.set(parentId, Math.max(0, (activeByRoot.get(parentId) || 0) - 1));
     }
-    const info = { id: childId, parentSessionId: sessions.get(childId)?.parentId, stopReason, lastAssistantMessage: text ? [{ type: 'text', text }] : [] };
+    const info = { id: childId, parentSessionId: child?.parentId, stopReason, lastAssistantMessage: text ? [{ type: 'text', text }] : [] };
     listeners.get('subagent/end')?.(info);
   };
   // Link each fake child to its activation parent without leaking runtime details into production.
@@ -181,13 +218,18 @@ function harness(options = {}) {
     }
     throw new Error(`timed out waiting for ${label}`);
   };
-  return { base, dirA, dirB, sessions, tools, prompts, deliveries, inbox, activations, sent, interrupts, cancels, warnings, post, execFor, end, stateOf, waitFor, activeByRoot, subagents, emit };
+  return { base, dirA, dirB, sessions, tools, prompts, deliveries, inbox, activations, sent, interrupts, cancels, warnings, guards, settlement, post, execFor, end, stateOf, waitFor, activeByRoot, subagents, emit };
 }
 
 async function firstLane(h, text = '实现登录页面并运行测试') {
-  const r = await h.post('utterance', { sessionId: 'sess-a', text });
-  assert.equal(r.status, 200);
-  await h.waitFor(async () => (await h.stateOf()).lanes[0]?.ownerSessionId === 'child-1', 'first worker activation');
+  assert.equal((await h.post('state', { sessionId: 'sess-a' })).status, 200);
+  assert.equal((await h.post('utterance', { sessionId: 'sess-a', text })).status, 200);
+  await saveDesign(h, { title: '登录页', goals: ['实现并验证'], requirements: [
+    { id: 'r-1', text: '实现登录页并验证', kind: 'requirement', acceptance: '测试通过并汇报', sources: ['u-1'] },
+  ] }, { parentVersion: null, changeKind: 'initial', sourceUtteranceIds: ['u-1'] });
+  const made = await h.tools.get('codrive_dispatch').execute({ utteranceId: 'u-1', action: 'create', title: '实现登录页', brief: '实现登录页并运行相关测试，汇报证据。', acceptance: '测试通过并汇报', requirementIds: ['r-1'] }, h.execFor('sess-a'));
+  assert.match(made, /已创建 l-1/);
+  await h.waitFor(() => h.activations.length === 1, 'first worker activation');
   return h.stateOf();
 }
 
@@ -408,13 +450,17 @@ test('main-only update, design revision invalidation, restore-as-new-version and
   ] };
   await saveDesign(h, v4, { parentVersion: 'spec-v3', changeKind: 'amend', changeSummary: '恢复蓝色并新增文档任务', sourceUtteranceIds: ['u-3'] });
   await h.tools.get('codrive_dispatch').execute({ utteranceId: 'u-3', action: 'create', title: '更新文档', brief: '只更新 README 的使用章节', requirementIds: ['r-3'], acceptance: '文档存在对应章节' }, h.execFor('sess-a'));
-  await h.waitFor(() => h.activations.length === 2, 'second worker');
+  // Acceptance of the only work lane now also spawns the independent final
+  // integration employee, so the newly dispatched docs worker is child-3.
+  await h.waitFor(() => h.activations.some((a) => a.label.includes('更新文档')), 'docs worker');
+  const docsActivation = h.activations.find((a) => a.label.includes('更新文档'));
+  assert.equal(h.activations.filter((a) => a.label.includes('总控集成')).length, 1, 'real integration employee was scheduled by accepted verification');
   st = await h.stateOf();
   const docsLane = st.lanes.find((l) => l.title === '更新文档');
   assert.ok(docsLane, 'the new work lane is created independently of the main-session integration record');
   const vetoed = await h.tools.get('codrive_dispatch').execute({ utteranceId: 'u-3', action: 'veto', targetLaneId: docsLane.id }, h.execFor('sess-a'));
   assert.match(vetoed, /已否决并取消/);
-  assert.ok(h.interrupts.some((x) => x.id === h.activations[1].childId && x.opts.kind === 'user'));
+  assert.ok(h.interrupts.some((x) => x.id === docsActivation.childId && x.opts.kind === 'user'));
   st = await h.stateOf();
   assert.equal(st.lanes.find((l) => l.id === docsLane.id).status, 'cancelled');
   assert.notEqual(st.lanes.find((l) => l.id === 'l-1').status, 'cancelled');
@@ -594,314 +640,251 @@ test('u-3: internal routing uses the live Agent inbox immediately, never a delay
   assert.equal(h.deliveries.length, 0);
 });
 
-test('a running primary without cancel support still moves human follow-ups to the next step and shows a stepped receipt', async () => {
-  const h = harness({ humanInbox: true });
-  await h.post('state', { sessionId: 'sess-a' });
+const deepFreeze = (value) => {
+  if (value && typeof value === 'object') {
+    for (const child of Object.values(value)) deepFreeze(child);
+    Object.freeze(value);
+  }
+  return value;
+};
+const nativeHumanMessage = (id, text) => deepFreeze({
+  id, role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text }],
+});
+// Event-layer model of the installed host's live inbox send: a truly idle
+// primary is woken into nextTurn; a busy primary queues for its next step.
+function nativeReceive(h, message) {
   const main = h.sessions.get('sess-a');
-  const other = h.sessions.get('sess-b');
-  const human = (id, text) => ({ id, role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text }] });
-
-  const first = human('human-next-turn', '先别继续原来的，马上改做这个');
-  main.inbox.nextTurn.push(first);
-  h.emit('agent/inbox/inserted', { agent: main, message: first });
-  assert.deepEqual(main.inbox.nextTurn, [], 'the human message no longer waits for a whole extra turn');
-  assert.equal(main.inbox.nextStep[0], first, 'the exact host-owned message is moved without cloning or editing');
-  assert.equal(h.inbox.filter((item) => item.message === first).length, 1, 'only the host message is steered once');
-  let receipt = await h.post('primary_receipt', { sessionId: 'sess-a' });
-  assert.equal(receipt.status, 200);
-  assert.equal(receipt.json.primaryReceipt.messageId, first.id);
-  assert.equal(receipt.json.primaryReceipt.delivery, 'stepped');
-  assert.ok(receipt.json.primaryReceipt.expiresAt > receipt.json.primaryReceipt.at);
-  const unboundPoll = await h.post('primary_receipt', { sessionId: 'sess-b' });
-  assert.notEqual(unboundPoll.status, 200);
-  assert.equal(unboundPoll.json.primaryReceipt, undefined, 'receipt polling cannot claim or leak into an unbound workspace');
-
-  const second = human('human-second', '再补一个独立任务');
-  main.inbox.nextTurn.push(second);
-  h.emit('agent/inbox/inserted', { agent: main, message: second });
-  assert.deepEqual(main.inbox.nextTurn, []);
-  assert.deepEqual(main.inbox.nextStep, [first, second], 'follow-ups keep their original arrival order');
-  receipt = await h.post('primary_receipt', { sessionId: 'sess-a' });
-  assert.equal(receipt.json.primaryReceipt.messageId, second.id, 'the latest human message owns the single visible receipt');
-  assert.equal(receipt.json.primaryReceipt.delivery, 'stepped');
-
-  const workerLike = human('not-main', '别人的消息不能动');
-  other.inbox.nextTurn.push(workerLike);
-  h.emit('agent/inbox/inserted', { agent: other, message: workerLike });
-  assert.deepEqual(other.inbox.nextTurn, [workerLike], 'a session bound to another workspace is untouched');
-  assert.equal((await h.post('primary_receipt', { sessionId: 'sess-a' })).json.primaryReceipt.messageId, second.id);
-  assert.notEqual((await h.post('primary_receipt', { sessionId: 'sess-b' })).status, 200);
-
+  main.inbox.nextTurn.push(message);
+  if (main.status === 'idle') {
+    main.status = 'running';
+    main.wakeCount = (main.wakeCount || 0) + 1;
+  }
+  h.emit('agent/inbox/inserted', { agent: main, message });
+}
+const finishMainTurn = (h) => {
+  const main = h.sessions.get('sess-a');
+  main.inbox.nextTurn.shift();
   main.status = 'idle';
-  const idle = human('human-idle', '空闲时本来就会立即开始');
-  main.inbox.nextTurn.push(idle);
-  h.emit('agent/inbox/inserted', { agent: main, message: idle });
-  assert.deepEqual(main.inbox.nextTurn, [idle], 'idle turns start natively and are never touched');
-  assert.equal((await h.post('primary_receipt', { sessionId: 'sess-a' })).json.primaryReceipt.messageId, second.id);
+};
+const humanReport = (id, senderId, senderName, text) => deepFreeze({
+  id, role: 'user', source: { kind: 'agent', senderId, senderName }, content: [{ type: 'text', text }],
 });
 
-test('a representative running primary with host cancel available is never auto-cancelled, even when cancel would throw', async () => {
-  const h = harness({ humanInbox: true, preemptInbox: true, cancelError: new Error('simulated abort-hook failure') });
+test('v0.34 no-steer: running-primary human bursts stay native, frozen same-id clones are never re-queued, and priority receipts are gone', async () => {
+  const h = harness({ humanInbox: true, preemptInbox: true, guard: true });
   await h.post('state', { sessionId: 'sess-a' });
   const main = h.sessions.get('sess-a');
-  const other = h.sessions.get('sess-b');
-  const human = (id, text) => ({ id, role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text }] });
-  const olderTurn = human('older-queued-turn', '更早排入下一轮的消息');
-  const olderStep = human('older-native-steer', '更早的下一步插话');
-  main.inbox.nextTurn.push(olderTurn);
-  main.inbox.nextStep.push(olderStep);
-  assert.equal((await h.post('primary_receipt', { sessionId: 'sess-a' })).json.primaryReceipt, null);
-
-  // Native followup already inserted the original into nextTurn and emitted
-  // the event before the plugin is called. A throwing cancel must never run.
-  const incoming = human('fresh-human', '正在做很长的任务时用户补充的新要求');
-  main.inbox.nextTurn.push(incoming);
-  h.emit('agent/inbox/inserted', { agent: main, message: incoming });
-  assert.equal(h.cancels.length, 0, 'the default delivery path never requests cancellation');
-  assert.equal(main.abort.signal.aborted, false, 'the active host activity is not aborted');
-  assert.equal(Boolean(main.wakeRequested), false, 'no post-abort wake latch is needed or created');
-  assert.equal(main.status, 'running', 'the main stays live and can keep receiving input');
-  assert.deepEqual(main.inbox.nextTurn, [olderTurn], 'only this message is moved; older queued turns stay owned by the host');
-  assert.deepEqual(main.inbox.nextStep, [olderStep, incoming], 'the exact original enters the next-step batch after earlier native input');
-  assert.equal(main.inbox.nextStep[1] === incoming, true, 'no clone or rewrite of human words');
-  assert.deepEqual(h.inbox.map((item) => item.mode), ['steer'], 'only the public steer primitive is used');
-  assert.equal(h.inbox.filter((item) => item.message === incoming).length, 1);
-  let receipt = await h.post('primary_receipt', { sessionId: 'sess-a' });
-  assert.equal(receipt.status, 200);
-  assert.equal(receipt.json.primaryReceipt.messageId, incoming.id);
-  assert.equal(receipt.json.primaryReceipt.delivery, 'stepped');
-  assert.ok(receipt.json.primaryReceipt.expiresAt > receipt.json.primaryReceipt.at);
-
-  // Consecutive human follow-ups arrive while the same driver is still live.
-  // Both stay in FIFO order and neither removes, overwrites nor wakes anything.
-  const second = human('fresh-second', '还没处理完时的第二句原话');
-  main.inbox.nextTurn.push(second);
-  h.emit('agent/inbox/inserted', { agent: main, message: second });
-  assert.deepEqual(main.inbox.nextStep, [olderStep, incoming, second], 'consecutive inputs preserve arrival order');
-  assert.deepEqual(main.inbox.nextTurn, [olderTurn]);
-  assert.equal(h.cancels.length, 0);
-  assert.equal(main.abort.signal.aborted, false);
-  assert.equal(Boolean(main.wakeRequested), false);
-  receipt = await h.post('primary_receipt', { sessionId: 'sess-a' });
-  assert.equal(receipt.json.primaryReceipt.messageId, second.id, 'the latest human input owns the visible stepped receipt');
-  assert.equal(receipt.json.primaryReceipt.delivery, 'stepped');
-  assert.equal(h.inbox.filter((item) => item.message === incoming).length, 1);
-  assert.equal(h.inbox.filter((item) => item.message === second).length, 1);
-
-  // Exact host claim order: every next-step entry is taken in FIFO order into
-  // the live driver without waiting for another wake or dropping older input.
-  const claimed = main.inbox.nextStep.splice(0);
-  assert.deepEqual(claimed, [olderStep, incoming, second]);
-  assert.deepEqual(main.inbox.nextTurn, [olderTurn]);
-
-  // Internal notices, unbound/other workspaces and paused primaries keep their
-  // host-owned queue. They cannot trigger a cancel or overwrite A's receipt.
-  main.status = 'running';
-  const notice = { id: 'internal', role: 'user', source: { kind: 'codrive-coordination', form: 'notice' }, content: [{ type: 'text', text: '内部协调，不是用户原话' }] };
-  main.inbox.nextTurn.push(notice);
-  h.emit('agent/inbox/inserted', { agent: main, message: notice });
-  assert.deepEqual(main.inbox.nextTurn, [olderTurn, notice]);
-  const unboundForeign = human('unbound-foreign', '未绑定的另一个会话');
-  other.inbox.nextTurn.push(unboundForeign);
-  h.emit('agent/inbox/inserted', { agent: other, message: unboundForeign });
-  assert.equal(other.inbox.nextTurn[0], unboundForeign);
-  assert.deepEqual(other.inbox.nextStep, []);
-  other.inbox.nextTurn.length = 0;
-  const betaBound = await h.post('state', { sessionId: 'sess-b' });
-  assert.equal(betaBound.status, 200);
-  const foreign = human('foreign-human', '另一个工作区的用户原话');
-  other.inbox.nextTurn.push(foreign);
-  h.emit('agent/inbox/inserted', { agent: other, message: foreign });
-  assert.deepEqual(main.inbox.nextTurn, [olderTurn, notice], 'B input does not move A input');
-  assert.deepEqual(main.inbox.nextStep, [], 'A queue is isolated from B delivery');
-  assert.deepEqual(other.inbox.nextStep, [foreign], 'B own primary receives its human input in B live next-step');
-  assert.equal(h.cancels.length, 0, 'neither workspace requests cancellation');
-  const receiptB = await h.post('primary_receipt', { sessionId: 'sess-b' });
-  assert.equal(receiptB.json.primaryReceipt.messageId, foreign.id);
-  assert.equal(receiptB.json.primaryReceipt.delivery, 'stepped');
-  assert.equal((await h.post('primary_receipt', { sessionId: 'sess-a' })).json.primaryReceipt.messageId, second.id);
-
-  assert.equal((await h.post('set_session_paused', { sessionId: 'sess-a', paused: true })).status, 200);
-  const paused = human('paused-human', '暂停期间，保持原本的宿主队列');
-  main.inbox.nextTurn.push(paused);
-  h.emit('agent/inbox/inserted', { agent: main, message: paused });
-  assert.equal(h.cancels.length, 0, 'paused primary is never touched');
-  assert.deepEqual(main.inbox.nextTurn, [olderTurn, notice, paused]);
-  assert.deepEqual(main.inbox.nextStep, []);
-  assert.equal((await h.post('primary_receipt', { sessionId: 'sess-a' })).json.primaryReceipt.messageId, second.id);
-});
-
-test('regression: a host that strands abort wake still receives new human input at next step without any cancel', async () => {
-  const h = harness({ humanInbox: true, preemptInbox: true, cancelNeverWakes: true });
-  await h.post('state', { sessionId: 'sess-a' });
-  const main = h.sessions.get('sess-a');
-  const human = (id, text) => ({ id, role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text }] });
-  const first = human('live-first', '不要取消当前任务，我把下一件事加到下一步');
-  const second = human('live-second', '再连续补充一句，别丢任何原话');
-
-  main.inbox.nextTurn.push(first);
-  h.emit('agent/inbox/inserted', { agent: main, message: first });
-  assert.equal(h.cancels.length, 0, 'old cancel-then-steer would enter the stranded aborted-nextTurn path here');
-  assert.equal(main.abort.signal.aborted, false);
-  assert.equal(main.status, 'running');
-  assert.deepEqual(main.inbox.nextStep, [first], 'the live driver already owns a claimable next-step entry');
-  assert.deepEqual(main.inbox.nextTurn, [], 'nothing is parked in the post-abort next-turn latch path');
-  assert.equal(main.wakeRequested, undefined, 'delivery must not rely on a wake after abort convergence');
-
-  // While that driver is still live, another followup follows the exact same
-  // safe path. The first claimable entry is not lost or duplicated.
-  main.inbox.nextTurn.push(second);
-  h.emit('agent/inbox/inserted', { agent: main, message: second });
-  assert.equal(h.cancels.length, 0);
-  assert.equal(main.abort.signal.aborted, false);
-  assert.deepEqual(main.inbox.nextStep, [first, second]);
-  assert.equal(main.inbox.nextStep[0] === first && main.inbox.nextStep[1] === second, true);
-  const receipt = await h.post('primary_receipt', { sessionId: 'sess-a' });
-  assert.equal(receipt.json.primaryReceipt.messageId, second.id);
-  assert.equal(receipt.json.primaryReceipt.delivery, 'stepped');
-
-  // At the next boundary the still-running driver needs no new wake to take
-  // both original human messages in order; after consuming them neither is
-  // stuck in an aborted next-turn queue.
-  const claimed = main.inbox.nextStep.splice(0);
-  assert.deepEqual(claimed, [first, second]);
-  assert.equal(main.status, 'running');
-  assert.equal(main.wakeRequested, undefined);
-  assert.deepEqual(main.inbox.nextTurn, []);
-});
-
-test('safe delivery restores the same original exactly once when steer throws and never uses cancel on fallback', () => {
-  const makeAgent = (withAppend) => {
-    const original = { id: `restore-original-${withAppend ? 'append' : 'no-append'}`, role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '原话不能丢' }] };
-    const nextTurn = [original];
-    const nextStep = [];
-    const calls = [];
-    const abort = new AbortController();
-    const agent = {
-      status: 'running', abort,
-      inbox: {
-        nextTurn, nextStep,
-        remove(id) {
-          const at = nextTurn.findIndex((item) => item.id === id);
-          if (at < 0) return false;
-          nextTurn.splice(at, 1);
-          return true;
-        },
-        ...(withAppend ? { append(target, message) { calls.push(['append', target, message]); (target === 'next-turn' ? nextTurn : nextStep).push(message); } } : {}),
-      },
-      steer(message) {
-        calls.push(['steer', message]);
-        throw new Error('steer rejected');
-      },
-      followup(message) {
-        calls.push(['followup', message]);
-        throw new Error('followup also rejected');
-      },
-      cancel() { calls.push(['cancel']); throw new Error('cancel must be unreachable'); },
-    };
-    return { agent, original, calls, nextTurn, nextStep, abort };
-  };
-  const withAppend = makeAgent(true);
-  const restored = prioritizePrimaryUserMessage(withAppend.agent, withAppend.original);
-  assert.equal(restored.handled, true);
-  assert.equal(restored.delivery, 'queued');
-  assert.equal(restored.restored, true);
-  assert.match(restored.error.message, /steer rejected/);
-  assert.deepEqual(withAppend.calls.map((call) => call[0]), ['steer', 'followup', 'append']);
-  assert.equal(withAppend.nextTurn.length, 1);
-  assert.equal(withAppend.nextTurn[0] === withAppend.original, true, 'the exact original is restored once');
-  assert.equal(withAppend.abort.signal.aborted, false);
-
-  const withoutAppend = makeAgent(false);
-  const failed = prioritizePrimaryUserMessage(withoutAppend.agent, withoutAppend.original);
-  assert.equal(failed.handled, false);
-  assert.equal(failed.delivery, 'failed');
-  assert.match(failed.error.message, /steer rejected/);
-  assert.equal(withoutAppend.calls.some((call) => call[0] === 'cancel'), false);
-  assert.equal(withoutAppend.abort.signal.aborted, false);
-
-  // Receipts can no longer claim the withdrawn automatic-preemption outcome.
-  const receipts = createPrimaryReceipts({ now: () => 1000 });
-  assert.equal(receipts.record('sess-a', { messageId: withAppend.original.id, delivery: 'preempted' }), null);
-  assert.equal(receipts.latest('sess-a'), null);
-  assert.equal(receipts.record('sess-a', { messageId: withAppend.original.id, delivery: 'queued' }).delivery, 'queued');
-  assert.equal(receipts.latest('sess-a').messageId, withAppend.original.id);
-});
-
-test('v0.31 coordinator prompt requires an immediate visible status and delegates implementation', () => {
-  const prompt = mainRoutingPrompt(
-    { id: 'u-1', text: '把配色修一下，做完就发版' },
-    { path: 'D:/work/demo' },
-    { currentSpecId: 'spec-1' },
-    { lanes: [] },
-  );
-  assert.match(prompt, /第一动作必须是先给用户一条立即可见的简短回复/);
-  assert.match(prompt, /已收到/);
-  assert.match(prompt, /已完成什么.*正在做什么.*卡在哪.*下一步由谁做/);
-  assert.match(prompt, /不要等.*旧任务结束才开口/);
-  assert.match(prompt, /你是管家，不是亲自干活的大员工/);
-  assert.match(prompt, /绝不要亲自修改项目代码、配置或文档/);
-  assert.match(prompt, /任何实现或修复.*必须 codrive_dispatch/);
-  assert.match(prompt, /所有子任务都通过.*最终集成验证/);
-  assert.match(prompt, /默认由你自行闭环/);
-  assert.match(prompt, /自行判断复用现有未完成任务还是新建/);
-  assert.match(prompt, /不要把先前被取消的协调当成完成/);
-  assert.match(prompt, /不要取消仍在独立工作的后台子任务/);
-});
-
-test('v0.27 main routing prompt defaults to self closure and protects user attention', () => {
-  const prompt = mainRoutingPrompt(
-    { id: 'u-1', text: '按你建议改' },
-    { path: 'D:/work/demo' },
-    { currentSpecId: 'spec-1' },
-    { lanes: [] },
-  );
-  assert.match(prompt, /默认由你自行闭环/);
-  assert.match(prompt, /不要把活设计、简报、确认表或验收清单交给用户维护/);
-  assert.match(prompt, /具体内部实现由子 Agent 决策/);
-  assert.match(prompt, /只有用户方向\/外部阻塞确实无法推导才打扰/);
-});
-
-test('final integration belongs to the main session and never consumes an execution slot', async () => {
-  const h = harness();
-  await h.post('state', { sessionId: 'sess-a' });
-  await h.post('utterance', { sessionId: 'sess-a', text: '改好主按钮并实际截图验收。' });
-  await saveDesign(h, {
-    title: '按钮改色', goals: ['主按钮改成蓝色'],
-    requirements: [{ id: 'r-1', text: '主按钮蓝色', acceptance: '截图证明颜色', kind: 'requirement', sources: ['u-1'] }],
-  }, { parentVersion: null, changeKind: 'initial', sourceUtteranceIds: ['u-1'] });
-  assert.match(await h.tools.get('codrive_dispatch').execute({
-    utteranceId: 'u-1', action: 'create', title: '改按钮', brief: '只改主按钮并截图。', requirementIds: ['r-1'],
-    acceptance: '真实截图满足要', acceptanceItems: [{ id: 'color', requirementId: 'r-1', text: '真实截图主按钮为蓝色' }],
-  }, h.execFor('sess-a')), /已创建 l-1/);
-  await h.waitFor(() => h.activations.length === 1, 'one worker');
-  h.end('child-1', 'completed', '已改好');
-  await h.waitFor(async () => (await h.stateOf()).lanes[0]?.status === 'done', 'worker self report');
-
-  const verified = await h.tools.get('codrive_verify').execute({
-    laneId: 'l-1', verdict: 'accepted', summary: '截图与颜色符合', evidence: '检查实际截图，主按钮为蓝色',
-    checks: [{ itemId: 'color', verdict: 'accepted', evidence: '截图像素检查通过' }],
-  }, h.execFor('sess-a'));
-  assert.match(verified, /已记录 l-1 验收通过/);
-  let st = await h.stateOf();
-  let integration = st.lanes.find((lane) => lane.kind === 'integration');
-  assert.ok(integration, 'a main-owned integration record follows the last accepted worker');
-  assert.equal(integration.ownerSessionId, null);
-  assert.equal(integration.status, 'running');
-  assert.equal(h.activations.length, 1, 'no additional runtime agent was started');
+  const calls = [];
+  for (const name of ['remove', 'append', 'prepend']) {
+    const original = main.inbox[name].bind(main.inbox);
+    main.inbox[name] = (...args) => { calls.push(name); return original(...args); };
+  }
+  for (const name of ['steer', 'followup', 'cancel']) {
+    const original = main[name].bind(main);
+    main[name] = (...args) => { calls.push(name); return original(...args); };
+  }
+  const originals = [];
+  for (let i = 0; i < 18; i += 1) {
+    const original = nativeHumanMessage(`burst-${i}`, `运行中追加 ${i}：保留原话与顺序`);
+    originals.push(original);
+    nativeReceive(h, original);
+    // Host stores deep clones / duplicate event notices carrying the same id.
+    for (let echo = 0; echo < 3; echo += 1) {
+      h.emit('agent/inbox/inserted', { agent: main, message: deepFreeze(structuredClone(original)) });
+    }
+  }
+  assert.deepEqual(main.inbox.nextTurn, originals, 'every original queued once, in insertion order');
+  main.inbox.nextTurn.forEach((message, index) => assert.strictEqual(message, originals[index], 'same frozen object, no rewrite/clone'));
+  assert.equal(main.inbox.nextStep.length, 0, 'no steer bypass into the running step');
+  assert.deepEqual(calls, [], 'no remove/append/prepend/steer/followup/cancel calls');
+  assert.equal(h.inbox.length, 0);
+  assert.deepEqual(h.cancels, []);
+  assert.equal(h.deliveries.length, 0, 'no synthetic session prompt');
   assert.equal(h.interrupts.length, 0);
-  assert.ok(h.deliveries.some((item) => JSON.stringify(item).includes('最终集成交接')), 'the main session receives the integration handoff');
-  // A finished worker is no longer the blocker. Take the slot as if a new independent task arrived.
-  const slotsBefore = h.activations.length;
-  const accepted = await h.tools.get('codrive_verify').execute({
-    laneId: integration.id, verdict: 'accepted', summary: '已实际完成合并回归', evidence: '主会话运行端到端验证并核对原始目标与交付产物',
-    checks: [{ itemId: 'integration-e2e', verdict: 'accepted', evidence: '端到端运行结果与产物一致，覆盖原始需求' }],
-  }, h.execFor('sess-a'));
-  assert.match(accepted, new RegExp(`已记录 ${integration.id} 验收通过`));
-  st = await h.stateOf();
-  integration = st.lanes.find((lane) => lane.id === integration.id);
-  assert.equal(integration.status, 'done');
-  assert.equal(integration.verificationStatus, 'accepted');
-  assert.equal(h.activations.length, slotsBefore);
-  assert.equal(st.lanes.filter((lane) => lane.kind === 'integration').length, 1, 'an accepted integration is not queued or regenerated');
+  assert.equal(main.status, 'running');
+  assert.equal(h.guards[0]({ agent: main, name: 'bash' }) !== undefined, true, 'host guard can reject main execution');
+  const state = await h.stateOf();
+  assert.equal(state.pmGuard.installed, true);
+  assert.equal(state.pmGuard.mode, 'host-enforced');
+  assert.ok(!('primaryReceipt' in state));
+  assert.ok(!JSON.stringify(state).includes('preempted'));
+  const receipt = await h.post('primary_receipt', { sessionId: 'sess-a' });
+  assert.notEqual(receipt.status, 200);
+  assert.equal(receipt.json?.receipt, undefined);
+  const source = await readFile(new URL('../client.js', import.meta.url), 'utf8');
+  assert.ok(!/primary_receipt|usePrimaryReceipt|已插话|优先处理|已捕获/.test(source), 'old priority receipt/UI path and copy removed');
+});
+
+test('v0.34 host guard: main execution tools are rejected by the registered hook, native-inbox scheduling is untouched, workers stay unrestricted, prompt-only fallback is explicit', async () => {
+  const h = harness({ guard: true, humanInbox: true });
+  await h.post('state', { sessionId: 'sess-a' });
+  const main = h.sessions.get('sess-a');
+  const guard = h.guards[0];
+  const check = (name, agent = main) => guard({ agent, name });
+  for (const name of ['bash', 'run_code', 'apply_patch', 'edit', 'write', 'ops_bash', 'subagent', 'subagent_fork', 'workflow', 'wait_agent', 'job_output', 'ralph', 'cua_run_code', 'cua', 'fl_bash', 'send_message', 'session_send_message', 'plugin_manager', 'schedule_create', 'schedule_edit', 'create_skill', 'create_goal', 'update_goal', 'enter_worktree', 'exit_worktree', 'change_host', 'team_task_create', 'team_task_update', 'document_convert', 'document_recalculate', 'ask_user_question']) {
+    assert.match(check(name) || '', /项目经理|主会话/, `${name} rejected for the main`);
+  }
+  for (const name of ['codrive_brief', 'codrive_spec', 'codrive_dispatch', 'codrive_verify', 'codrive_lane', 'codrive_history', 'codrive_progress', 'codrive_checkpoint', 'codrive_ask', 'read', 'ops_glob', 'ops_grep', 'ops_inspect_local_file', 'web_search', 'list_agents', 'list_subagent_models', 'get_goal', 'list_host', 'plugin_market', 'schedule_list', 'schedule_view', 'team_task_list', 'team_task_get', 'document_render', 'present', 'todo_write']) {
+    assert.equal(check(name), undefined, `${name} stays available to the main`);
+  }
+  assert.equal(check('bash', h.sessions.get('sess-b')), undefined, 'bound read-only workspace session is not blocked as the main');
+  const made = await h.tools.get('codrive_dispatch').execute({ utteranceId: 'u-missing', action: 'create', title: '测试员工', brief: '仅做探针', acceptance: '回执', requirementIds: ['r-x'] }, h.execFor('sess-a'));
+  assert.match(made, /失败|错误|无法/, 'sanity: main tool invocations still reach normal validation');
+  const prompt = h.prompts[0].text({ agent: main });
+  assert.ok(prompt.length < 1800, `main PM context stays bounded (${prompt.length} chars)`);
+  assert.match(prompt, /只是项目经理/);
+  assert.match(prompt, /codrive_dispatch 返回后.*结束本轮.*保持空闲/);
+  assert.match(prompt, /不调用 wait_agent、subagent、workflow/);
+  assert.match(prompt, /坏调用不是成功.*重试或重派/s);
+  assert.match(prompt, /不抬升、不插话、不取消/);
+  // A live employee is not restricted by the main-only host guard.
+  const worker = harness({ guard: true, humanInbox: true });
+  await firstLane(worker);
+  assert.equal(worker.guards[0]({ agent: worker.sessions.get('child-1'), name: 'bash' }), undefined);
+  // Pausing the plugin releases its ownership guard; it never traps the user's main.
+  const paused = await h.post('set_session_paused', { sessionId: 'sess-a', paused: true });
+  assert.equal(paused.status, 200);
+  assert.equal(check('bash'), undefined);
+  const plain = harness({ humanInbox: true });
+  const plainState = await plain.stateOf();
+  assert.deepEqual(plainState.pmGuard, { installed: false, mode: 'prompt-only' });
+  assert.match(plain.prompts[0].text({ agent: plain.sessions.get('sess-a') }), /即使未被拒绝也必须分派给真实员工/);
+});
+
+test('v0.34 pm-loop: dispatch returns before the employee is activated; the main gives a status, ends its turn and handles appended humans without waiting', async () => {
+  const h = harness({ guard: true, humanInbox: true, preemptInbox: true, capacityLimit: 1 });
+  await h.post('state', { sessionId: 'sess-a' });
+  const raw = '实现登录页并跑测试，把真实结果反馈给我。';
+  await h.post('utterance', { sessionId: 'sess-a', text: raw });
+  await saveDesign(h, { title: '登录页', goals: ['可登录'], requirements: [
+    { id: 'r-1', text: '实现登录页并验证', kind: 'requirement', acceptance: '测试通过', sources: ['u-1'] },
+  ] }, { parentVersion: null, changeKind: 'initial', sourceUtteranceIds: ['u-1'] });
+  const dispatch = h.tools.get('codrive_dispatch');
+  const before = performance.now();
+  const made = await dispatch.execute({ utteranceId: 'u-1', action: 'create', title: '实现登录页', brief: '实现登录页并运行相关测试，汇报证据。', acceptance: '测试通过并汇报证据', requirementIds: ['r-1'] }, h.execFor('sess-a'));
+  const elapsed = performance.now() - before;
+  assert.match(made, /已创建 l-1/);
+  assert.match(made, /不代表员工完成/);
+  assert.match(made, /立即用一句话告诉用户.*然后结束本轮.*保持空闲/);
+  assert.match(made, /不要在本轮等待员工、亲自实现或跑测试/);
+  assert.ok(elapsed < 500, `dispatch must return fast, took ${elapsed}ms`);
+  assert.equal(h.settlement.length, 0, 'no employee has finished when dispatch returns');
+  await h.waitFor(() => h.activations.length === 1, 'async employee activation');
+  assert.equal(h.activations[0].delivery, 'parent', 'employee final report is delivered back to the main by the host');
+  assert.equal(h.activations[0].parentId, 'sess-a');
+  const workerText = h.activations[0].text;
+  assert.match(workerText, /开始执行时先用原生 send_message.*已开始/);
+  assert.match(workerText, /阻塞\/需拍板.*send_message.*checkpoint/s);
+  assert.match(workerText, /完成\/失败：结果摘要/);
+  assert.match(workerText, /不要给主会话发 wait_agent、等待完成、轮询/);
+  const state = await h.stateOf();
+  assert.equal(state.lanes[0].status, 'running');
+  assert.equal(state.lanes[0].ownerSessionId, 'child-1');
+  // The main now gives its status and finishes its turn: no wait_agent, no polling.
+  const main = h.sessions.get('sess-a');
+  main.status = 'idle';
+
+  // 1) Employee start report reaches an idle main through the native message path.
+  const startReport = humanReport('report-start', 'child-1', h.activations[0].name, '已开始：l-1，先读登录路由与现有测试。');
+  nativeReceive(h, startReport);
+  assert.equal(main.wakeCount, 1);
+  assert.equal(main.inbox.nextTurn.at(-1), startReport);
+  assert.equal(h.deliveries.length, 0, 'coordination arrives as native agent input, not a fabricated user prompt');
+  finishMainTurn(h);
+
+  // 2) While the employee is still running, the user appends a normal request.
+  const appended = nativeHumanMessage('u-2-human', '登录成功后请把错误提示也改成中文。');
+  const nextStepBaseline = main.inbox.nextStep.length;
+  nativeReceive(h, appended);
+  assert.equal(main.wakeCount, 2, 'idle main is woken for the appended human');
+  assert.deepEqual(main.inbox.nextTurn, [appended]);
+  assert.equal(main.inbox.nextStep.length, nextStepBaseline, 'appended human is not steered into nextStep');
+  assert.deepEqual(h.cancels, [], 'never auto-cancel the running turn');
+  assert.ok(h.inbox.every((x) => x.message.source.kind !== 'user'), 'never steer/followup any human message; only the plugin\'s own internal notice used the ordinary inbox before this burst');
+  const lanesBefore = (await h.stateOf()).lanes;
+  assert.equal(lanesBefore[0].ownerSessionId, 'child-1');
+  assert.equal(lanesBefore[0].status, 'running');
+  assert.equal(appended.content[0].text, '登录成功后请把错误提示也改成中文。', 'the appended human object stays verbatim; the plugin did not rewrite it');
+  assert.equal(main.inbox.nextTurn.at(-1), appended, 'the exact same frozen-by-native-host human object is delivered, not a clone');
+  assert.equal(h.activations.length, 1, 'no duplicate employee spawned for the appended request before PM dispatch');
+  finishMainTurn(h);
+
+  // 3) Employee blocking update wakes the idle main for a decision.
+  const blocked = humanReport('report-block', 'child-1', h.activations[0].name, '阻塞/需拍板：单点登录外部配置缺失；可选补 mock 或等待配置，推荐先用 mock 并标注未做真实 SSO。');
+  nativeReceive(h, blocked);
+  assert.equal(main.wakeCount, 3);
+  assert.equal(main.inbox.nextTurn.at(-1), blocked);
+  assert.match(main.inbox.nextTurn.at(-1).content[0].text, /阻塞\/需拍板/);
+  finishMainTurn(h);
+
+  // 4) Parent-delivered settlement wakes the idle main again and the lane is ready for verification.
+  h.end('child-1', 'completed', '完成：实现登录页；npm test 132 passed；遗留：未做真实 SSO。');
+  assert.equal(h.settlement.length, 1);
+  assert.equal(h.settlement[0].parentId, 'sess-a');
+  assert.equal(h.settlement[0].stopReason, 'completed');
+  assert.equal(main.wakeCount, 4, 'native completion settlement wakes the idle main');
+  assert.equal(main.status, 'running');
+  assert.equal(main.inbox.nextTurn.at(-1), h.settlement[0].message);
+  assert.match(h.settlement[0].message.content[0].text, /完成：实现登录页/);
+  const completed = await h.stateOf();
+  assert.equal(completed.lanes[0].status, 'done');
+  assert.equal(completed.lanes[0].resultStatus, 'completed');
+  assert.equal(completed.lanes[0].verificationStatus, 'pending');
+  const verdict = await h.tools.get('codrive_verify').execute({ laneId: 'l-1', verdict: 'accepted', summary: '演示验收', evidence: '员工完成报告：测试 132 passed（流程夹具，不是项目真实测试数）' }, h.execFor('sess-a'));
+  assert.match(verdict, /验收通过/);
+});
+
+test('v0.34 reports-wake: a failed employee settlement reaches the idle main without claiming acceptance, and the plugin never duplicates the host notice', async () => {
+  const h = harness({ humanInbox: true, guard: true, capacityLimit: 1 });
+  await firstLane(h);
+  const main = h.sessions.get('sess-a');
+  main.status = 'idle';
+  const promptCount = h.deliveries.length;
+  h.end('child-1', 'failed', '失败报告：登录页测试 2 项失败，未交付，需返工。');
+  assert.equal(h.settlement.length, 1);
+  assert.equal(h.settlement[0].stopReason, 'failed');
+  assert.match(h.settlement[0].message.content[0].text, /失败报告.*未交付/);
+  assert.equal(main.wakeCount, 1);
+  assert.equal(main.inbox.nextTurn.length, 1);
+  assert.equal(main.inbox.nextTurn[0], h.settlement[0].message);
+  assert.equal(h.deliveries.length, promptCount, 'no duplicate synthetic completion message from the plugin');
+  const st = await h.stateOf();
+  assert.equal(st.lanes[0].status, 'failed');
+  assert.equal(st.lanes[0].verificationStatus, 'pending', 'failure is not accepted as success');
+  assert.equal(st.lanes[0].resultStatus, 'failed');
+});
+
+test('v0.34 bad-tools: malformed plugin arguments fail without dispatching or mutating raw words; a later valid retry works and the host guards its own invalid JSON boundary', async () => {
+  const h = harness({ guard: true, humanInbox: true });
+  await h.post('state', { sessionId: 'sess-a' });
+  const raw = '帮我检查 lib 下所有 JS，不要修改，只汇报。';
+  await h.post('utterance', { sessionId: 'sess-a', text: raw });
+  const before = await h.stateOf();
+  assert.equal(before.utterances[0].text, raw);
+  const dispatch = h.tools.get('codrive_dispatch');
+  for (const bad of ['{not json', 42, null, { action: 'create', utteranceId: 'u-1', title: '缺字段' }]) {
+    const result = await dispatch.execute(bad, h.execFor('sess-a'));
+    assert.match(result, /codrive_dispatch 失败/);
+    assert.doesNotMatch(result, /已创建 l-/);
+  }
+  const afterBad = await h.stateOf();
+  assert.equal(afterBad.utterances[0].text, raw, 'raw original is not swallowed or rewritten');
+  assert.equal(afterBad.lanes.length, 0, 'no task was created from a failed call');
+  assert.equal(h.activations.length, 0);
+  assert.equal(h.warnings.length, 0);
+  // Following dispatch is not hung by the earlier failures.
+  await saveDesign(h, { title: '只读排查', goals: ['检查 lib JS'], requirements: [
+    { id: 'r-1', text: '检查 lib 下全部 JS 并只汇报', kind: 'requirement', acceptance: '汇报发现且无改动', sources: ['u-1'] },
+  ] }, { parentVersion: null, changeKind: 'initial', sourceUtteranceIds: ['u-1'] });
+  const ok = await dispatch.execute({ utteranceId: 'u-1', action: 'create', title: '只读排查', brief: '只读检查 lib 下全部 JS，汇报发现，不改文件。', acceptance: '汇报发现且无改动', requirementIds: ['r-1'] }, h.execFor('sess-a'));
+  assert.match(ok, /已创建 l-1/);
+  await h.waitFor(() => h.activations.length === 1, 'retry dispatch activates employee');
+  const mainPrompt = h.prompts[0].text({ agent: h.sessions.get('sess-a') });
+  assert.match(mainPrompt, /工具参数必须是合法 JSON；坏调用不是成功/);
+  const routing = mainRoutingPrompt({ id: 'u-1', text: raw }, { path: 'dsh-codrive' }, { currentSpecId: 'spec-v1' }, { lanes: [] });
+  assert.match(routing, /Unexpected token/);
+  assert.match(routing, /没有执行/);
+  assert.match(routing, /重新生成合法 JSON 再试/);
+  assert.match(routing, /重试或重派/);
+  assert.match(routing, /不要把失败当成功/);
 });

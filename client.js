@@ -749,14 +749,6 @@ window.__ModuleLoader__.load({
 .cdv-settings-muted{font-size:12px;color:var(--dsw-alias-label-tertiary,#7b8794);}
 .cdv-entry-group{display:inline-flex;align-items:center;gap:4px;vertical-align:middle;}
 
-.cdv-entry-receipt{display:inline-flex;align-items:center;gap:5px;height:28px;max-width:min(48vw,360px);padding:0 10px;border-radius:999px;border:1px solid rgba(96,165,250,.78);background:linear-gradient(110deg,rgba(37,99,235,.20),rgba(124,58,237,.16));color:var(--dsw-alias-label-primary,#1e3a8a);font:650 11.5px/1 system-ui,-apple-system,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;white-space:nowrap;box-shadow:0 0 0 3px rgba(59,130,246,.12);animation:cdv-receipt-arrive .32s ease-out both;}
-.cdv-entry-receipt[data-delivery="stepped"]{border-color:rgba(125,211,252,.78);background:linear-gradient(110deg,rgba(2,132,199,.22),rgba(37,99,235,.16));}
-.cdv-entry-receipt[data-delivery="queued"]{border-color:rgba(251,191,36,.78);background:rgba(245,158,11,.16);animation:none;}
-.cdv-entry-receipt-dot{width:7px;height:7px;border-radius:50%;background:#60a5fa;box-shadow:0 0 0 3px rgba(96,165,250,.24);flex:none;}
-.cdv-entry-receipt[data-delivery="queued"] .cdv-entry-receipt-dot{background:#fbbf24;box-shadow:0 0 0 3px rgba(251,191,36,.18);animation:none;}
-.cdv-entry-receipt-text{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
-@keyframes cdv-receipt-arrive{from{opacity:0;transform:translateY(3px) scale(.97);}to{opacity:1;transform:none;}}
-@media (prefers-reduced-motion:reduce){.cdv-entry-receipt,.cdv-entry-receipt-dot{animation:none;}}
 .cdv-entry-preparing{display:inline-flex;align-items:center;height:24px;padding:0 7px;border-radius:999px;background:rgba(59,130,246,.12);color:var(--dsw-alias-label-secondary,#93c5fd);font:500 11px/1 system-ui,-apple-system,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;white-space:nowrap;}
 .cdv-entry-conflict{display:inline-flex;align-items:center;gap:4px;height:26px;padding:0 9px;border-radius:999px;border:1px solid rgba(248,113,113,.75);background:rgba(220,38,38,.18);color:var(--dsw-alias-label-primary,#fecaca);font:650 11px/1 system-ui,-apple-system,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;white-space:nowrap;cursor:pointer;}
 .cdv-entry-conflict:hover{background:rgba(220,38,38,.28);}
@@ -3346,88 +3338,6 @@ window.__ModuleLoader__.load({
       );
     }
 
-    // The background inbox listener cannot call the host UI directly. Poll its
-    // tiny, read-only receipt independently from the full workspace snapshot so
-    // acknowledgement does not wait for a model read, a review, or a turn end.
-    const CDV_RECEIPT_POLL_MS = 350;
-    function usePrimaryReceipt(sessionId, active) {
-      const [receipt, setReceipt] = useState(null);
-      useEffect(() => {
-        if (!sessionId || !active) { setReceipt(null); return undefined; }
-        let stopped = false;
-        let timer = null;
-        let running = false;
-        let again = false;
-        let failures = 0;
-        const visible = () => typeof document === 'undefined' || document.visibilityState !== 'hidden';
-        const apply = (next) => {
-          if (stopped) return;
-          setReceipt((previous) => {
-            if (!previous && !next) return previous;
-            if (previous && next && previous.messageId === next.messageId && previous.delivery === next.delivery && previous.at === next.at && previous.expiresAt === next.expiresAt) return previous;
-            return next || null;
-          });
-        };
-        const schedule = (delay) => {
-          if (timer !== null) clearTimeout(timer);
-          timer = null;
-          if (!stopped) timer = setTimeout(tick, delay);
-        };
-        const tick = async () => {
-          if (stopped) return;
-          if (!visible()) { schedule(1200); return; }
-          if (running) { again = true; return; }
-          running = true;
-          timer = null;
-          try {
-            const data = await call(sessionId, 'primary_receipt');
-            if (!stopped) { failures = 0; apply(data && data.primaryReceipt ? data.primaryReceipt : null); }
-          } catch {
-            // This compact indicator is advisory. The workspace view already
-            // reports connection errors; keep any current receipt until the
-            // next successful response, then back off rather than spin.
-            failures += 1;
-          } finally {
-            running = false;
-            if (!stopped) {
-              if (again) { again = false; schedule(0); }
-              else schedule(failures ? Math.min(5000, 350 * (2 ** Math.min(failures, 4))) : CDV_RECEIPT_POLL_MS);
-            }
-          }
-        };
-        const wake = () => {
-          if (stopped || !visible()) return;
-          if (running) { again = true; return; }
-          if (timer !== null) clearTimeout(timer);
-          timer = null;
-          tick();
-        };
-        const onVisibility = () => { if (visible()) wake(); };
-        document.addEventListener('visibilitychange', onVisibility);
-        window.addEventListener('focus', wake);
-        window.addEventListener('online', wake);
-        tick();
-        return () => {
-          stopped = true;
-          if (timer !== null) clearTimeout(timer);
-          document.removeEventListener('visibilitychange', onVisibility);
-          window.removeEventListener('focus', wake);
-          window.removeEventListener('online', wake);
-        };
-      }, [sessionId, active]);
-      return receipt;
-    }
-    const RECEIPT_LABELS = {
-      preempted: '已收到新消息 · 已请求优先插话',
-      stepped: '已插话 · 当前模型步结束后优先处理',
-      queued: '已收到 · 已排入主会话队列',
-    };
-    const RECEIPT_DETAILS = {
-      preempted: '已请求宿主中止旧活动并优先处理新消息，取消需要宿主配合，旧任务能否立即停下取决于宿主响应。主会话会先回复已收到和当前状态；这不表示它已经读完或已经完成。',
-      stepped: '已插话：原话已进入主会话的下一步优先消息，不必等整个旧任务结束。主会话会先回复已收到和当前状态；这不表示它已经读完或已经完成。',
-      queued: '已收到：当前宿主未能安全优先插入或停止旧活动，原话已回退到主会话下一轮队列。主会话处理当前收尾后会先回复状态；这不表示它已经读完或已经完成。',
-    };
-
     // Composer shortcut: a compact launcher + pending badge for the SAME native
     // right-sidebar page. It no longer mounts a floating panel of its own.
     function EntryButton({ sessionId, open, useInput, inputActions }) {
@@ -3444,9 +3354,6 @@ window.__ModuleLoader__.load({
       // Pausing here is /not/ the same as writing settings.enabled=false.
       const enabled = globalEnabled && !paused;
       const isMain = Boolean(view && view.identity && view.identity.role === 'main');
-      const receipt = usePrimaryReceipt(sessionId, Boolean(enabled && isMain));
-      const receiptLabel = receipt ? RECEIPT_LABELS[receipt.delivery] : '';
-      const receiptTitle = receipt ? `${new Date(receipt.at).toLocaleTimeString('zh-CN', { hour12: false })} · ${RECEIPT_DETAILS[receipt.delivery]}` : '';
       // 发送由 DSH 原生输入框负责。共驾台不再拦截 Enter、预审或改写原话；
       // 消息进入会话后，服务端再异步检查它是否改变了已有计划。
       useEffect(() => {
@@ -3531,8 +3438,6 @@ window.__ModuleLoader__.load({
         null,
         h('style', null, CSS),
         h('div', { className: 'cdv-entry-group', 'data-state': 'on' },
-          receipt && h('div', { className: 'cdv-entry-receipt', 'data-testid': 'codrive-entry-receipt', 'data-delivery': receipt.delivery, role: 'status', 'aria-live': 'polite', 'aria-atomic': 'true', title: receiptTitle },
-            h('span', { className: 'cdv-entry-receipt-dot', 'aria-hidden': 'true' }), h('span', { className: 'cdv-entry-receipt-text' }, receiptLabel)),
           h(
             'button',
             { ref: buttonRef, type: 'button', className: 'cdv-entry-btn', title, 'aria-label': title, 'data-testid': 'codrive-entry', 'data-open-count': String(openCount), 'data-input-review-count': String(inputReviewCount), 'data-progress-review-count': String(progressReviewCount), onClick: () => {

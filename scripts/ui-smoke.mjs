@@ -21,7 +21,7 @@ import { archiveResponse, makeUpdateArchive } from '../test/update-fixture.mjs';
 const here = dirname(fileURLToPath(import.meta.url));
 const project = dirname(here);
 const pkg = JSON.parse(readFileSync(join(project, 'package.json'), 'utf8'));
-const SMOKE_LATEST = '0.33.1'; // 模拟的远端新版必须严格新于本地 package.version
+const SMOKE_LATEST = '0.34.1'; // 模拟的远端新版必须严格新于本地 package.version
 const SMOKE_CURRENT = pkg.version;
 const edge = process.env.EDGE_PATH || 'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe';
 const reactDir = process.env.DSH_REACT_LIB || 'D:/DeepSeek Harness/resources/app/dsh/node_modules/@deepseek-ai/dsh-client-ui-react/lib';
@@ -1221,225 +1221,204 @@ try {
   }
   modelQueue.length = 0;
 
-  // Safety rollback: a running bound main still receives human follow-ups at
-  // its next step, but the plugin must never auto-cancel the live driver.
-  // This fixture exposes a cancel that aborts without replaying a wake. The
-  // old cancel-then-steer implementation would strand the new input in
-  // nextTurn; the safe path only uses the public remove + steer into nextStep,
-  // preserving arrival order and older host-owned work. Its visible receipt
-  // is the existing "stepped" pill, not the withdrawn preemption claim.
+  // v0.34 project manager / no raise. The bound primary is still running when a
+  // human sends another request. The real host owns ordinary delivery; Codrive
+  // only observes the resulting event for a read-only after-send plan review.
+  // Model the host's native queue append below, but make every reorder API a
+  // trap: a regression that calls remove/append/prepend/steer/followup/cancel
+  // fails this real React + Edge flow immediately.
   const primaryAgent = sessions.get('sess-ui');
-  const earlierStep = {
-    id: 'ui-earlier-steer', role: 'user', source: { kind: 'user' },
-    content: [{ type: 'text', text: '更早的原生下一步插话。' }],
+  const deepFreeze = (value) => {
+    if (value && typeof value === 'object') {
+      for (const child of Object.values(value)) deepFreeze(child);
+      Object.freeze(value);
+    }
+    return value;
   };
-  const olderTurn = {
+  const earlierStep = deepFreeze({
+    id: 'ui-native-host-next-step', role: 'user', source: { kind: 'user' },
+    content: [{ type: 'text', text: '宿主自己保留的下一步工作。' }],
+  });
+  const olderTurn = deepFreeze({
     id: 'ui-older-turn', role: 'user', source: { kind: 'user' },
     content: [{ type: 'text', text: '更早排队的下一轮任务。' }],
-  };
-  const followUp = {
+  });
+  const followUp = deepFreeze({
     id: 'ui-human-follow-up', role: 'user', source: { kind: 'user' },
-    content: [{ type: 'text', text: '新的独立任务：继续用并行子会话做。' }],
-  };
-  const followUpTwo = {
+    content: [{ type: 'text', text: '新的独立任务：继续交给合适的员工处理。' }],
+  });
+  const followUpTwo = deepFreeze({
     id: 'ui-human-follow-up-2', role: 'user', source: { kind: 'user' },
-    content: [{ type: 'text', text: '连续补充：先回复我当前进度。' }],
-  };
+    content: [{ type: 'text', text: '连续补充：请把进度告诉项目经理。' }],
+  });
   primaryAgent.status = 'running';
   primaryAgent.abort = new AbortController();
+  const forbiddenHostOps = [];
+  const forbidden = (name) => (...args) => {
+    forbiddenHostOps.push({ name, argCount: args.length });
+    throw new Error(`v0.34 regression: plugin attempted ${name} on a human message`);
+  };
   primaryAgent.inbox = {
     nextTurn: [olderTurn], nextStep: [earlierStep],
-    remove(id) {
-      for (const queue of [this.nextTurn, this.nextStep]) {
-        const at = queue.findIndex((item) => item.id === id);
-        if (at >= 0) { queue.splice(at, 1); return true; }
-      }
-      return false;
-    },
-    append(target, message) { this[target === 'next-turn' ? 'nextTurn' : 'nextStep'].push(message); },
-    prepend(target, message) { this[target === 'next-turn' ? 'nextTurn' : 'nextStep'].unshift(message); },
+    remove: forbidden('inbox.remove'),
+    append: forbidden('inbox.append'),
+    prepend: forbidden('inbox.prepend'),
   };
-  let steeredFollowUps = 0;
-  const allowedSteers = new Set([followUp, followUpTwo]);
-  const steeredOriginals = [];
-  const hostCancels = [];
-  primaryAgent.cancel = (cause, options = {}) => {
-    hostCancels.push({ cause, options });
-    if (!options.keepInbox) {
-      primaryAgent.inbox.nextTurn.length = 0;
-      primaryAgent.inbox.nextStep.length = 0;
-    }
-    // Representative failure mode: abort is delivered but the driver never
-    // converges to replay a latched wake. Calling this automatically can leave
-    // the primary unable to continue even though the new words were queued.
-    if (!primaryAgent.abort.signal.aborted) primaryAgent.abort.abort(cause);
+  for (const name of ['cancel', 'steer', 'followup', 'followUp', 'interrupt']) primaryAgent[name] = forbidden(name);
+  const nativeArrival = (message) => {
+    // Native followup appends the original message to nextTurn and emits an
+    // inserted event. Those are host actions, not calls made by the plugin.
+    primaryAgent.inbox.nextTurn.push(message);
+    emitHost('agent/inbox/inserted', { agent: primaryAgent, message });
   };
-  primaryAgent.steer = (message) => {
-    assert.ok(allowedSteers.has(message), 'the host steers only the exact original human messages');
-    steeredOriginals.push(message);
-    const wakingAfterAbort = primaryAgent.status === 'running' && primaryAgent.abort.signal.aborted;
-    primaryAgent.inbox[wakingAfterAbort ? 'nextTurn' : 'nextStep'].push(message);
-    steeredFollowUps += 1;
-    // The installed host echoes a fresh frozen log object, not the object we
-    // passed to steer. Model that identity change in the browser regression.
-    const echo = structuredClone(message);
-    const freeze = (value) => {
-      if (value && typeof value === 'object') {
-        for (const child of Object.values(value)) freeze(child);
-        Object.freeze(value);
-      }
-      return value;
-    };
-    emitHost('agent/inbox/inserted', { agent: primaryAgent, message: freeze(echo) });
-  };
-  const receiptVisible = () => evaluate(`(() => {
-    const r = document.querySelector('[data-testid="codrive-entry-receipt"]');
-    if (!r) return false;
-    const box = r.getBoundingClientRect();
-    return r.dataset.delivery === 'stepped' && r.getAttribute('role') === 'status'
-      && r.getAttribute('aria-live') === 'polite' && box.width > 120 && box.height > 10
-      && r.textContent.includes('已插话') && r.textContent.includes('当前模型步结束后优先处理')
-      && r.title.includes('原话已进入主会话的下一步优先消息');
+  const sameIdEcho = (message) => emitHost('agent/inbox/inserted', {
+    agent: primaryAgent, message: deepFreeze(structuredClone(message)),
+  });
+  const exactQueue = (actual, expected) => actual.length === expected.length && expected.every((item, i) => item === actual[i]);
+  const legacyCopy = /已插话|已优先排队|已捕获|当前模型步结束后优先处理|当前步结束后优先处理/;
+  const noLegacyRaiseUI = () => evaluate(`(() => {
+    const text = document.body.innerText || '';
+    return !document.querySelector('[data-testid="codrive-entry-receipt"], .cdv-entry-receipt, [data-delivery="stepped"], [data-delivery="preempted"]')
+      && !${legacyCopy}.test(text);
   })()`);
+  const reviewsBeforeRaise = (await apiState()).postReviews.length;
+  const receiptRpcBefore = rpcRequestCounts.get('/codrive/api/primary_receipt') || 0;
   try {
+    assert.equal(await noLegacyRaiseUI(), true, 'running primary starts with no raised/handled receipt or obsolete copy in the real UI');
+
+    // 1) First normal human request while the primary is still running.
     modelQueue.push(JSON.stringify({ needsChoice: false, summary: '补充任务，不与当前计划冲突。' }));
     const callsBeforeFollowUp = modelCalls;
-    // Native followup appends the original to nextTurn, then emits inserted.
-    primaryAgent.inbox.nextTurn.push(followUp);
-    emitHost('agent/inbox/inserted', { agent: primaryAgent, message: followUp });
-    await waitFor('the first human follow-up enters next-step without cancelling the live primary', async () => {
+    nativeArrival(followUp);
+    await waitFor('first human follow-up stays in the native next-turn queue, is reviewed once, and never raises the running step', async () => {
       const s = await apiState();
-      return hostCancels.length === 0 && primaryAgent.abort.signal.aborted === false
-        && primaryAgent.status === 'running'
-        && primaryAgent.inbox.nextTurn.length === 1 && primaryAgent.inbox.nextTurn[0] === olderTurn
-        && primaryAgent.inbox.nextStep.length === 2
-        && primaryAgent.inbox.nextStep[0] === earlierStep && primaryAgent.inbox.nextStep[1] === followUp
-        && steeredFollowUps === 1 && modelCalls === callsBeforeFollowUp + 1
-        && s.postReviews.some((r) => r.messageId === followUp.id);
+      return forbiddenHostOps.length === 0 && primaryAgent.abort.signal.aborted === false
+        && primaryAgent.inbox.nextTurn.length === 2 && exactQueue(primaryAgent.inbox.nextTurn, [olderTurn, followUp])
+        && exactQueue(primaryAgent.inbox.nextStep, [earlierStep])
+        && modelCalls === callsBeforeFollowUp + 1
+        && s.postReviews.some((r) => r.messageId === followUp.id && r.status === 'passed' && r.raw === followUp.content[0].text);
     });
-    await waitFor('the composer shows a visible stepped receipt without claiming cancellation or a model reply', receiptVisible);
+    assert.equal(await noLegacyRaiseUI(), true, 'real composer shows no blue raised/handled pill after a running human follow-up');
 
+    // 2) A consecutive second request: ordinary FIFO append, no step insertion.
     modelQueue.push(JSON.stringify({ needsChoice: false, summary: '连续补充，仍不与当前计划冲突。' }));
     const callsBeforeSecond = modelCalls;
-    // Native follow-up again appends to nextTurn before emitting inserted.
-    primaryAgent.inbox.nextTurn.push(followUpTwo);
-    emitHost('agent/inbox/inserted', { agent: primaryAgent, message: followUpTwo });
-    await waitFor('a second consecutive human follow-up is also added to next-step without cancelling or losing the first', async () => {
-      const s = await apiState();
-      return hostCancels.length === 0 && primaryAgent.abort.signal.aborted === false
-        && primaryAgent.status === 'running'
-        && primaryAgent.inbox.nextTurn.length === 1 && primaryAgent.inbox.nextTurn[0] === olderTurn
-        && primaryAgent.inbox.nextStep.length === 3
-        && primaryAgent.inbox.nextStep[0] === earlierStep && primaryAgent.inbox.nextStep[1] === followUp
-        && primaryAgent.inbox.nextStep[2] === followUpTwo
-        && steeredFollowUps === 2 && modelCalls === callsBeforeSecond + 1
-        && s.postReviews.some((r) => r.messageId === followUpTwo.id);
+    nativeArrival(followUpTwo);
+    const third = deepFreeze({
+      id: 'ui-human-follow-up-3', role: 'user', source: { kind: 'user' },
+      content: [{ type: 'text', text: '第三条补充：仍按原计划执行。' }],
     });
-    assert.equal(await receiptVisible(), true, 'the visible receipt remains while the newest message is pending');
+    modelQueue.push(JSON.stringify({ needsChoice: false, summary: '第三条连续补充与当前计划一致。' }));
+    nativeArrival(third);
+    await waitFor('a consecutive human burst is appended once in arrival order beside older host-owned work', async () => {
+      const s = await apiState();
+      return forbiddenHostOps.length === 0 && primaryAgent.abort.signal.aborted === false
+        && exactQueue(primaryAgent.inbox.nextTurn, [olderTurn, followUp, followUpTwo, third])
+        && exactQueue(primaryAgent.inbox.nextStep, [earlierStep])
+        && modelCalls === callsBeforeSecond + 2
+        && [followUpTwo, third].every((message) => s.postReviews.some((r) => r.messageId === message.id && r.status === 'passed' && r.raw === message.content[0].text));
+    });
+    assert.equal(await noLegacyRaiseUI(), true, 'consecutive follow-ups still show no raised/handled receipt');
 
-    // v0.32 stability: the installed host echoes every steer with a freshly
-    // cloned frozen log object. Drive a rapid burst through the actual browser
-    // plugin and real React UI, not a reduced copy of the inbox logic.
-    const burstFollowUps = Array.from({ length: 36 }, (_, i) => ({
+    // 3) Old v0.32 hazard: duplicate insert notices may carry same-id, deeply
+    // frozen clones. They are already host-owned messages. Observe them without
+    // requeueing, rewriting, scheduling another review or crashing.
+    const callsBeforeEcho = modelCalls;
+    for (let echo = 0; echo < 4; echo += 1) {
+      sameIdEcho(followUp);
+      sameIdEcho(followUpTwo);
+      sameIdEcho(third);
+    }
+    assert.equal(forbiddenHostOps.length, 0);
+    assert.equal(exactQueue(primaryAgent.inbox.nextTurn, [olderTurn, followUp, followUpTwo, third]), true, 'frozen same-id echoes never append or clone the message again');
+    assert.equal(exactQueue(primaryAgent.inbox.nextStep, [earlierStep]), true, 'frozen same-id echoes never raise the running step');
+    assert.equal(modelCalls, callsBeforeEcho, 'same-id event notices never cause another model review');
+    assert.equal((await apiState()).postReviews.filter((r) => [followUp.id, followUpTwo.id, third.id].includes(r.messageId)).length, 3, 'one bounded review row per distinct accepted human message');
+
+    // 4) Real React + Edge burst: every pushed original is deeply frozen. The
+    // host replays duplicate same-id frozen clones; nothing is removed or sent
+    // through steer/followup. Reviews remain one per message and finish passed.
+    const burstFollowUps = Array.from({ length: 36 }, (_, i) => deepFreeze({
       id: `ui-human-burst-${String(i + 1).padStart(2, '0')}`,
       role: 'user', source: { kind: 'user' },
       content: [{ type: 'text', text: `连续任务 ${i + 1}：保留当前方案，继续并汇报进度。` }],
     }));
     for (const message of burstFollowUps) {
-      allowedSteers.add(message);
       modelQueue.push(JSON.stringify({ needsChoice: false, summary: `连续任务 ${message.id} 与当前计划一致。` }));
     }
     const callsBeforeBurst = modelCalls;
-    const pollsBeforeIdle = rpcRequestCounts.get('/codrive/api/primary_receipt') || 0;
     for (const message of burstFollowUps) {
-      // Native followup appends the original to nextTurn. steer() then emits
-      // another fresh frozen clone synchronously, nested inside this handler.
-      primaryAgent.inbox.nextTurn.push(message);
-      emitHost('agent/inbox/inserted', { agent: primaryAgent, message });
+      nativeArrival(message);
+      sameIdEcho(message);
+      sameIdEcho(message);
     }
-    const expectedStep = [earlierStep, followUp, followUpTwo, ...burstFollowUps];
-    const exactQueue = (actual, expected) => actual.length === expected.length && expected.every((item, i) => item === actual[i]);
-    assert.equal(hostCancels.length, 0, 'a rapid burst never auto-cancels the primary');
+    const expectedTurn = [olderTurn, followUp, followUpTwo, third, ...burstFollowUps];
+    assert.deepEqual(forbiddenHostOps, [], 'a rapid burst never calls remove/append/prepend/steer/followup/cancel/interrupt');
     assert.equal(primaryAgent.abort.signal.aborted, false, 'the burst never aborts the host abort signal');
     assert.equal(primaryAgent.status, 'running', 'the burst leaves the live driver running');
-    assert.equal(steeredFollowUps, 2 + burstFollowUps.length, 'each burst original is steered exactly once; nested fresh clones are not redelivered');
-    assert.equal(exactQueue(steeredOriginals, [followUp, followUpTwo, ...burstFollowUps]), true, 'steer receives the original objects in arrival order, never clones');
-    assert.equal(exactQueue(primaryAgent.inbox.nextStep, expectedStep), true, 'every burst message reaches next-step once in order beside older work');
-    assert.equal(exactQueue(primaryAgent.inbox.nextTurn, [olderTurn]), true, 'host-owned next-turn work is preserved');
-    await waitFor('the browser burst completes every review and keeps bounded receipts with no loss or duplicate', async () => {
+    assert.equal(exactQueue(primaryAgent.inbox.nextTurn, expectedTurn), true, 'every burst original is adopted by the host exactly once, in order, with older work preserved');
+    assert.equal(exactQueue(primaryAgent.inbox.nextStep, [earlierStep]), true, 'no burst message enters the running step');
+    assert.equal(expectedTurn.every((message) => Object.isFrozen(message)), true, 'nothing attempted to mutate frozen original messages');
+    await waitFor('the browser burst completes one review per original with no lost/duplicate delivery or raised receipt', async () => {
       const s = await apiState();
-      const lastReceipt = (await rpc('primary_receipt', { sessionId: 'sess-ui' })).json.primaryReceipt;
       const reviews = burstFollowUps.map((message) => s.postReviews.find((review) => review.messageId === message.id));
-      return hostCancels.length === 0 && primaryAgent.abort.signal.aborted === false
-        && primaryAgent.status === 'running' && exactQueue(primaryAgent.inbox.nextStep, expectedStep)
-        && exactQueue(primaryAgent.inbox.nextTurn, [olderTurn])
-        && steeredFollowUps === 2 + burstFollowUps.length && modelCalls === callsBeforeBurst + burstFollowUps.length
-        && lastReceipt?.messageId === burstFollowUps.at(-1).id && lastReceipt.delivery === 'stepped'
-        && reviews.every((review, i) => review?.status === 'passed' && review.raw === burstFollowUps[i].content[0].text);
+      return forbiddenHostOps.length === 0 && primaryAgent.abort.signal.aborted === false
+        && primaryAgent.status === 'running' && exactQueue(primaryAgent.inbox.nextTurn, expectedTurn)
+        && exactQueue(primaryAgent.inbox.nextStep, [earlierStep]) && modelCalls === callsBeforeBurst + burstFollowUps.length
+        && reviews.every((review, i) => review?.status === 'passed' && review.raw === burstFollowUps[i].content[0].text)
+        && s.postReviews.length === reviewsBeforeRaise + burstFollowUps.length + 3;
     });
-    await waitFor('the final visible stepped receipt survives the rapid burst', receiptVisible);
+    assert.equal((rpcRequestCounts.get('/codrive/api/primary_receipt') || 0), receiptRpcBefore, 'no primary priority receipt RPC is polled during or after the burst');
+    assert.equal(await noLegacyRaiseUI(), true, 'final real composer has no raised/handled receipt after 36 follow-ups and 72 same-id echoes');
 
-    // Observe the real composer feedback across several live 350ms receipt
-    // polls. No CSS animation may keep running, the receipt DOM node is reused,
-    // and identical server snapshots must not mutate or repeatedly redraw it.
-    const animationReport = await evaluate(`(() => {
-      const group = document.querySelector('.cdv-entry-group');
-      const receipt = group && group.querySelector('[data-testid="codrive-entry-receipt"]');
-      const dot = receipt && receipt.querySelector('.cdv-entry-receipt-dot');
-      if (!group || !receipt || !dot) return null;
-      window.__l4ReceiptNode = receipt;
-      window.__l4Observer?.disconnect();
-      window.__l4Mutations = [];
-      const observer = new MutationObserver((records) => {
-        for (const record of records) window.__l4Mutations.push(record.type);
-      });
-      observer.observe(group, { subtree: true, childList: true, characterData: true, attributes: true });
-      window.__l4Observer = observer;
-      return {
-        dotAnimation: getComputedStyle(dot).animationName,
-        receiptAnimation: getComputedStyle(receipt).animationName,
-        receiptIterations: getComputedStyle(receipt).animationIterationCount,
-      };
-    })()`);
-    assert.ok(animationReport, 'the visible receipt exists in the real composer');
-    assert.equal(animationReport.dotAnimation, 'none', 'the receipt dot has no perpetual pulse animation');
-    assert.equal(animationReport.receiptIterations, '1', 'only the one-shot receipt entrance animation is allowed');
-    await waitFor('the one-shot receipt entrance settles and no CSS animation continues', () => evaluate(`(() => {
+    // 5) Observe the real native composer while fully idle. Identical state
+    // broadcasts must not mutate the entry DOM, remount it, or flash a banner;
+    // unlike the withdrawn receipt, there is no priority polling at all.
+    await waitFor('the native composer has settled with no running CSS animation', () => evaluate(`(() => {
       const group = document.querySelector('.cdv-entry-group');
       return !!group && group.getAnimations({ subtree: true }).every((animation) => animation.playState !== 'running');
     })()`));
-    await evaluate(`window.__l4Mutations.length = 0`);
-    // Also deliver structurally identical fresh state snapshots, the shape a
-    // repeated event/poll produces. Object equality must short-circuit redraw.
+    const observerReady = await evaluate(`(() => {
+      const group = document.querySelector('.cdv-entry-group');
+      if (!group) return false;
+      window.__v34EntryGroup = group;
+      window.__v34Observer?.disconnect();
+      window.__v34Mutations = [];
+      const observer = new MutationObserver((records) => {
+        for (const record of records) window.__v34Mutations.push(record.type);
+      });
+      observer.observe(group, { subtree: true, childList: true, characterData: true, attributes: true });
+      window.__v34Observer = observer;
+      return true;
+    })()`);
+    assert.equal(observerReady, true, 'the real native composer entry group exists for stability observation');
     const stateSnapshot = JSON.stringify(await apiState());
     await evaluate(`(() => {
       for (let i = 0; i < 12; i += 1) window.dispatchEvent(new CustomEvent('codrive:state', { detail: { sessionId: 'sess-ui', state: JSON.parse(${JSON.stringify(stateSnapshot)}) } }));
     })()`);
-    await waitFor('receipt polling remains active while the UI stays idle', () => (rpcRequestCounts.get('/codrive/api/primary_receipt') || 0) >= pollsBeforeIdle + 4);
+    await sleep(750);
     const stability = await evaluate(`(() => {
-      const receipt = document.querySelector('.cdv-entry-group [data-testid="codrive-entry-receipt"]');
-      window.__l4Observer?.disconnect();
+      const group = document.querySelector('.cdv-entry-group');
+      window.__v34Observer?.disconnect();
       return {
-        mutations: window.__l4Mutations.slice(),
-        sameReceiptNode: receipt === window.__l4ReceiptNode,
-        delivery: receipt?.dataset.delivery,
-        text: receipt?.textContent,
-        runningAnimations: document.querySelector('.cdv-entry-group')?.getAnimations({ subtree: true }).filter((animation) => animation.playState === 'running').length,
+        mutations: window.__v34Mutations.slice(),
+        sameEntryGroup: group === window.__v34EntryGroup,
+        text: group?.innerText || '',
+        runningAnimations: group ? group.getAnimations({ subtree: true }).filter((animation) => animation.playState === 'running').length : -1,
+        legacyNodes: document.querySelectorAll('[data-testid="codrive-entry-receipt"], .cdv-entry-receipt, [data-delivery="stepped"], [data-delivery="preempted"]').length,
       };
     })()`);
-    assert.deepEqual(stability.mutations, [], 'active receipt polling and identical state broadcasts cause zero DOM mutations');
-    assert.equal(stability.sameReceiptNode, true, 'the receipt DOM node is reused instead of remounted on every poll');
-    assert.equal(stability.delivery, 'stepped', 'the stable final receipt keeps its delivery state');
-    assert.equal(stability.text, '已插话 · 当前模型步结束后优先处理', 'the stable receipt keeps its exact visible wording');
+    assert.deepEqual(stability.mutations, [], 'identical state broadcasts cause zero composer DOM mutations while idle');
+    assert.equal(stability.sameEntryGroup, true, 'the native composer DOM is reused instead of remounted');
     assert.equal(stability.runningAnimations, 0, 'no sustained CSS animation keeps flashing the composer');
-    assert.equal(hostCancels.length, 0, 'the settled burst still records zero automatic cancels');
+    assert.equal(stability.legacyNodes, 0, 'no raised/handled receipt node exists after the burst settles');
+    assert.doesNotMatch(stability.text, legacyCopy, 'the stable native composer contains none of the obsolete raised/handled wording');
+    assert.equal((rpcRequestCounts.get('/codrive/api/primary_receipt') || 0), receiptRpcBefore, 'idle composer never polls a priority receipt');
+    assert.deepEqual(forbiddenHostOps, [], 'the settled burst still records zero reordering/cancel calls');
     assert.equal(primaryAgent.abort.signal.aborted, false, 'the host abort signal stays untouched after the burst settles');
+    assert.equal(exactQueue(primaryAgent.inbox.nextTurn, expectedTurn), true, 'all original human messages remain available to the host for normal delivery');
   } finally {
-    delete primaryAgent.status;
-    delete primaryAgent.abort;
-    delete primaryAgent.inbox;
-    delete primaryAgent.cancel;
-    delete primaryAgent.steer;
+    for (const name of ['status', 'abort', 'inbox', 'cancel', 'steer', 'followup', 'followUp', 'interrupt']) delete primaryAgent[name];
   }
 
   // v0.22: a real progress plan is written by the main agent tool, then the
@@ -1655,7 +1634,7 @@ try {
       && await evaluate(`!([...document.querySelectorAll('[data-testid="flow-question-list"] .cdv-qcard')].some((c) => c.textContent.includes(${JSON.stringify(deskQuestion)})))`);
   });
 
-  console.log('UI smoke OK v0.33.0: native sending stays non-blocking, rapid follow-ups are not redelivered, review failures finish cleanly, project chevrons align, and earlier UI regressions still pass.');
+  console.log('UI smoke OK v0.34.0: native sending stays non-blocking, running-primary humans are never raised or cancelled, duplicate frozen notices stay bounded, plan review works, and earlier UI regressions still pass.');
   console.log(`Final fixture v${st.version}: raw words=${(await apiState()).journal.rawCount}, design versions=${st.design.versions.length}, lanes=${st.lanes.length}, policy=${st.policy.mode}; ${prompts.length} prompts queued to main only.`);
 } catch (error) {
   console.error('UI smoke FAILED:', error.stack || error);

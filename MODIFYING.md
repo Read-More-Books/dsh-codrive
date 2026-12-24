@@ -1,8 +1,41 @@
-# dsh-codrive 修改地图（v0.33.0）
 
-> 基线：2026-12-23，`package.json` 0.33.0，Node v26.15.0。先读本文件顶部 v0.33.0；v0.31.0 及更早的行号与测试数字是当时记录，后续改动会漂移，改前用 `grep -n` 重查。当前行为以本文件顶部「v0.33.0」为准；**v0.31.0 的自动取消／中止主会话路径已撤回，不能按旧地图恢复。**旧「发送前预审拦截、自动校订、选项签收」整条路径也早已退出 Enter 流程，旧数据只留追溯。
+# dsh-codrive 修改地图（v0.34.0）
 
-## v0.33.0：连续发送防重入、复审故障收尾与箭头同排
+> 基线：2026-12-24，`package.json` 0.34.0，Node v26.15.0。当前行为只以本文件顶部「v0.34.0」为准；下方 v0.33.0、v0.32.0、v0.31.0、v0.30.0 及更早都是历史地图，行号与测试数字会漂移。**自动取消（v0.31.0）与优先抬升／插话／送达回执（v0.30–v0.33）均已被 v0.34.0 彻底移除，不能按旧地图恢复。**旧「发送前预审拦截、自动校订、选项签收」整条路径也早已退出 Enter 流程，旧数据只留追溯。
+
+## v0.34.0：主会话只做项目经理，彻底取消消息抬升
+
+### r-34 / r-33：不再抬升，主会话派发后让出控制权
+
+- **只删除抬升，不动宿主送达。** `lib/primary-inbox.js` 与 `test/primary-inbox.test.mjs` 已删除；`index.js` 不再导入 `prioritizePrimaryUserMessage / createPrimaryReceipts`，`onInboxInserted` 没有任何人类消息写回。它只对真正的用户来源原话验明已绑定工作区和主会话、按 id 幂等启动现有后台计划复审；同步重入的冻结副本不会插入新队列、触发旧回执或重复复审。人类原话何时进入下一轮完全交还宿主（包括宿主自己的 abort 后路由）；插件不调用也不委托 cancel/abort/remove/steer/followup/prepend/append，不改原对象、不复制、不伪造。不要用延迟重投或提示伪装「已优先」。
+- **旧优先回执整条路径移除。** `primaryReceipt` 不再建或并入 `state`，`primary_receipt` 不再在 RPC 白名单／处理器中；身份识别中排除该轮询的旧特例删除。`client.js` 删除 `usePrimaryReceipt`、轮询 timer、入口蓝胶囊 DOM、`data-delivery` 样式及「已插话／已捕获／当前模型步结束后优先处理／已优先排队」等旧字符串。不要把普通红色计划冲突、灰色复审未完成或任务实时阶段误当成送达回执；后端真正保存原话后才做的计划复核保留。
+- **主会话提示和返回。** `index.js` 的 `renderMainContext`（约 `:224`）常驻主提示强调只是项目经理、不抢员工实现／长测试／阻塞等待；每次原话的 `mainRoutingPrompt` 与 workerPrompt 见 `lib/coordinator.js`。`codrive_dispatch` 的 create/update/priority 返回（约 `:2200`）要求主会话立刻向用户报一句状态后结束本轮保持空闲；它只记录并安排启动，不等员工完成。派发保持快返回；测试 `pm-loop` 的 <500ms 是确定性夹具计时，不是跨机器实时 SLA。
+- **技术守卫仅内建精确名单。** 新增 `lib/primary-policy.js`：`PRIMARY_BLOCKED_TOOLS`（冻结去重）、`isPrimaryToolBlocked`、`primaryGuardMessage`、`createPrimaryToolGuard`、`attachPrimaryToolGuard`。`apply` 一开始在官方 `ctx.tools.guard` 注册回调，用 `ctx.effect` 绑定返回的 disposer；只在插件启用、当前非暂停、`identifyIn(...,{bind:false})` 认出该 agent 为本工作区绑定 main 时拒绝对应工具名。员工、未绑定只读会话与暂停会话均放行；查询抛错也放行。返回 actionable 字符串由宿主变成普通失败工具结果，不修改队列。宿主没有 `ctx.tools.guard` 则安装失败，`state.pmGuard={installed:false,mode:'prompt-only'}`；注册成功才是 host-enforced。该 hook 不能强行终止当前轮，不覆盖未列出的新工具／命名空间／MCP／自定义工具，不限制普通读工具；不要声称这是 OS 沙箱或完整权限隔离。已核对真实安装的 `@deepseek-ai/dsh-tools/lib/index.js` 的 guard/checkGuards 与 `dsh-subagent/lib/index.js` 内置用法，测试是真实插件 + 模拟注册回调。
+- **主会话不能直接联系员工或绕过共驾台渠道。** `DIRECT_MESSAGING` 中 `send_message`、`session_send_message` 只对绑定的主会话拒绝；员工的原生 `send_message` 汇报不受影响。`primaryGuardMessage` 按类别给出不同指引：消息类明确主会话只能经 `codrive_dispatch` 的 `create/update/priority/veto` 分派和调整员工；原生 `ask_user_question` 被拒并指向 `codrive_ask`，避免绕过记录式决策和自动推荐策略。不要删除员工侧通用消息能力，也不要把这条边界写成「通用消息工具已整体禁用」。
+- **2026-12-24 用户复核后的 46 名快照。** 直接实现／执行：`bash`、`pwsh`、`ops_bash`、`ops_pwsh`、`fl_bash`、`run_code`、`cua_run_code`、`cua`、`apply_patch`、`edit`、`write`、`ops_edit`、`ops_write`、`ops_apply_patch`、`str_replace_editor`、`terminal_open`、`terminal_send`、`terminal_signal`。等待／直接编排：`wait_agent`、`subagent`、`subagent_fork`、`workflow`、`spawn_agent`、`send_input`、`close_agent`、`interrupt_agent`、`ralph`、`job_output`、`job_list`、`job_kill`。直接联系员工或其他会话：`send_message`、`session_send_message`。宿主管理／自我续轮／交付物制作：`plugin_manager`、`schedule_create`、`schedule_edit`、`create_skill`、`create_goal`、`update_goal`、`enter_worktree`、`exit_worktree`、`change_host`、`team_task_create`、`team_task_update`、`document_convert`、`document_recalculate`。原生提问：`ask_user_question`。当前宿主实际暴露的 `cua_run_code`、`fl_bash`、`send_message`，以及已安装 CUA 包提供的底层桌面控制 `cua`，均已纳入；`plugin_manager` 混合读写，按工具名整体拒绝，列表动作也不能从主会话执行。计划任务与共享任务板只封写操作，只读伴随 `plugin_market`、`schedule_list`、`schedule_view`、`team_task_list`、`team_task_get`、`get_goal`、`list_host`、`list_agents`、`list_subagent_models` 保留；`document_render` 是检查，`document_convert`／`document_recalculate` 才产生交付物而被拒；`present`、`todo_write` 与全部 `codrive_*` 保留。
+- **审查依据仍是已安装官方源码与当前工具表，不是运行时对所有插件的枚举，更不是硬隔离。** 已安装 `@deepseek-ai/*` 0.3.0-rc.5 中核实：`dsh-cua` 注册 `cua_run_code` 与 `cua`；`dsh-tool-session-control` 注册 `session_send_message`；`dsh-tool-ralph` 注册 `ralph`；`dsh-plugin-manager` 的 `plugin_manager` 含安装／启停／移除；`dsh-tool-schedule` 的 `schedule_create/edit` 写持久计划；`dsh-tool-agent-team` 的 `team_task_create/update` 可另建／认领／重派共享任务；`dsh-experimental-tool-worktree`、`dsh-tool-exec-host` 的 `enter_worktree/exit_worktree/change_host` 改工作树或执行主机；`dsh-tool-goal` 的 `create_goal/update_goal` 可自动续轮；`dsh-tool-document` 的转换／重算会产出新文件；`dsh-tool-skill` 的 `skill` 只是加载，运行时另有的 `create_skill` 会写技能。宿主侧已核实 `dsh-tools/lib/index.js` 的 guard/checkGuards 在派发前运行，其他 `dsh-tool-*` 注册名、子代理控制、终端、jobs、文件与搜索工具按实际名纳入或放行。该清单不会通配拦截未来新增工具、新别名、MCP／自定义插件动态工具或已有活跃 goal 的自动续轮驱动；身份查询失败、停用、暂停仍 fail-open。宿主核心权限系统仍是真正边界，主会话的守则提示仍是行为层约束。
+- **不回退到自动取消。** 没有任何自动 cancel/abort 主会话的代码；宿主真实工具守卫只拒绝被列出的工具调用。旧 v0.31 的取消竞态不是本版解决方案。
+
+### r-35：真实员工执行与汇报唤醒
+
+- `workerPrompt` 要求员工开始、阻塞／需拍板、完成／失败都向父会话／主会话汇报：开始和阻塞用原生 `send_message`（父会话以 runtime identity.parent 为准），阻塞同时 `codrive_lane checkpoint`，最终答复即完成／失败汇报，并再用原生消息发摘要；不允许把失败或坏工具调用说成成功，也不让员工等主会话、或要求主会话 wait_agent。
+- 真实员工用宿主 `subagents.startActivation`（`startLane` 一带）启动，采用 `delivery:'parent'`，由宿主承载最终结算通知，不创建假会话或第二调度器。已读真实安装的 `@deepseek-ai/dsh-subagent/lib/index.js`：`notifySettlement` 对 parent-delivery 孩子生成宿主结算消息，在父会话 idle 时走 queue+wake、运行中走 steer；插件 `onSubagentFinished`（约 `:694`）只接收 `subagent/end` 更新 lane 为 done/failed/aborted（verification pending、解锁依赖），记录日志，**不另发重复完成消息**。若真实宿主没有投递能力或结算未达，本插件不承诺另造唤醒；此时 lane 仍可在 UI 看到 pending，但自动拉主会话依赖宿主自己的结算机制。
+- **验证层级要诚实：** `test/orchestration.test.mjs` 的 v0.34 `pm-loop`、`reports-wake` 是真实 `apply`、HTTP RPC、真实插件工具处理函数与确定性 worker runtime／原生收件箱模型的事件层回归；关键宿主分支来自真实安装源码阅读与既有行为证据，**没有**在本任务不重载宿主的限制下运行真实员工模型的在线端到端对话。测试中员工消息的 start/blocked/failed/settlement 是夹具替员工发包，非实际 LLM 自动产生；不能把自报或夹具完成当项目验收。
+
+### r-36：坏工具参数边界与防护
+
+- 用户报告的 `ops_glob` 错来自模型输出无效 JSON（例如 `pattern` 值缺引号），宿主原始参数解析／schema 校验先失败，工具本体未执行。插件不代理、不解析模型原始工具参数，不写回 JSON；没有证据表明插件把它改坏。旧抬升／同步重入可能改变并发时序，但无法从单次报错归因，也不能证明无关联；现已撤掉重入路径，仍须如实保留该限制，不声称修复 DSH 核心。
+- 插件可控防护：已接受原话在原生会话和有界复审账本中，坏工具结果不清空队列或触发重派；多数业务工具把参数错误返回明确失败文本而非抛成未处理拒绝。v0.34 回归直接以畸形串、数字、null、缺必需字段调用 `codrive_dispatch.execute`，断言「codrive_dispatch 失败」、无 lane、无员工激活、原话未变；保存合法设计后重新调用可成功创建并激活。该测试不经过真实宿主的原始 JSON 解析器，也非实际模型重采样。
+- 主提示与路由提示新增重试／重派指引：坏调用不是成功，不重放畸形参数、不改写原话；按 schema 重新生成合法 JSON；分派失败先读原话和最新状态确认未记录再重试或重派，已记录不重复；继续给用户真实状态，失败不阻塞后续合法派发。修改 DSH 解析核心或承诺线上那次 `ops_glob` 已修复不在本仓库范围。
+
+### r-37：证据、规模与发布
+
+- l-7 实际运行：`npm run check` 通过；`npm test` **144 项通过 / 0 失败**（详见 CHANGELOG 0.34.0）；`DSH_REACT_LIB='D:/TRAE_B~1/Temp/codrive-react-assets' npm run ui-smoke` 通过，输出 `UI smoke OK v0.34.0`。测试数变化：删除旧 primary-inbox 抬升回归，新增 primary-policy 与 v0.34 事件层回归；名单扩展后 `test/primary-policy.test.mjs` 增到 4 项、总数 144；不要把旧 151 或修订前 143 当当前数。
+- `scripts/ui-smoke.mjs` 的 v0.34 场景由真实 React 19 + 无头 Edge 驱动，注入真形的原生收件箱、连续人类消息、同 id 深层冻结回显、36 条 burst；断言不取消／不抬升，每个原 id 只复审一次，蓝胶囊、旧文案和 `primary_receipt` 请求不存在，等值快照无持续 DOM 变更；正常直发、计划冲突／失败复审、任务台、跨项目、更新等旧回归在同次 smoke 通过。它验证浏览器真实渲染与事件接线，不替代线上重载确认。
+- 更新已同步 `package.json`（0.34.0、描述、check 加入 primary-policy）、`README.md`、`CHANGELOG.md`、本文件与 smoke 版本期望 `SMOKE_LATEST='0.34.1'`。员工交付阶段不 commit／push、不重载／重启宿主、不动 `.research/`；最终由主会话验收后提交、推送，并加载新版复核运行状态。最终规模以 `wc -l` 为准（本版约 index.js 2335、client.js 3839、coordinator.js 199、primary-policy.js 120、scripts/ui-smoke.mjs 1651 行）。
+
+
+## v0.33.0（历史）：连续发送防重入、复审故障收尾与箭头同排
 
 ### l-6：后台原话复审可靠收尾与恢复
 
@@ -24,7 +57,7 @@
 - l-6 与 l-4 共用 `scripts/ui-smoke.mjs` 但按上列锚点分段合入：l-6 只改 post-review 提示场景；l-4 的 clone 回显/项目几何/稳定性断言保留，无互相覆盖。`client.js` 的 l-6 仅增中性提示 CSS 与 ContinuityPanel 分支，未修改 l-4 的 ProjectItem、onSync 或动画清理；`lib/continuity.js`、`lib/input-review.js`、`test/post-review-faults.test.mjs` 是 l-6 独占。
 - 最终实测与发布：`npm run check` 通过；`npm test` **151 项通过 / 0 失败**（基线 134 + l-4 新增 11 + l-6 新增 6；0 cancelled／skipped）；真实 React 19/无头 Edge `DSH_REACT_LIB='D:/TRAE_B~1/Temp/codrive-react-assets' npm run ui-smoke` 通过并输出 `UI smoke OK v0.33.0`。v0.33.0 已同步 `package.json`、README、CHANGELOG、本文件与 UI smoke 版本夹具。改后行数以 `grep -n` 重查；当前规模约 `index.js` 2348 行、`client.js` 3934、`lib/continuity.js` 382、`lib/input-review.js` 678、`lib/primary-inbox.js` 143、`scripts/ui-smoke.mjs` 1672、`test/post-review-faults.test.mjs` 506、`test/primary-inbox.test.mjs` 445、`test/client-stability.test.mjs` 36。
 
-## v0.32.0：主会话不自动取消，跨项目任务自动汇总
+## v0.32.0（历史；优先投递已由 v0.34.0 移除）：主会话不自动取消，跨项目任务自动汇总
 
 ### 原话投递：只优先，不取消
 

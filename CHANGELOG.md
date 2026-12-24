@@ -2,6 +2,22 @@
 
 本文件记录共驾台的版本变更；较早版本的完整背景与验证记录保留在 [README](README.md)。
 
+## 0.34.0 — 2026-12-24
+
+### 主会话只做项目经理，运行中原话不再抬升或插话
+
+- **彻底撤下优先投递（r-34）**：删除 `lib/primary-inbox.js` 与其测试。运行中主会话收到的真人类消息留在宿主原生收件箱；插件不再 `cancel/abort/remove/steer/followup/prepend/append`，不重写、不复制、不伪造消息。`onInboxInserted` 只对真正被宿主接受的人的原话按 id 幂等启动后台计划复核；同 id 深层冻结回显和连续 burst 不再触发插件投递或额外复审。删除主会话优先回执的采集、state 投影、`primary_receipt` RPC、客户端轮询、蓝胶囊 DOM 及「已插话／已优先处理／已捕获」旧字符串；发送后实质计划冲突与复审失败提示保留，并明确不是送达回执。
+- **项目经理工作流与真实守卫（r-33）**：主提示、路由提示、员工提示和 `codrive_dispatch` 返回统一要求：主会话只接收、拆解分派、对照证据验收并反馈；派发后立即向用户报一句状态并结束本轮、保持空闲，不亲自实现、跑长测试、调用 `wait_agent`／直接起或等子任务。新增 `lib/primary-policy.js`，在宿主支持时经官方 `ctx.tools.guard` 只拒绝对绑定且启用的主会话的已列工具，经普通失败结果给出分类指引；员工、只读伴随工具、暂停／停用放行。无该宿主扩展点则 state 如实标为 `prompt-only`。守卫不能强制结束一轮，未覆盖命名空间／MCP／自定义／新增工具，不是硬沙箱。
+- **主会话工具名单补强（用户 2026-12-24 复核）**：冻结名单扩至 46 个精确工具名。把当前宿主实际暴露的 `cua_run_code`、`fl_bash` 与通用 `send_message` 纳入；并补齐已安装官方工具中的 `cua`、`session_send_message`、`ralph`、`plugin_manager`、`schedule_create/edit`、`create_skill`、`create_goal/update_goal`、`enter_worktree/exit_worktree`、`change_host`、`team_task_create/update`、`document_convert/recalculate`、`ask_user_question`。`send_message` 与 `session_send_message` 只对绑定主会话拒绝：主会话只能用 `codrive_dispatch` 的 `create/update/priority/veto` 分派和调整员工，不能绕道直接联系或另派任务；员工的原生 `send_message` 汇报完全不受影响。`cua*`／`fl_bash` 等不能代跑代码；`plugin_manager` 等管理写工具、自动续轮目标和原生提问由主会话调用时返回普通失败指引。混合读写的 `plugin_manager` 按名字整体拒绝；只读列表／检查工具、`present`、`todo_write`、全部 `codrive_*` 保留。已审计当前宿主工具表与安装的 `@deepseek-ai` 0.3.0-rc.5 官方源码；未列出的新工具、别名、MCP／自定义动态工具和宿主已有活跃 goal／自动驱动仍是明确边界，不宣称 OS 级隔离。
+- **员工执行与汇报唤醒（r-35）**：workerPrompt 要求员工开始、阻塞／需拍板、完成／失败都向主会话汇报，阻塞落 checkpoint 后结束当前轮、保持未完成；员工负责实施、测试、取证，不把失败当完成。派发只记录并安排真实子代理，快速返回不等于完成。真实宿主 `notifySettlement` 把父投递员工的终态汇报送回空闲主会话；插件只处理 `subagent/end` 更新 lane 为待验收，不制造重复通知。事件层回归验证主会话结束本轮后，员工仍运行时追加的人类原话正常唤醒，开始／阻塞消息与完成／失败结算回到同一主会话；未在真实运行宿主中启动多员工模型做在线验收。
+- **坏工具调用防护（r-36）**：`ops_glob` 的无效 JSON 来自模型生成的参数，在宿主解析／校验边界失败，插件没有改写 JSON 的路径；旧重入时序是否有关联不能证实，已移除重入源但不声称修复 DSH 核心。提示要求坏调用不冒充成功、不改原话、按 schema 重新生成合法 JSON；分派失败先核对当前状态无记录再重试或重派。回归覆盖畸形／缺字段的插件分派失败、零任务与零员工激活、原话保留且随后合法调用能开工；该证据为直接工具处理函数／提示层，不冒充真实宿主 JSON 解析器或线上任务的恢复实测。
+- **发布（r-37）**：版本 0.34.0，同步 package 描述、README、MODIFYING、本文件、UI smoke 版本期望。未修改 DSH 核心。员工交付阶段未 commit／push、未重载；主会话验收后统一提交、推送，并加载新版复核运行状态。
+
+### 验证
+
+- `npm run check` 通过；`npm test` **144 项通过 / 0 失败**（0 cancelled／skipped）。`test/primary-policy.test.mjs` 现有 4 项：新增名单扩展回归逐项验证上述新工具与分类拒绝信息、员工仍可执行和发送、绑定主会话仍可用只读伴随与展示工具；`test/orchestration.test.mjs` 的 v0.34 host guard 回归同步扩充拒绝／放行名称并继续通过；既有 no-steer、pm-loop、reports-wake、bad-tools 等 v0.34 事件层回归同次通过；`test/client-stability.test.mjs` 改查无旧回执展示、无持续动画。旧 `test/primary-inbox.test.mjs` 9 项针对已删除的抬升功能移除，因此总数不等于上版。
+- 真实 React 19 + 无头 Edge `DSH_REACT_LIB='D:/TRAE_B~1/Temp/codrive-react-assets' npm run ui-smoke` 通过并输出 `UI smoke OK v0.34.0`：原生直发／连续真人与 36 条冻结 burst 不丢不重、无 remove/steer/followup/cancel、旧蓝胶囊与 `primary_receipt` 轮询不再出现、同 id 回显与等值快照有界；正常直发、后台计划冲突／失败复审、任务台、跨项目、更新等旧回归同次通过。它和确定性宿主夹具都是离线证据，不表示当前已运行的宿主进程或浏览器已加载新版。
+
 ## 0.33.0 — 2026-12-23
 
 ### 后台复审可靠收尾，连续发送与界面几何稳定

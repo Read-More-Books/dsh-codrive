@@ -36,7 +36,7 @@ import { deriveAttention } from './lib/attention.js';
 import { createInputReviews, requestInputReview, requestPlanReview } from './lib/input-review.js';
 import { createContinuity, deliveryGate, postReviewContext, reviewFailure } from './lib/continuity.js';
 import { createLiveActivity, attachLiveActivity } from './lib/live-activity.js';
-import { createPrimaryReceipts, prioritizePrimaryUserMessage } from './lib/primary-inbox.js';
+import { attachPrimaryToolGuard } from './lib/primary-policy.js';
 import {
   createJournal, currentSpec, diffSpecs, renderDiff, renderSpec,
   searchHistory,
@@ -65,13 +65,16 @@ const ROUTER_TIMEOUT_MS = 90_000;
 const POST_REVIEW_TIMEOUT_MS = 45_000;
 const POST_REVIEW_WATCHDOG_MS = 60_000;
 const PREFS = new WeakMap();
+// What the host actually installed for this plugin instance. Reported to the
+// UI/diagnostics so "prompt-only" and "host-enforced" are never conflated.
+const PRIMARY_GUARDS = new WeakMap();
 // Quick pause is deliberately ephemeral and scoped to one DSH session. It is
 // not a lower permission level, and never rewrites the global settings file.
 const PAUSED_SESSIONS = new WeakMap();
 const DISABLED_TEXT = '共驾台已在「DSH 设置 → 共驾台」中停用。当前操作未执行；启用后再使用。';
 const PAUSED_TEXT = '共驾台已在当前会话暂时关闭。原生输入与任务继续由 DSH 管理；点击输入框旁的「恢复共驾台」即可继续协作。';
 const SETTINGS_READ_METHODS = new Set(['state', 'settings', 'set_settings', 'set_session_paused', 'set_workspace_override', 'cost_summary']);
-const PAUSE_ALLOWED_METHODS = new Set(['state', 'settings', 'set_settings', 'set_session_paused', 'intake_analyze', 'cost_summary', 'primary_receipt']);
+const PAUSE_ALLOWED_METHODS = new Set(['state', 'settings', 'set_settings', 'set_session_paused', 'intake_analyze', 'cost_summary']);
 
 // Read-only bridge to the installed dsh-cost-meter ledger. Costs are actual
 // recorded amounts, never estimated from tokens. Missing ledger => unavailable.
@@ -234,11 +237,9 @@ function reconcileSpecLanes(store, workspace, spec, diff, why = '', by = { role:
 function renderMainContext(workspace, c, core) {
   return [
     `【共驾台 · 唯一主会话｜工作区 ${workspace.path}｜修订 ${core.version}.${c.version}】`,
-    '开工或接手前先读最新状态：codrive_brief action=read（目标/共识/问题/任务/原话）；需要设计时 codrive_spec action=read。',
-    '收到用户原话先立刻用一两句可见回复报当前状态：已完成什么/正在做什么/卡在哪/下一步由谁做；不要等工具或旧任务结束才开口。',
-    '你是管家，不是亲自干活的大员工：只理解需求、保存设计、codrive_dispatch 分派和验收；不亲自改项目代码、文档或配置，不跑长实现。唯一例外：子任务全部通过后的最终集成验证可在主会话实际检查并修复集成缺陷，须报真实证据；普通缺陷必须分派。',
-    '流程：原话→回执→codrive_spec save→codrive_dispatch→回执→实际检查后 codrive_verify。关键任务可用 codrive_progress action=plan 建步骤，推进中用 start / update / complete 如实报告；complete 必须附实际证据，只会到「待核对」，写入「已验证」只能由用户在右侧栏核对。每轮回复用一句话报当前进度。',
-    '用户手写的目标与条目受保护；细节以工具返回与工具说明为准。',
+    '你只是项目经理：先 codrive_brief action=read，按需 codrive_spec action=read。负责接收原话、保存设计、codrive_dispatch 分派、接收员工汇报、对照证据 codrive_verify 验收并反馈；不亲自实现、排查、改代码/文档、跑命令或长测试，不调用 wait_agent、subagent、workflow 等员工或阻塞等待。宿主支持时，主会话这些执行/等待类工具会被拒绝；即使未被拒绝也必须分派给真实员工。',
+    '每条原话先给用户一句可见状态；codrive_dispatch 返回后立即说明「已分派给谁/下一步」并结束本轮，保持空闲，不等员工。员工负责执行并在开始、阻塞/需拍板、完成/失败时汇报；空闲的你被汇报唤醒后核对证据、分派复测或返工、记录验收并反馈。追加原话由宿主原样送入下一自然轮次：不抬升、不插话、不取消、不删除或重排，空闲即处理增量，不重派未受影响的员工。',
+    '工具参数必须是合法 JSON；坏调用不是成功，核对后修正重试或重派，不伪造结果、不吞原话。核验以工具返回和最新状态为准。',
   ].join('\n');
 }
 
@@ -420,7 +421,12 @@ async function startLane(ctx, store, workspace, laneId) {
       parent: root,
       prompt: [{ type: 'text', text: promptText }],
       signal: AbortSignal.timeout(120_000),
-      delivery: 'caller',
+      // Parent-delivered local children are cataloged by DSH: the host sends
+      // the employee's final report/settlement back to this main session and
+      // wakes it when idle. startActivation returns once accepted; it does not
+      // wait for the employee to finish. The plugin does not inject a second
+      // synthetic completion notice.
+      delivery: 'parent',
     });
     store.patchLane(workspace, laneId, { ownerSessionId: activation.childId, ownerName: activation.name || activation.childId });
     for (const item of pending) store.markLaneUpdateDelivered(workspace, laneId, item.id);
@@ -847,7 +853,7 @@ function rawUserText(message) {
 // The browser's composer is no longer intercepted. Review is a read-only
 // consequence of the host's real inbox insertion, so it cannot alter, hold or
 // duplicate the words the user actually sent.
-function onInboxInserted(ctx, prefs, store, journal, continuity, primaryReceipts, { agent, message } = {}) {
+function onInboxInserted(ctx, prefs, store, journal, continuity, { agent, message } = {}) {
   if (!prefs.enabled || !continuity || !agent?.id || message?.source?.kind !== 'user') return;
   const raw = rawUserText(message);
   if (!raw) return;
@@ -858,25 +864,10 @@ function onInboxInserted(ctx, prefs, store, journal, continuity, primaryReceipts
     const c = journal.load(workspace);
     if (c.primary?.sessionId !== agent.id) return;
     if (isSessionPaused(ctx, agent.id)) return;
-    // The primary session is the coordinator, so a new human message must not
-    // sit behind its active turn. Only a real user message already accepted by
-    // the running, bound primary is prioritized; workers, unbound/paused/idle
-    // sessions are untouched. The plugin records its own receipt for the UI,
-    // never a synthetic assistant message, and never waits for modelRead.
-    let priority;
-    try {
-      priority = prioritizePrimaryUserMessage(agent, message);
-    } catch (error) {
-      logWarn(ctx, '[codrive] 主会话消息优先送达失败，保留原队列:', errText(error));
-    }
-    if (priority?.handled && priority.delivery !== 'already') {
-      primaryReceipts?.record(agent.id, { messageId: message.id, delivery: priority.delivery });
-      if (priority.error) logWarn(ctx, '[codrive] 主会话优先插入未完成，已保留原话并回退队列:', errText(priority.error));
-      if (priority.cancelError) logWarn(ctx, '[codrive] 主会话取消旧活动失败，保留已接受的新消息:', errText(priority.cancelError));
-      if (priority.orderError) logWarn(ctx, '[codrive] 主会话已收到新消息，但未能前置到队首:', errText(priority.orderError));
-      return;
-    }
-    if (priority?.error) logWarn(ctx, '[codrive] 主会话消息未能优先送达:', errText(priority.error));
+    // v0.34.0: never remove, steer, followup, cancel, reorder or rewrite a
+    // human message — whether the main session is running, awaiting a report
+    // or idle. DSH owns normal delivery. This observer only schedules the
+    // after-the-fact plan review against the original accepted message.
     const state = store.load(workspace);
     if (!state.goal?.text && !(state.lanes || []).length && !(c.specs || []).length) return;
     const messageId = typeof message.id === 'string' && message.id ? message.id : `anon-${Date.now()}`;
@@ -937,10 +928,10 @@ function onInboxInserted(ctx, prefs, store, journal, continuity, primaryReceipts
   } catch (error) { logWarn(ctx, '[codrive] 安排发送后审校失败:', errText(error)); }
 }
 
-// Once every work lane has passed real verification, hand the merged result
-// back to the main session. Final coordination belongs to the main session,
-// not to another worker in the execution queue. The integration record keeps
-// the same delivery gate and evidence trail without consuming a worker slot.
+// Once every work lane has passed verification, schedule a real employee for
+// independent final integration. The main session stays a project manager: it
+// must not implement or run long checks itself. The integration lane uses the
+// ordinary worker scheduler, evidence trail and parent-delivered report/wake.
 function ensureIntegrationLane(ctx, store, journal, continuity, workspace) {
   if (!continuity) return null;
   const state = store.load(workspace);
@@ -952,7 +943,7 @@ function ensureIntegrationLane(ctx, store, journal, continuity, workspace) {
   const work = state.lanes.filter((lane) => lane.kind !== 'integration' && lane.status !== 'cancelled');
   const c = journal.load(workspace);
   const spec = currentSpec(c);
-  const brief = `所有执行任务均已通过各自的验收。请作为总控实际完成最后的集成验证，而不是复述子任务摘要：检查 ${work.map((lane) => `${lane.id} ${lane.title}`).join('、')} 的产物是否相互兼容、覆盖原目标，运行必要的端到端检查，修复或明确指出集成缺陷。只有真实证据表明最终结果满足原始需求和验收条件，才用 codrive_verify 通过本集成任务。`;
+  const brief = `你是接受主会话委派的真实集成员工，负责最终集成与端到端验证，主会话不会亲自接手实现或跑长测试。所有工作子任务已通过各自验收，但自报不等于可交付：请读取并实际检查 ${work.map((lane) => `${lane.id} ${lane.title}`).join('、')} 的产物是否相互兼容、合并后是否覆盖原始目标与活设计，运行必要的端到端命令/测试并保存可核对证据。发现集成缺陷时由你修复、补回归并重新运行受影响检查；无法在本切片内修复或确实需要用户拍板的，如实向主会话汇报阻塞、事实与推荐，不伪造通过。完成后向主会话正式汇报：做了什么、逐项验收结果、实测数字/命令/流程证据、遗留风险与未验证项；先标记待验收，只有主会话能验收，你不能给自己通过。`;
   const extra = {
     kind: 'integration', title: '总控集成与最终验收', brief, priority: 1,
     specVersion: spec?.id || '', requirementIds: (spec?.requirements || []).filter((r) => r.status !== 'removed').map((r) => r.id),
@@ -960,23 +951,14 @@ function ensureIntegrationLane(ctx, store, journal, continuity, workspace) {
     acceptanceItems: [{ id: 'integration-e2e', text: '所有工作产物已实际整合；按原目标完成端到端验证并记录真实证据。' }],
   };
   const { lane } = store.addLane(workspace, newLaneInput(workspace, agent, { text: brief, rootSessionId: agent.id }, extra), { role: 'agent', name: '共驾台' });
-  // No ownerSessionId and never scheduled: this is the main coordinator's
-  // responsibility, not a queued execution lane. Keep status running until
-  // the main session records actual verification evidence.
-  store.patchLane(workspace, lane.id, { status: 'running', ownerName: '主会话 · 最终协调', startedAt: new Date().toISOString(), endedAt: null }, '主会话直接负责最终集成，不占用执行队列');
-  continuity.touchProject(workspace, store.load(workspace), c, { latest: '所有子任务已验收，等待主会话最终集成验证' });
-  const notice = [
-    `【共驾台 · 最终集成交接｜${lane.id}】`,
-    brief,
-    `本次最终集成由你主会话直接负责，不占执行队列；不要再次分派。检查完成后调用 codrive_verify，laneId="${lane.id}"，逐项提交真实证据（验收项 integration-e2e）。`,
-  ].join('\n');
-  void deliverAnswer(ctx, agent.id, notice, { kind: 'codrive-integration', summary: '所有子任务已验收，主会话请直接做最终集成验证' }).then((result) => {
-    if (!result.delivered) logWarn(ctx, '[codrive] 未能唤醒主会话做最终集成:', result.error);
-  }).catch((error) => logWarn(ctx, '[codrive] 最终集成交接失败:', errText(error)));
+  continuity.touchProject(workspace, store.load(workspace), c, { latest: '所有子任务已验收，已交给集成员工做最终端到端验证' });
+  // addLane queues/pump-schedules the real employee; the main session gets
+  // its normal tool return immediately and is woken again by the employee's
+  // report. No synthetic message is injected into the human conversation.
   return lane;
 }
 
-async function rpc(ctx, prefs, store, journal, method, body, onUpdateIntervalChange, reviews, continuity, live, primaryReceipts) {
+async function rpc(ctx, prefs, store, journal, method, body, onUpdateIntervalChange, reviews, continuity, live) {
   if (method === 'settings') return { settings: settingsPayload(ctx, prefs, store, body.sessionId) };
   if (method === 'set_settings') {
     if (body.enabled !== undefined && typeof body.enabled !== 'boolean') throw new CoDriveError('INVALID_FIELD', 'enabled 必须是布尔值');
@@ -1000,10 +982,8 @@ async function rpc(ctx, prefs, store, journal, method, body, onUpdateIntervalCha
     return { settings: settingsPayload(ctx, prefs, store, body.sessionId) };
   }
   const workspace = workspaceForSession(ctx, body.sessionId);
-  // Composer receipt polling is read-only. A background tab must never claim
-  // an unbound workspace just by asking whether its primary has a receipt.
   let ident = identifyIn(ctx, store, journal, workspace, body.sessionId, {
-    bind: prefs.enabled && method !== 'primary_receipt' && !isSessionPaused(ctx, body.sessionId),
+    bind: prefs.enabled && !isSessionPaused(ctx, body.sessionId),
   });
   if (!prefs.enabled && !SETTINGS_READ_METHODS.has(method) && method !== 'set_policy') {
     throw new CoDriveError('PLUGIN_DISABLED', DISABLED_TEXT);
@@ -1051,6 +1031,7 @@ async function rpc(ctx, prefs, store, journal, method, body, onUpdateIntervalCha
         utterances: c.raw,
         design: { current: currentSpec(c), versions: c.specs.map((v) => ({ id: v.id, parent: v.parent, title: v.title, at: v.createdAt, change: v.change })), currentId: c.currentSpecId },
         primary: { sessionId: c.primary.sessionId, boundAt: c.primary.boundAt, boundBy: c.primary.boundBy },
+        pmGuard: { installed: PRIMARY_GUARDS.get(ctx) === true, mode: PRIMARY_GUARDS.get(ctx) === true ? 'host-enforced' : 'prompt-only' },
         identity: { role: fresh.role, isPrimary: fresh.role === 'main' },
         enabled: prefs.enabled === true,
         paused: isSessionPaused(ctx, body.sessionId),
@@ -1070,10 +1051,6 @@ async function rpc(ctx, prefs, store, journal, method, body, onUpdateIntervalCha
   switch (method) {
     case 'state':
       return persisted();
-    case 'primary_receipt':
-      // Lightweight, read-only feed for the composer receipt. The general RPC
-      // guard has already rejected workers and non-primary sessions.
-      return { primaryReceipt: primaryReceipts ? primaryReceipts.latest(body.sessionId) : null };
     case 'cost_summary':
       return { cost: costSummary(body.sessionId) };
     case 'progress_review': {
@@ -1502,7 +1479,7 @@ function sendJson(res, status, payload) {
   res.end(JSON.stringify(payload));
 }
 
-function makeHandler(ctx, prefs, store, journal, updates, onUpdateIntervalChange, reviews, updateRuntime, continuity, live, primaryReceipts) {
+function makeHandler(ctx, prefs, store, journal, updates, onUpdateIntervalChange, reviews, updateRuntime, continuity, live) {
   return async function handleCodrive(req, res) {
     try {
       if (req.method !== 'POST') {
@@ -1561,7 +1538,7 @@ function makeHandler(ctx, prefs, store, journal, updates, onUpdateIntervalChange
         sendJson(res, 200, { ok: true, update: updateRuntime.decorate(update) });
         return;
       }
-      const result = await rpc(ctx, prefs, store, journal, method, body, onUpdateIntervalChange, reviews, continuity, live, primaryReceipts);
+      const result = await rpc(ctx, prefs, store, journal, method, body, onUpdateIntervalChange, reviews, continuity, live);
       sendJson(res, 200, { ok: true, ...result });
     } catch (error) {
       if (error instanceof CoDriveError) {
@@ -1805,8 +1782,20 @@ export function apply(ctx, config = {}) {
   const reviews = createInputReviews(configRoot ? { root: configRoot } : {});
   const continuity = createContinuity(configRoot ? { root: configRoot } : {});
   const live = createLiveActivity();
-  const primaryReceipts = createPrimaryReceipts();
   PREFS.set(ctx, prefs);
+  // Enforced by the host before dispatch for the bound main session only.
+  // Hosts without ctx.tools.guard keep the prompt-only policy; never claim
+  // the guard was installed there.
+  const primaryGuardAttached = attachPrimaryToolGuard(ctx, {
+    prefs,
+    paused: (sessionId) => isSessionPaused(ctx, sessionId),
+    locate: (agent) => {
+      const workspace = workspaceForAgent(ctx, agent);
+      if (!workspace) return null;
+      return identifyIn(ctx, store, journal, workspace, agent.id, { bind: false });
+    },
+  });
+  PRIMARY_GUARDS.set(ctx, primaryGuardAttached === true);
   // A positive config interval is kept as the initial test/embedding override.
   // Otherwise the persisted user choice (six hours by default) owns the timer.
   const configuredIntervalMs = Number.isFinite(config.updateAutoCheckIntervalMs) && config.updateAutoCheckIntervalMs > 0 ? config.updateAutoCheckIntervalMs : null;
@@ -1960,14 +1949,13 @@ export function apply(ctx, config = {}) {
         if (!lane) return `codrive_verify 失败：找不到任务 ${String(args.laneId || '').slice(0, 40)}。`;
         if (lane.ownerSessionId && lane.ownerSessionId === exec?.agent?.id) return 'codrive_verify 失败：验收者不能是结果的作者。';
         const structured = Array.isArray(lane.acceptanceItems) && lane.acceptanceItems.length > 0;
-        const coordinatorIntegration = lane.kind === 'integration' && !lane.ownerSessionId;
         if (!structured && args.verdict === 'accepted') {
-          if (lane.status !== 'done' && !coordinatorIntegration) return `codrive_verify：${lane.id} 当前${LANE_STATUSES[lane.status] || lane.status}，只能验收已完成自报的任务。`;
+          if (lane.status !== 'done') return `codrive_verify：${lane.id} 当前${LANE_STATUSES[lane.status] || lane.status}，只能验收已完成自报的任务。`;
           if (lane.verificationStatus === 'stale') return `codrive_verify：${lane.id} 的需求基线已被新版设计修改，旧结果不能直接通过；请通知其按新验收条件重新验证/返工。`;
           if (lane.verificationStatus === 'accepted') return `codrive_verify：${lane.id} 已经验收通过，没有重复记账。`;
         }
         if (structured && args.verdict === 'accepted') {
-          if (lane.status !== 'done' && !coordinatorIntegration) return `codrive_verify：${lane.id} 当前${LANE_STATUSES[lane.status] || lane.status}，只能验收已完成自报的任务。`;
+          if (lane.status !== 'done') return `codrive_verify：${lane.id} 当前${LANE_STATUSES[lane.status] || lane.status}，只能验收已完成自报的任务。`;
           if (lane.verificationStatus === 'accepted' && summarizeAcceptance(lane).status === 'accepted') return `codrive_verify：${lane.id} 已经验收通过，没有重复记账。`;
         }
         if (args.verdict === 'rejected' && ['cancelled'].includes(lane.status)) return `codrive_verify：${lane.id} 已被取消，无需验收。`;
@@ -1990,12 +1978,11 @@ export function apply(ctx, config = {}) {
         if (args.verdict === 'accepted') {
           store.patchLane(workspace, lane.id, {
             verificationStatus: 'accepted', resultStatus: 'accepted', verification: { ...verification, at },
-            ...(coordinatorIntegration ? { status: 'done', endedAt: at } : {}),
           }, `${lane.id} 已验收通过：${String(args.summary).slice(0, 120)}`);
           let integration = null;
           try { integration = ensureIntegrationLane(ctx, store, journal, continuity, workspace); }
           catch (error) { logWarn(ctx, '[codrive] 自动创建集成任务失败:', errText(error)); }
-          return `已记录 ${lane.id} 验收通过，并保存实际检查依据。${structured ? `${renderChecks(verification, { detailed: false })}\n` : ''}只有当结果确实满足对应基线的需求与验收条件时才算有效；若之后某项需求或验收口径改变，只有相关验收项会失效，未变化项的证据保留。${integration ? `\n所有工作子任务已通过验收，已自动创建 ${integration.id}「${integration.title}」进入总控集成与最终验证。` : ''}`;
+          return `已记录 ${lane.id} 验收通过，并保存实际检查依据。${structured ? `${renderChecks(verification, { detailed: false })}\n` : ''}只有当结果确实满足对应基线的需求与验收条件时才算有效；若之后某项需求或验收口径改变，只有相关验收项会失效，未变化项的证据保留。${integration ? `\n所有工作子任务已通过验收，已自动创建 ${integration.id}「${integration.title}」交给独立的集成员工排队执行；主会话不要接手实现或等待，收到其汇报后再验收。` : ''}`;
         }
         store.patchLane(workspace, lane.id, { status: 'failed', verificationStatus: 'rejected', resultStatus: 'rejected', verification: { ...verification, at }, lastError: `验收退回：${String(args.summary).slice(0, 500)}`, endedAt: at }, `${lane.id} 验收退回：${String(args.summary).slice(0, 120)}`);
         return `已记录 ${lane.id} 验收退回。${structured ? `${renderChecks(verification, { detailed: false })}\n` : ''}可用 codrive_dispatch update 将具体缺陷发给原执行者返工，或在修正后通过原名话要求主会话重新分派；被退回的交付不能算完成。`;
@@ -2210,7 +2197,7 @@ export function apply(ctx, config = {}) {
           store.recordDispatch(workspace, utterance.id, 'create', lane.id, detail);
           receipt('create', lane.id, `${detail}；${specVersion} ${requirementIds.join('、')}；切片：${String(args.brief).slice(0, 200)}`);
           schedulePump(ctx, store, workspace);
-          return `已创建 ${lane.id}「${lane.title}」（优先级 ${detail}）。${lane.dependsOn.length ? '依赖未完成前该任务真实挂起，上游完成后自动唤醒。' : '已交给运行时启动独立 Agent。'}后续可继续调用 codrive_dispatch。`;
+          return `已创建 ${lane.id}「${lane.title}」（优先级 ${detail}）。${lane.dependsOn.length ? '依赖未完成前该任务真实挂起，上游完成后自动唤醒。' : '已交给运行时启动独立员工。'}这只是一次分派回执，不代表员工完成。下一步：立即用一句话告诉用户已分派给谁、下一步做什么，然后结束本轮把控制权让回用户，保持空闲；不要在本轮等待员工、亲自实现或跑测试。员工开始、阻塞/需拍板、完成/失败会汇报并唤醒你。`;
         }
         const target = typeof args.targetLaneId === 'string' ? args.targetLaneId.trim() : '';
         if (!target) return `codrive_dispatch 失败：action=${args.action} 需要 targetLaneId。`;
@@ -2225,20 +2212,20 @@ export function apply(ctx, config = {}) {
           store.recordDispatch(workspace, utterance.id, 'update', lane.id, detail);
           receipt('update', lane.id, `${detail}${directive !== utterance.text ? `；主会话下发切片：${directive.slice(0, 240)}` : ''}`);
           const fresh = store.load(workspace).lanes.find((l) => l.id === lane.id);
-          return `已把用户原话完整记到 ${lane.id}（${LANE_STATUSES[fresh.status] ?? fresh.status}）：${detail}。没有改写原话。`;
+          return `已把用户原话完整记到 ${lane.id}（${LANE_STATUSES[fresh.status] ?? fresh.status}）：${detail}。没有改写原话。下一步：立即用一句话向用户说明已更新给谁、下一步做什么，然后结束本轮保持空闲，不等员工或亲自执行；员工汇报会唤醒你验收。`;
         }
         if (args.action === 'veto') {
           const { lane } = store.vetoLane(workspace, target, utterance.text, human);
           const interrupted = interruptChild(ctx, lane.ownerSessionId);
           store.recordDispatch(workspace, utterance.id, 'veto', lane.id, interrupted ? '已否决并通知运行时中断' : '已否决；当前没有运行中的子 Agent 需要中断');
           receipt('veto', lane.id, interrupted ? '已否决并通知运行时中断' : '已否决；当前无需中断');
-          return `已否决并取消 ${lane.id}「${lane.title}」。${interrupted ? '已向运行时发出中断，正在停止其当前工作。' : '它当前没有在运行的子 Agent；不会再被自动启动。'}`;
+          return `已否决并取消 ${lane.id}「${lane.title}」。${interrupted ? '已向运行时发出中断，正在停止其当前工作。' : '它当前没有在运行的子 Agent；不会再被自动启动。'}下一步：用一句话向用户说明已停止哪个方向并结束本轮；不要追等被中断员工，不要把它说成完成。`;
         }
         if (args.action === 'priority') {
           const { lane } = store.setLanePriority(workspace, target, args.priority, human);
           store.recordDispatch(workspace, utterance.id, 'priority', lane.id, `优先级 P${lane.priority}`);
           receipt('priority', lane.id, `优先级 P${lane.priority}`);
-          return `已将 ${lane.id}「${lane.title}」优先级设为 P${lane.priority}（1 最高）。`;
+          return `已将 ${lane.id}「${lane.title}」优先级设为 P${lane.priority}（1 最高）。下一步：用一句话告知用户并结束本轮保持空闲，不等员工或亲自执行。`;
         }
         return 'codrive_dispatch 失败：action 必须是 create / update / veto / priority。';
       } catch (error) {
@@ -2330,7 +2317,7 @@ export function apply(ctx, config = {}) {
 
   if (typeof ctx.on === 'function') {
     const detachLive = attachLiveActivity(ctx, live, { enabled: () => prefs.enabled });
-    ctx.on('agent/inbox/inserted', (payload) => onInboxInserted(ctx, prefs, store, journal, continuity, primaryReceipts, payload));
+    ctx.on('agent/inbox/inserted', (payload) => onInboxInserted(ctx, prefs, store, journal, continuity, payload));
     ctx.on('subagent/end', (info) => {
       live.finish(info);
       if (!prefs.enabled) return;
@@ -2340,7 +2327,7 @@ export function apply(ctx, config = {}) {
   }
 
   if (ctx.webServer?.register) {
-    const handler = makeHandler(ctx, prefs, store, journal, updates, applyUpdateInterval, reviews, updateRuntime, continuity, live, primaryReceipts);
+    const handler = makeHandler(ctx, prefs, store, journal, updates, applyUpdateInterval, reviews, updateRuntime, continuity, live);
     ctx.effect(() => ctx.webServer.register({ kind: 'prefix', path: '/codrive/api', handler }));
   } else {
     logWarn(ctx, '[codrive] webServer 不可用：只看简报工具时无妨，但界面面板不可用');
