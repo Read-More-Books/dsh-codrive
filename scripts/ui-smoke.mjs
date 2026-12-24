@@ -21,7 +21,7 @@ import { archiveResponse, makeUpdateArchive } from '../test/update-fixture.mjs';
 const here = dirname(fileURLToPath(import.meta.url));
 const project = dirname(here);
 const pkg = JSON.parse(readFileSync(join(project, 'package.json'), 'utf8'));
-const SMOKE_LATEST = '0.34.1'; // 模拟的远端新版必须严格新于本地 package.version
+const SMOKE_LATEST = '0.34.2'; // 模拟的远端新版必须严格新于本地 package.version
 const SMOKE_CURRENT = pkg.version;
 const edge = process.env.EDGE_PATH || 'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe';
 const reactDir = process.env.DSH_REACT_LIB || 'D:/DeepSeek Harness/resources/app/dsh/node_modules/@deepseek-ai/dsh-client-ui-react/lib';
@@ -277,7 +277,11 @@ try {
   debug.evaluate = evaluate;
   debug.pageErrors = pageErrors;
   const key = async (name, code, vk, modifiers = 0) => {
-    await cdp('Input.dispatchKeyEvent', { type: 'keyDown', key: name, code, windowsVirtualKeyCode: vk, nativeVirtualKeyCode: vk, modifiers });
+    // Native controls (summary/button) activate on the character produced by
+    // Enter, not on a bare rawKeyDown. Supplying text generates the real
+    // keypress/click sequence in Chromium rather than a synthetic DOM event.
+    const text = name === 'Enter' ? '\r' : name === 'Space' ? ' ' : undefined;
+    await cdp('Input.dispatchKeyEvent', { type: 'keyDown', key: name, code, windowsVirtualKeyCode: vk, nativeVirtualKeyCode: vk, modifiers, ...(text ? { text, unmodifiedText: text } : {}) });
     await cdp('Input.dispatchKeyEvent', { type: 'keyUp', key: name, code, windowsVirtualKeyCode: vk, nativeVirtualKeyCode: vk, modifiers });
   };
   await cdp('Runtime.enable');
@@ -736,6 +740,94 @@ try {
   await evaluate(`window.__ui.showTab('sess-ui')`);
   await waitFor('alpha returns with its own durable history while the project directory stays global', () => evaluate(`!!document.querySelector('[data-testid="lane-l-1"]') && T.text().includes('设置页按钮改蓝') && T.text().includes('998 元') && !!document.querySelector('[data-testid="projects-center"]') && T.text().includes('刚才颜色太冷了')`));
 
+  // v0.34.1: read the outer disclosure itself (geometry, native semantics,
+  // mounted descendants) before opening it or adding fixture tasks.
+  const readCenter = () => evaluate(`(() => {
+    const center = document.querySelector('[data-testid="projects-center"]');
+    if (!center) return null;
+    const summary = center.querySelector('[data-testid="projects-center-summary"]');
+    const chevron = center.querySelector('[data-testid="projects-center-chevron"]');
+    const title = center.querySelector('[data-testid="projects-center-title"]');
+    const body = center.querySelector('[data-testid="projects-center-body"]');
+    const marker = chevron && getComputedStyle(chevron, '::before');
+    const box = (el) => { const r = el.getBoundingClientRect(); return { top: r.top, bottom: r.bottom, left: r.left, right: r.right, width: r.width, height: r.height }; };
+    return {
+      open: center.open, tag: center.tagName, summaryTag: summary && summary.tagName, summary: summary && box(summary),
+      chevron: chevron && box(chevron), title: title && box(title), titleText: title && title.textContent, titleChildren: title && title.childElementCount,
+      chevronText: chevron && chevron.textContent, chevronAria: chevron && chevron.getAttribute('aria-hidden'),
+      marker: marker && { width: marker.width, height: marker.height, transform: marker.transform, leftColor: marker.borderLeftColor },
+      display: getComputedStyle(summary).display, listStyle: getComputedStyle(summary).listStyleType,
+      directChildren: [...center.children].map((el) => el.getAttribute('data-testid')),
+      bodyPresent: !!body, projects: center.querySelectorAll('.cdv-project').length,
+      artifactSpace: !!center.querySelector('[data-testid="artifact-space"]'),
+      artifactSpaceOpen: center.querySelector('[data-testid="artifact-space"]')?.open ?? null,
+      artifactForm: !!center.querySelector('[data-testid="artifact-form"]'),
+      artifactTitle: center.querySelector('[data-testid="artifact-title"]')?.value ?? null,
+      artifactRef: center.querySelector('[data-testid="artifact-ref"]')?.value ?? null,
+      artifactEvidence: center.querySelector('[data-testid="artifact-evidence"]')?.value ?? null,
+      text: center.textContent,
+    };
+  })()`);
+  const assertCenterFolded = (center, expectedCount, why) => {
+    assert.ok(center, `${why}: center exists`);
+    assert.equal(center.tag, 'DETAILS', `${why}: uses a native details disclosure`);
+    assert.equal(center.summaryTag, 'SUMMARY', `${why}: uses its native keyboard-accessible summary`);
+    assert.equal(center.open, false, `${why}: the whole center starts folded`);
+    assert.equal(center.titleText, `跨项目任务中心（${expectedCount}）`, `${why}: one compact title/count remains`);
+    assert.equal(center.titleChildren, 0, `${why}: the title is plain text`);
+    assert.equal(center.chevronText, '', `${why}: arrow glyph contributes no text`);
+    assert.equal(center.chevronAria, 'true', `${why}: decorative arrow is hidden from assistive technology`);
+    assert.deepEqual(center.directChildren, ['projects-center-summary'], `${why}: only the summary exists while folded`);
+    assert.equal(center.bodyPresent, false, `${why}: center body is not mounted while folded`);
+    assert.equal(center.projects, 0, `${why}: workspace rows are not mounted while folded`);
+    assert.equal(center.artifactSpace, false, `${why}: artifact area is not mounted while folded`);
+    assert.equal(center.artifactForm, false, `${why}: artifact registration form is not mounted while folded`);
+    assert.equal(center.text, `跨项目任务中心（${expectedCount}）`, `${why}: no workspace or artifact content leaks into the folded copy`);
+    assert.equal(center.display, 'flex', `${why}: marker and title share a compact flex row`);
+    assert.equal(center.listStyle, 'none', `${why}: native marker is replaced by the controlled chevron`);
+    assert.equal(center.marker.width, '5px', `${why}: painted chevron has a real width`);
+    assert.equal(center.marker.height, '8px', `${why}: painted chevron has a real height`);
+    assert.match(center.marker.leftColor, /^rgb\(/, `${why}: chevron is painted in the theme colour`);
+    assert.ok(['none', 'matrix(1, 0, 0, 1, 0, 0)'].includes(center.marker.transform), `${why}: folded chevron points sideways`);
+    assert.ok(center.summary.height <= 28, `${why}: folded summary stays one quiet line (${center.summary.height}px)`);
+    assert.ok(center.title.height <= 24, `${why}: title itself stays one line (${center.title.height}px)`);
+    assert.ok(Math.abs((center.chevron.top + center.chevron.bottom) / 2 - (center.title.top + center.title.bottom) / 2) <= 1, `${why}: chevron and label share one centre line`);
+    assert.ok(center.chevron.right <= center.title.left + 0.5, `${why}: chevron precedes the title on the same row`);
+  };
+  const assertCenterExpanded = (center, expectedCount, why) => {
+    assert.ok(center, `${why}: center exists`);
+    assert.equal(center.open, true, `${why}: details is open`);
+    assert.deepEqual(center.directChildren, ['projects-center-summary', 'projects-center-body'], `${why}: one summary and one body`);
+    assert.equal(center.bodyPresent, true, `${why}: body mounts only after opening the center`);
+    assert.equal(center.projects, expectedCount, `${why}: every automatically discovered workspace is present`);
+    assert.equal(center.artifactSpace, true, `${why}: artifact area now lives inside the opened center`);
+    assert.equal(center.titleText, `跨项目任务中心（${expectedCount}）`, `${why}: title keeps the discovered count`);
+    assert.notEqual(center.marker.transform, 'none', `${why}: chevron rotates to show expanded state`);
+    assert.equal(/^matrix\(1, 0, 0, 1,/.test(center.marker.transform), false, `${why}: expanded marker is visibly rotated`);
+  };
+  const centerChevronTurned = (center) => center?.open === true && center.marker.transform !== 'none' && !/^matrix\(1, 0, 0, 1,/.test(center.marker.transform);
+  const centerChevronSideways = (center) => center?.open === false && ['none', 'matrix(1, 0, 0, 1, 0, 0)'].includes(center.marker.transform);
+  assert.equal(await evaluate(`document.querySelector('.cdv-page').dataset.compact`), 'false', 'the detailed task desk is active when the default-fold regression begins');
+  const initialDirectory = await apiState();
+  assert.ok(initialDirectory.projects.length >= 2, 'the fixture has auto-discovered workspaces before the center is opened');
+  const foldedCenter = await readCenter();
+  assertCenterFolded(foldedCenter, initialDirectory.projects.length, 'initial detailed desktop');
+  // The visible title itself is a click target: the click bubbles to summary.
+  await evaluate(`document.querySelector('[data-testid="projects-center-title"]').click()`);
+  await waitFor('clicking the compact center title reveals the auto-discovered directory and turns its chevron', async () => centerChevronTurned(await readCenter()));
+  const openedCenter = await readCenter();
+  assertCenterExpanded(openedCenter, initialDirectory.projects.length, 'opened by the title');
+  assert.ok(Math.abs(openedCenter.summary.top - foldedCenter.summary.top) <= 1, 'opening in place does not jump the center heading around');
+  assert.ok(openedCenter.summary.width <= foldedCenter.summary.width + 1, 'the opened heading keeps its compact width');
+  assert.equal(openedCenter.artifactSpaceOpen, true, 'inside the opened center the artifact area retains its detailed-mode default');
+  assert.equal(openedCenter.artifactForm, true, 'artifact controls are mounted in the opened center even while their own area is folded');
+  const openedProjects = JSON.parse(await evaluate(`JSON.stringify([...document.querySelectorAll('.cdv-project')].map((el) => ({ name: el.querySelector('.cdv-project-name').textContent, open: el.open, taskRows: el.querySelector('.cdv-project-body').childElementCount })))`));
+  assert.equal(openedProjects.length, initialDirectory.projects.length, 'no auto-discovered workspace is omitted by the outer fold');
+  for (const row of openedProjects) {
+    assert.equal(row.open, false, `${row.name}: opening the center alone never expands its workspaces`);
+    assert.equal(row.taskRows, 0, `${row.name}: tasks stay unmounted until that workspace itself is opened`);
+  }
+
   // v0.32: the project directory discovers every registered workspace on its
   // own. Rows are compact by default (name, path on its own line, counts),
   // expand to show real task progress, and update from ordinary polling.
@@ -828,6 +920,70 @@ try {
   registryRows = [...registryRows, { id: 'c', title: dirC, path: dirC }];
   await waitFor('ordinary polling reflects new beta work, its renamed title, and a newly registered gamma workspace', () => evaluate(`(() => { const cards = [...document.querySelectorAll('.cdv-project')]; const beta = cards.find((el) => el.querySelector('.cdv-project-name')?.textContent === 'Beta 已更名'); const gamma = cards.find((el) => el.querySelector('.cdv-project-name')?.textContent === 'gamma'); return !!beta && beta.textContent.includes('1/3 个子任务完成') && !!gamma && gamma.querySelector('.cdv-project-path').textContent === ${JSON.stringify(realpathSync.native(dirC))} && gamma.open === false; })()`));
   for (const title of ['Alpha', 'Beta 已更名', 'gamma']) assertProjectLayout(await readProjectCard(title), title);
+  assertCenterExpanded(await readCenter(), 3, 'after directory polling');
+  // Keep the outer center open while opening a workspace inside it. A new
+  // task and its count must arrive through ordinary polling without folding
+  // either layer or changing the sibling workspace.
+  await evaluate(`((${projectCard('Beta 已更名')}).querySelector('summary')).click()`);
+  await waitFor('opening a workspace inside the expanded center reveals its tasks without closing the center', () => evaluate(`(() => { const center = document.querySelector('[data-testid="projects-center"]'); const beta = ${projectCard('Beta 已更名')}; return center.open && beta.open && beta.textContent.includes('乙正在推进的任务') && beta.textContent.includes('乙实时新增的第三项') && beta.textContent.includes('1/3 个子任务完成') && ${projectCard('gamma')}.open === false; })()`));
+  projectStore.addLane(wsB, { title: '乙实时追加的第四项', text: '展开着也能由普通轮询送达', rootSessionId: 'sess-b' }, projectActor);
+  await waitFor('tasks and counts in the open workspace update by polling while both disclosures stay open', () => evaluate(`(() => { const center = document.querySelector('[data-testid="projects-center"]'); const beta = ${projectCard('Beta 已更名')}; return center.open && beta.open && beta.textContent.includes('乙实时追加的第四项') && beta.textContent.includes('1/4 个子任务完成') && ${projectCard('gamma')}.open === false; })()`));
+  const liveOpenCenter = await readCenter();
+  assertCenterExpanded(liveOpenCenter, 3, 'while an inner workspace receives live updates');
+  assert.equal(liveOpenCenter.artifactSpaceOpen, true, 'live workspace updates leave the sibling artifact fold alone');
+  assert.equal((await apiState()).artifacts.length, 0, 'the fixture starts with no registered artifacts');
+
+  // Artifact registration remains available inside the opened center. Keep a
+  // typed draft across folding and reopening the center to prove that only
+  // the directory body is mounted conditionally, not the panel's form state.
+  if (!(await readCenter()).artifactSpaceOpen) await evaluate(`document.querySelector('[data-testid="artifact-space"] > summary').click()`);
+  await waitFor('the artifact area is open independently inside the center', () => evaluate(`(() => { const a = document.querySelector('[data-testid="artifact-space"]'); return a.open && !!a.querySelector('[data-testid="artifact-form"]'); })()`));
+  await evaluate(`T.set(document.querySelector('[data-testid="artifact-title"]'), '跨项目折叠回归产物'); T.set(document.querySelector('[data-testid="artifact-ref"]'), 'commit: v0.34.1-center-fold'); T.set(document.querySelector('[data-testid="artifact-evidence"]'), '真实浏览器登记');`);
+  await waitFor('typed artifact fields are controlled and visible', async () => { const c = await readCenter(); return c.artifactTitle === '跨项目折叠回归产物' && c.artifactRef === 'commit: v0.34.1-center-fold' && c.artifactEvidence === '真实浏览器登记'; });
+  await evaluate(`document.querySelector('[data-testid="projects-center-summary"]').click()`);
+  await waitFor('clicking the outer summary folds the whole center again and returns its chevron sideways', async () => centerChevronSideways(await readCenter()));
+  assertCenterFolded(await readCenter(), 3, 'folded again after inner work');
+  assert.equal((await apiState()).artifacts.length, 0, 'folding the center never submits the draft artifact');
+  // A native keyboard activation on the chevron's summary reopens the same
+  // disclosure. Focus is real, via DOM focus, and Enter is a real CDP key.
+  await evaluate(`document.querySelector('[data-testid="projects-center-chevron"]').parentElement.focus()`);
+  assert.equal(await evaluate(`document.activeElement?.getAttribute('data-testid') || ''`), 'projects-center-summary', 'native summary accepts keyboard focus');
+  await key('Enter', 'Enter', 13);
+  await waitFor('Enter on the focused center summary reopens it using native disclosure semantics', async () => (await readCenter())?.open === true);
+  const reopenedCenter = await readCenter();
+  assert.equal(reopenedCenter.artifactSpaceOpen, true, 'reopening the center remembers the artifact area’s open state during this view');
+  assert.equal(reopenedCenter.artifactTitle, '跨项目折叠回归产物', 'center fold/unfold keeps the typed artifact title');
+  assert.equal(reopenedCenter.artifactRef, 'commit: v0.34.1-center-fold', 'center fold/unfold keeps the typed artifact reference');
+  assert.equal(reopenedCenter.artifactEvidence, '真实浏览器登记', 'center fold/unfold keeps the typed artifact evidence');
+  assert.equal((await readProjectCard('Beta 已更名')).open, true, 'reopening the center restores the same view’s opened workspace');
+  assert.equal(await evaluate(`!!(${projectCard('Alpha')}) && (${projectCard('Alpha')}).open`), false, 'a sibling workspace stays folded after reopening the center');
+  await evaluate(`document.querySelector('[data-testid="artifact-space"] > summary').click()`);
+  await waitFor('the artifact area can be folded without disturbing the open workspace', () => evaluate(`(() => { const a = document.querySelector('[data-testid="artifact-space"]'); return !a.open && (${projectCard('Beta 已更名')}).open && document.querySelector('[data-testid="projects-center"]').open; })()`));
+  await evaluate(`document.querySelector('[data-testid="artifact-space"] > summary').click()`);
+  await waitFor('reopening the artifact area keeps the draft intact', () => evaluate(`(() => { const a = document.querySelector('[data-testid="artifact-space"]'); return a.open && a.querySelector('[data-testid="artifact-title"]').value === '跨项目折叠回归产物' && a.querySelector('[data-testid="artifact-ref"]').value === 'commit: v0.34.1-center-fold' && a.querySelector('[data-testid="artifact-evidence"]').value === '真实浏览器登记'; })()`));
+  await evaluate(`document.querySelector('[data-testid="artifact-form"]').requestSubmit()`);
+  await waitFor('the real registration control still submits the artifact and syncs it into the directory', async () => {
+    const state = await apiState();
+    return state.artifacts.length === 1 && state.artifacts[0].title === '跨项目折叠回归产物' && await evaluate(`(() => { const a = document.querySelector('[data-testid="artifact-space"]'); return a.open && a.textContent.includes('跨项目折叠回归产物') && a.textContent.includes('commit: v0.34.1-center-fold') && a.textContent.includes('产物空间（1）') && document.querySelector('[data-testid="artifact-title"]').value === ''; })()`);
+  });
+  assert.equal((await readCenter()).open, true, 'registering an artifact leaves the center expanded');
+  await evaluate(`document.querySelector('[data-testid="projects-center-chevron"]').click()`);
+  await waitFor('the arrow itself folds the entire center and returns its chevron sideways', async () => centerChevronSideways(await readCenter()));
+  assertCenterFolded(await readCenter(), 3, 'folded by the chevron after artifact registration');
+  assert.equal((await apiState()).artifacts.length, 1, 'the registered artifact survives folding the center');
+  await evaluate(`document.querySelector('[data-testid="projects-center-chevron"]').click()`);
+  await waitFor('clicking the arrow reopens the center with the registered artifact and open workspace intact', async () => {
+    const c = await readCenter();
+    return c.open && c.artifactSpaceOpen && c.artifactTitle === '' && await evaluate(`(() => { const a = document.querySelector('[data-testid="artifact-space"]'); return !!a && a.textContent.includes('跨项目折叠回归产物') && !!(${projectCard('Beta 已更名')}) && (${projectCard('Beta 已更名')}).open && !(${projectCard('Alpha')}).open; })()`);
+  });
+  await waitFor('the reopened center chevron finishes turning', async () => centerChevronTurned(await readCenter()));
+  assertCenterExpanded(await readCenter(), 3, 'reopened by the chevron');
+  // Leave the workspace folded so the following independent-column regressions
+  // start from their original layout and state.
+  await evaluate(`((${projectCard('Beta 已更名')}).querySelector('summary')).click()`);
+  await waitFor('the inner workspace still folds independently while the outer center remains open', () => evaluate(`(() => { const beta = ${projectCard('Beta 已更名')}; return !beta.open && beta.querySelector('.cdv-project-body').childElementCount === 0 && document.querySelector('[data-testid="projects-center"]').open; })()`));
+  await evaluate(`document.querySelector('[data-testid="projects-center-summary"]').click()`);
+  await waitFor('the center returns to its compact folded state', async () => (await readCenter())?.open === false);
 
   // Every tab exposes independent, persistent content folds. Unlike the old
   // whole-page switch, hiding one section must leave the other sections of
@@ -1634,7 +1790,57 @@ try {
       && await evaluate(`!([...document.querySelectorAll('[data-testid="flow-question-list"] .cdv-qcard')].some((c) => c.textContent.includes(${JSON.stringify(deskQuestion)})))`);
   });
 
-  console.log('UI smoke OK v0.34.0: native sending stays non-blocking, running-primary humans are never raised or cancelled, duplicate frozen notices stay bounded, plan review works, and earlier UI regressions still pass.');
+  // v0.34.1 refresh contract: even while detailed mode (the user's saved
+  // compact=false preference) is active and the center, artifact form and a
+  // workspace were all explicitly opened with a live draft, a genuine browser
+  // refresh must remount the whole center folded. Only the real server data
+  // survives the refresh; the fold and the unsubmitted draft start clean.
+  if (await evaluate(`document.querySelector('.cdv-page').dataset.compact === 'true'`)) {
+    await evaluate(`document.querySelector('[data-testid="codrive-compact-toggle"]').click()`);
+  }
+  await waitFor('detailed mode is active before the refresh default-fold probe', () => evaluate(`document.querySelector('.cdv-page').dataset.compact === 'false'`));
+  await waitFor('the center is mounted on the task desk for the refresh probe', async () => (await readCenter()) !== null);
+  const beforeRefresh = await readCenter();
+  assertCenterFolded(beforeRefresh, (await apiState()).projects.length, 'before deliberately reopening for refresh');
+  await evaluate(`document.querySelector('[data-testid="projects-center-title"]').click()`);
+  await waitFor('the center is explicitly open before refresh and its chevron has turned', async () => centerChevronTurned(await readCenter()));
+  assertCenterExpanded(await readCenter(), (await apiState()).projects.length, 'deliberately opened before refresh');
+  await waitFor('the workspace row for the refresh probe is available', () => evaluate(`(${projectCard('Beta 已更名')})?.open === false`));
+  await evaluate(`(${projectCard('Beta 已更名')}).querySelector('summary').click()`);
+  await waitFor('a workspace is explicitly open before refresh', () => evaluate(`(${projectCard('Beta 已更名')})?.open === true && (${projectCard('Beta 已更名')}).textContent.includes('乙实时追加的第四项')`));
+  if (await evaluate(`!document.querySelector('[data-testid="artifact-space"]').open`)) {
+    await evaluate(`document.querySelector('[data-testid="artifact-space"] > summary').click()`);
+  }
+  await waitFor('the artifact form is visible for an unsubmitted refresh draft', () => evaluate(`!!document.querySelector('[data-testid="artifact-title"]') && !!document.querySelector('[data-testid="artifact-ref"]')`));
+  await evaluate(`(() => {
+    const fill = (id, value) => { const el = document.querySelector('[data-testid="' + id + '"]'); Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(el, value); el.dispatchEvent(new Event('input', { bubbles: true })); };
+    fill('artifact-title', '刷新前尚未提交的产物草稿');
+    fill('artifact-ref', 'draft: keep-only-until-refresh');
+  })()`);
+  await waitFor('the unsubmitted refresh draft is held in the live form', async () => (await readCenter()).artifactTitle === '刷新前尚未提交的产物草稿');
+  const rememberedCount = (await apiState()).projects.length;
+  const rememberedArtifacts = (await apiState()).artifacts.length;
+  await cdp('Page.reload', { ignoreCache: true });
+  await waitFor('the refreshed client bundle remounts without boot errors', () => evaluate(`window.__uiReady === true || !!window.__bootError`));
+  assert.equal(await evaluate(`window.__bootError || ''`), '', 'boot errors after the default-fold refresh');
+  await evaluate(`window.__ui.showTab('sess-ui')`);
+  if (!(await readCenter())) await evaluate(`document.querySelector('[data-testid="tab-flow"]')?.click()`);
+  await waitFor('the task desk and project center are mounted after a real browser refresh', async () => await evaluate(`document.querySelector('.cdv-page')?.dataset.compact === 'false' && !!document.querySelector('[data-testid="projects-center"]')`));
+  const refreshedCenter = await readCenter();
+  assertCenterFolded(refreshedCenter, rememberedCount, 'after a real browser refresh in detailed mode');
+  assert.equal(refreshedCenter.artifactTitle, null, 'the unsubmitted draft did not survive as hidden mounted state');
+  assert.equal((await apiState()).artifacts.length, rememberedArtifacts, 'refresh never submits the draft artifact');
+  await evaluate(`document.querySelector('[data-testid="projects-center-title"]').click()`);
+  await waitFor('after refresh the center can be opened again and ordinary polling leaves it open', async () => (await readCenter())?.open === true);
+  await sleep(1300);
+  const reopenedAfterRefresh = await readCenter();
+  assertCenterExpanded(reopenedAfterRefresh, rememberedCount, 'opened again after refresh and held across polling');
+  assert.equal(reopenedAfterRefresh.artifactSpaceOpen, true, 'the fresh detailed view opens with its artifact area ready behind the outer fold');
+  assert.equal(reopenedAfterRefresh.artifactTitle, '', 'the fresh artifact draft is empty after refresh');
+  assert.equal(await evaluate(`[...document.querySelectorAll('.cdv-project')].every((el) => el.open === false && el.querySelector('.cdv-project-body').childElementCount === 0)`), true, 'every workspace starts folded again after refresh, even though the outer center is explicitly reopened');
+  assert.equal(await evaluate(`document.querySelector('[data-testid="artifact-space"]').textContent.includes('跨项目折叠回归产物')`), true, 'registered artifacts survive the refresh');
+
+  console.log('UI smoke OK v0.34.1: the whole cross-project center starts folded, its workspaces fold independently, live polling preserves both layers, drafts survive folding, and earlier UI regressions still pass.');
   console.log(`Final fixture v${st.version}: raw words=${(await apiState()).journal.rawCount}, design versions=${st.design.versions.length}, lanes=${st.lanes.length}, policy=${st.policy.mode}; ${prompts.length} prompts queued to main only.`);
 } catch (error) {
   console.error('UI smoke FAILED:', error.stack || error);

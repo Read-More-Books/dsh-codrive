@@ -26,3 +26,39 @@ test('equal host snapshots preserve the previous state object', () => {
   assert.match(sync, /prev\.view === detail\.state \|\| JSON\.stringify\(prev\.view\) === JSON\.stringify\(detail\.state\)/, 'an equal direct or cloned broadcast must not allocate a new view');
   assert.match(sync, /return unchanged \? prev : \{ \.\.\.prev, view: detail\.state, error: '' \}/, 'the unchanged branch returns the identical state object');
 });
+
+test('v0.34.1 cross-project center folds locally and keeps workspace folds independent', () => {
+  const itemStart = source.indexOf('function ProjectItem(');
+  const panelStart = source.indexOf('function ContinuityPanel(');
+  const flowStart = source.indexOf('function FlowTab(', panelStart);
+  assert.ok(itemStart > 0 && panelStart > itemStart && flowStart > panelStart, 'the project item and continuity panel anchors exist');
+  const item = source.slice(itemStart, panelStart);
+  const panel = source.slice(panelStart, flowStart);
+
+  // The outer disclosure is local component state initialized false on every
+  // mount, never a stored preference or a derivative of compact mode.
+  assert.match(panel, /const \[projectsOpen, setProjectsOpen\] = useState\(false\);/, 'the whole center is folded on each mount');
+  assert.match(panel, /const \[artifactsOpen, setArtifactsOpen\] = useState\(!compact\);/, 'its nested artifact fold still follows the detailed/compact preference');
+  assert.doesNotMatch(panel, /localStorage|sessionStorage|readStoredFlag|writeStoredFlag/, 'fold state cannot be remembered across a refresh');
+  assert.match(panel, /h\('details', \{ open: projectsOpen, className: 'cdv-projects-center', 'data-testid': 'projects-center' \}/, 'the center is a controlled native details');
+  assert.match(panel, /h\('summary', \{ className: 'cdv-projects-summary', 'data-testid': 'projects-center-summary', onClick: \(event\) => \{ event\.preventDefault\(\); setProjectsOpen\(\(value\) => !value\); \}/, 'clicking its summary toggles only the outer center');
+  assert.match(panel, /'data-testid': 'projects-center-chevron', 'aria-hidden': 'true' \}\)/, 'the painted outer arrow is decorative and precedes the label');
+  assert.match(panel, /h\('span', \{ className: 'cdv-projects-title', 'data-testid': 'projects-center-title' \}, `跨项目任务中心（\$\{projects\.length\}）`\)/, 'the title is one plain label with the live count');
+  assert.match(panel, /projectsOpen && h\('div', \{ className: 'cdv-projects-body', 'data-testid': 'projects-center-body' \}/, 'workspace rows and artifacts mount only while the outer center is open');
+  assert.ok(panel.indexOf("'data-testid': 'projects-center-body'") < panel.indexOf("'data-testid': 'artifact-space'"), 'the artifact area is owned by the conditional body');
+  assert.doesNotMatch(panel, /open:\s*(?:!compact|true)\b/, 'no hard-coded open attribute resurrects the old expanded center or artifact area');
+  assert.match(panel, /h\('details', \{ open: artifactsOpen, 'data-testid': 'artifact-space' \}/, 'the nested artifact disclosure has its own controlled open state');
+  assert.match(panel, /onClick: \(event\) => \{ event\.preventDefault\(\); setArtifactsOpen\(\(value\) => !value\); \}/, 'opening or closing artifacts does not toggle the outer center');
+
+  // A workspace row is now controlled by the still-mounted panel. Opening the
+  // center must never initialize any row to expanded, and collapsing the
+  // center must not throw away which rows the human opened in this view.
+  assert.doesNotMatch(item, /useState|localStorage|sessionStorage|readStoredFlag|writeStoredFlag/, 'workspace rows keep no independent or persistent folded-state store');
+  assert.match(item, /function ProjectItem\(\{ project, current, openSession, expanded, onToggle \}\)/, 'the row receives its expanded flag and toggle from the panel');
+  assert.match(item, /const body = expanded \? \[/, 'task rows are built only when expanded');
+  assert.match(item, /open: expanded \},/, 'the row is a controlled native details');
+  assert.match(item, /onClick: \(event\) => \{ event\.preventDefault\(\); onToggle\(\); \}/, 'the row summary calls only its own toggle');
+  assert.match(panel, /const \[openProjects, setOpenProjects\] = useState\(\(\) => new Set\(\)\);/, 'opened workspaces start as the empty set, independent of the outer fold');
+  assert.match(panel, /expanded: openProjects\.has\(String\(p\.key \|\| ''\)\), onToggle: \(\) => toggleProject\(String\(p\.key \|\| ''\)\)/, 'each workspace reads its own key from the shared view-local set');
+  assert.match(source, /\.cdv-projects-center\[open\] > \.cdv-projects-summary \.cdv-project-chevron::before\{transform:rotate\(90deg\);\}/, 'only the outer arrow rotates when the outer disclosure opens');
+});

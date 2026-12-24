@@ -2,6 +2,18 @@
 
 本文件记录共驾台的版本变更；较早版本的完整背景与验证记录保留在 [README](README.md)。
 
+## 0.34.1 — 2026-12-24
+
+### 跨项目任务中心整体默认折叠（r-29）
+
+- **首屏只留一行。** `ContinuityPanel` 的整个“跨项目任务中心（计数）”现在默认折叠；原生 `details/summary` 前是可旋转箭头，标题与计数是唯一文字。折叠时整个中心主体条件不挂载：自动发现的工作区、任务行、产物列表与产物登记表单都不在 DOM，不靠隐藏或大面板占位。外层状态是组件本地初值 `false`，不跟随已保存的详细模式偏好、不跨刷新记忆；当前视图手动展开不会被轮询折回，真实刷新后重新默认折叠。
+- **两层折叠独立。** 产物空间归入同一中心的展开主体，不再单独挤占首屏。点中心后才看到全部自动发现的工作区；`ProjectItem` 改为父面板托管 `expanded/onToggle` 的原生 `details`，每个工作区仍从折叠开始、箭头与纯名称同排、路径与计数在下方，再点该项目才挂载任务行。手动展开的项目在当前视图内保持，轮询仍实时更新任务与计数；收合再展开中心不破坏已打开项目、产物草稿或直达打开项目能力。无新依赖，沿用现有深色安静风格。
+- **回归与文档同步。** `test/client-stability.test.mjs` 新增 v0.34.1 静态单测；`scripts/ui-smoke.mjs` 用真实 React 19 + 无头 Edge 覆盖详细模式初始整中心折叠且无内部节点、点标题／箭头／真实 Enter 键展开所有自动发现项目且每项默认折、点开工作区看任务实时更新、轮询时两层手动状态保持、产物草稿跨折叠保留并可真实登记、收合再开保持、真实整页刷新后重新默认折叠及产物仍在；既有断言保留并适配同一归属关系。`SMOKE_LATEST` 提升到 `0.34.2`。`package.json` 版本与描述、README、MODIFYING、本文件同步至 0.34.1；未修改 DSH 核心。
+
+### 验证
+
+- `npm run check` 通过；集成工作树全量 `npm test` **152 项通过 / 0 失败**（含并行任务回归；v0.34.1 本任务新增 1 项折叠契约单测）。真实 `DSH_REACT_LIB='D:/TRAE_B~1/Temp/codrive-react-assets' npm run ui-smoke` 通过，输出 `UI smoke OK v0.34.1: the whole cross-project center starts folded, its workspaces fold independently, live polling preserves both layers, drafts survive folding, and earlier UI regressions still pass.`；`git -c core.whitespace=cr-at-eol diff --check` 通过。以上为提交前集成工作树实测；提交只纳入本任务文件，保留用户原有 `.research/` 与其他并行改动，不重载宿主。
+
 ## 0.34.0 — 2026-12-24
 
 ### 主会话只做项目经理，运行中原话不再抬升或插话

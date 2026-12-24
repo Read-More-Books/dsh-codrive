@@ -434,6 +434,14 @@ window.__ModuleLoader__.load({
 .cdv-project-chevron{grid-column:1;grid-row:1;display:inline-flex;align-items:center;justify-content:center;width:12px;height:1.45em;color:var(--dsw-alias-label-tertiary,#8a94a3);}
 .cdv-project-chevron::before{content:"";width:0;height:0;border-top:4px solid transparent;border-bottom:4px solid transparent;border-left:5px solid currentColor;transition:transform .12s ease;}
 .cdv-project[open] > .cdv-project-summary .cdv-project-chevron::before{transform:rotate(90deg);}
+.cdv-projects-center{padding:1px 0;}
+.cdv-projects-summary{list-style:none;cursor:pointer;display:flex;align-items:center;gap:4px;width:fit-content;max-width:100%;min-width:0;padding:2px 0;border-radius:5px;}
+.cdv-projects-summary::-webkit-details-marker{display:none;}
+.cdv-projects-summary::marker{content:"";}
+.cdv-projects-summary:focus-visible{outline:2px solid var(--dsw-alias-brand-primary,#2563eb);outline-offset:2px;}
+.cdv-projects-title{display:block;min-width:0;font-weight:700;line-height:1.45;overflow-wrap:anywhere;}
+.cdv-projects-center[open] > .cdv-projects-summary .cdv-project-chevron::before{transform:rotate(90deg);}
+.cdv-projects-body{display:flex;flex-direction:column;gap:4px;padding-top:4px;}
 .cdv-project-name{grid-column:2;grid-row:1;display:block;font-weight:600;line-height:1.45;overflow-wrap:anywhere;}
 .cdv-project-path{grid-column:2;grid-row:2;display:block;margin-top:1px;font-size:12px;line-height:1.5;color:var(--dsw-alias-label-tertiary,#8a94a3);overflow-wrap:anywhere;}
 .cdv-project-status{grid-column:2;grid-row:3;display:block;margin-top:1px;font-size:12px;line-height:1.5;color:var(--dsw-alias-label-tertiary,#8a94a3);}
@@ -2079,8 +2087,7 @@ window.__ModuleLoader__.load({
       }
       return PROJECT_TASK_STATUS[lane?.status] || '未知状态';
     }
-    function ProjectItem({ project, current, openSession }) {
-      const [expanded, setExpanded] = useState(false);
+    function ProjectItem({ project, current, openSession, expanded, onToggle }) {
       const p = project || {};
       const key = String(p.key || '');
       const name = projectLabel(p);
@@ -2102,7 +2109,7 @@ window.__ModuleLoader__.load({
         !current && p.primarySessionId && typeof openSession === 'function' && h('button', { key: 'open', type: 'button', className: 'cdv-actionbtn', style: { alignSelf: 'flex-start' }, 'data-testid': `project-open-${key}`, onClick: () => openSession(p.primarySessionId) }, '打开这个项目 →'),
       ] : null;
       return h('details', { className: 'cdv-project', 'data-testid': `project-${key}`, 'data-project-key': key, 'data-current': current ? 'true' : undefined, open: expanded },
-        h('summary', { className: 'cdv-project-summary', 'data-testid': `project-summary-${key}`, onClick: (event) => { event.preventDefault(); setExpanded((value) => !value); } },
+        h('summary', { className: 'cdv-project-summary', 'data-testid': `project-summary-${key}`, onClick: (event) => { event.preventDefault(); onToggle(); } },
           h('span', { className: 'cdv-project-chevron', 'data-testid': `project-chevron-${key}`, 'aria-hidden': 'true' }),
           h('span', { className: 'cdv-project-name', 'data-testid': `project-title-${key}` }, name),
           path && h('span', { className: 'cdv-project-path', 'data-testid': `project-path-${key}`, title: path }, path),
@@ -2121,6 +2128,18 @@ window.__ModuleLoader__.load({
       const [kind, setKind] = useState('file');
       const [saving, setSaving] = useState(false);
       const [acking, setAcking] = useState('');
+      // The whole cross-project center starts folded on every mount. The
+      // expanded workspaces live here, above the conditional center body, so
+      // folding the center keeps each workspace's own fold state without
+      // keeping its task rows mounted. Ordinary polling leaves both alone.
+      const [projectsOpen, setProjectsOpen] = useState(false);
+      const [openProjects, setOpenProjects] = useState(() => new Set());
+      const [artifactsOpen, setArtifactsOpen] = useState(!compact);
+      const toggleProject = (key) => setOpenProjects((prev) => {
+        const next = new Set(prev);
+        if (next.has(key)) next.delete(key); else next.add(key);
+        return next;
+      });
       const conflicts = (Array.isArray(view.postReviews) ? view.postReviews : []).filter((r) => r && r.status === 'conflict' && !r.acknowledgedAt);
       const unfinished = (Array.isArray(view.postReviews) ? view.postReviews : []).filter((r) => r && ['unavailable', 'interrupted'].includes(r.status) && !r.acknowledgedAt);
       const artifacts = Array.isArray(view.artifacts) ? view.artifacts : [];
@@ -2178,25 +2197,36 @@ window.__ModuleLoader__.load({
           Array.isArray(gate.verified) && gate.verified.map((v) => h('div', { key: v.laneId, style: { marginTop: '4px' } }, `${v.title || v.laneId}：${v.summary || '已验收'}${v.evidence ? ` · 证据：${v.evidence}` : ''}`)),
           Array.isArray(gate.blocking) && gate.blocking.map((b) => h('div', { key: b.id, style: { marginTop: '4px' } }, `待处理：${b.title || b.id}（${b.status}）`)),
         ),
-        h('details', { open: !compact || undefined, 'data-testid': 'projects-center' },
-          h('summary', { style: { fontWeight: 700, cursor: 'pointer' } }, `跨项目任务中心（${projects.length}）`),
-          projects.length === 0 ? h('div', { className: 'cdv-hint' }, '完成第一条原话解析后，这里会出现项目目录与实时任务状态。')
-            : projects.map((p) => h(ProjectItem, { key: p.key, project: p, current: p.key === view.workspace, openSession })),
-        ),
-        h('details', { open: !compact || undefined, 'data-testid': 'artifact-space' },
-          h('summary', { style: { fontWeight: 700, cursor: 'pointer' } }, `产物空间（${artifacts.length}）`),
-          artifacts.length === 0 ? h('div', { className: 'cdv-hint' }, '还没有登记产物。文件、链接、commit 或报告都可以在这里交付。') : artifacts.map((a) => h('div', { key: a.id, 'data-testid': `artifact-${a.id}`, style: { padding: '5px 0' } },
-            h('b', null, a.title), ` · ${a.kind}`, a.laneId ? ` · ${a.laneId}` : '',
-            h('div', { className: 'cdv-hint', style: { wordBreak: 'break-all' } }, a.ref),
-            a.evidence && h('div', { className: 'cdv-hint' }, `证据：${a.evidence}`),
-          )),
-          h('form', { 'data-testid': 'artifact-form', onSubmit: submitArtifact, style: { display: 'flex', flexWrap: 'wrap', gap: '5px', marginTop: '7px' } },
-            h('input', { className: 'cdv-input', 'data-testid': 'artifact-title', placeholder: '产物名称', value: title, maxLength: 180, disabled: saving, onChange: (e) => setTitle(e.target.value) }),
-            h('select', { className: 'cdv-input', 'data-testid': 'artifact-kind', value: kind, disabled: saving, onChange: (e) => setKind(e.target.value) },
-              [['file', '文件'], ['link', '链接'], ['commit', 'Commit'], ['report', '报告'], ['other', '其他']].map(([v, l]) => h('option', { key: v, value: v }, l))),
-            h('input', { className: 'cdv-input', 'data-testid': 'artifact-ref', placeholder: '路径、链接或 commit（必填）', value: ref, maxLength: 1600, disabled: saving, onChange: (e) => setRef(e.target.value) }),
-            h('input', { className: 'cdv-input', 'data-testid': 'artifact-evidence', placeholder: '验证证据（可选）', value: evidence, maxLength: 4000, disabled: saving, onChange: (e) => setEvidence(e.target.value) }),
-            h('button', { type: 'submit', className: 'cdv-btn cdv-btn-soft', 'data-testid': 'artifact-submit', disabled: saving || !title.trim() || !ref.trim() }, saving ? '正在登记…' : '登记产物'),
+        h('details', { open: projectsOpen, className: 'cdv-projects-center', 'data-testid': 'projects-center' },
+          h('summary', { className: 'cdv-projects-summary', 'data-testid': 'projects-center-summary', onClick: (event) => { event.preventDefault(); setProjectsOpen((value) => !value); } },
+            h('span', { className: 'cdv-project-chevron', 'data-testid': 'projects-center-chevron', 'aria-hidden': 'true' }),
+            h('span', { className: 'cdv-projects-title', 'data-testid': 'projects-center-title' }, `跨项目任务中心（${projects.length}）`),
+          ),
+          // Both layers are independent native disclosures: the center must
+          // be opened before any workspace is mounted, and each workspace
+          // still needs its own click before its task rows are mounted.
+          projectsOpen && h('div', { className: 'cdv-projects-body', 'data-testid': 'projects-center-body' },
+            projects.length === 0 ? h('div', { className: 'cdv-hint' }, '完成第一条原话解析后，这里会出现项目目录与实时任务状态。')
+              : projects.map((p) => h(ProjectItem, { key: p.key, project: p, current: p.key === view.workspace, openSession, expanded: openProjects.has(String(p.key || '')), onToggle: () => toggleProject(String(p.key || '')) })),
+            // Artifacts belong to this same center and are folded together
+            // with it. Their own disclosure and the draft fields keep their
+            // state in this mounted panel while the center is collapsed.
+            h('details', { open: artifactsOpen, 'data-testid': 'artifact-space' },
+              h('summary', { style: { fontWeight: 700, cursor: 'pointer' }, onClick: (event) => { event.preventDefault(); setArtifactsOpen((value) => !value); } }, `产物空间（${artifacts.length}）`),
+              artifacts.length === 0 ? h('div', { className: 'cdv-hint' }, '还没有登记产物。文件、链接、commit 或报告都可以在这里交付。') : artifacts.map((a) => h('div', { key: a.id, 'data-testid': `artifact-${a.id}`, style: { padding: '5px 0' } },
+                h('b', null, a.title), ` · ${a.kind}`, a.laneId ? ` · ${a.laneId}` : '',
+                h('div', { className: 'cdv-hint', style: { wordBreak: 'break-all' } }, a.ref),
+                a.evidence && h('div', { className: 'cdv-hint' }, `证据：${a.evidence}`),
+              )),
+              h('form', { 'data-testid': 'artifact-form', onSubmit: submitArtifact, style: { display: 'flex', flexWrap: 'wrap', gap: '5px', marginTop: '7px' } },
+                h('input', { className: 'cdv-input', 'data-testid': 'artifact-title', placeholder: '产物名称', value: title, maxLength: 180, disabled: saving, onChange: (e) => setTitle(e.target.value) }),
+                h('select', { className: 'cdv-input', 'data-testid': 'artifact-kind', value: kind, disabled: saving, onChange: (e) => setKind(e.target.value) },
+                  [['file', '文件'], ['link', '链接'], ['commit', 'Commit'], ['report', '报告'], ['other', '其他']].map(([v, l]) => h('option', { key: v, value: v }, l))),
+                h('input', { className: 'cdv-input', 'data-testid': 'artifact-ref', placeholder: '路径、链接或 commit（必填）', value: ref, maxLength: 1600, disabled: saving, onChange: (e) => setRef(e.target.value) }),
+                h('input', { className: 'cdv-input', 'data-testid': 'artifact-evidence', placeholder: '验证证据（可选）', value: evidence, maxLength: 4000, disabled: saving, onChange: (e) => setEvidence(e.target.value) }),
+                h('button', { type: 'submit', className: 'cdv-btn cdv-btn-soft', 'data-testid': 'artifact-submit', disabled: saving || !title.trim() || !ref.trim() }, saving ? '正在登记…' : '登记产物'),
+              ),
+            ),
           ),
         ),
       );

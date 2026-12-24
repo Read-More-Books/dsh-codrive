@@ -1,7 +1,17 @@
 
-# dsh-codrive 修改地图（v0.34.0）
+# dsh-codrive 修改地图（v0.34.1）
 
 > 基线：2026-12-24，`package.json` 0.34.0，Node v26.15.0。当前行为只以本文件顶部「v0.34.0」为准；下方 v0.33.0、v0.32.0、v0.31.0、v0.30.0 及更早都是历史地图，行号与测试数字会漂移。**自动取消（v0.31.0）与优先抬升／插话／送达回执（v0.30–v0.33）均已被 v0.34.0 彻底移除，不能按旧地图恢复。**旧「发送前预审拦截、自动校订、选项签收」整条路径也早已退出 Enter 流程，旧数据只留追溯。
+
+> v0.34.1 增量（2026-12-24）：`package.json` 已升为 **0.34.1**；最新 UI 交互地图是下方「v0.34.1：跨项目任务中心整体默认折叠」。v0.34.0 的主会话、员工与更新行为仍有效，历史小节中“当前版本 0.34.0／smoke 最新值 0.34.1／测试 144 项”等数字仅保留为那一版的记录。
+
+## v0.34.1：跨项目任务中心整体默认折叠（r-29）
+
+- **入口与状态。** `client.js` 的 `ContinuityPanel` 新增组件本地 `projectsOpen = useState(false)`、`openProjects = useState(() => new Set())`，以及嵌套产物区的 `artifactsOpen = useState(!compact)`。中心默认折叠不读取 `compact`、不写入 localStorage/sessionStorage；所以详细模式／安静模式首次挂载都折叠，刷新重新挂载也折叠，而轮询只更新 `view`，不会重置这些手动状态。不要把这些初值改成从 `view` 推导、加持久化，或在 polling effect 中重置。
+- **外层原生披露。** `data-testid="projects-center"` 的 `details` 只受 `projectsOpen` 控制；`projects-center-summary` 的 `onClick` 仅 `preventDefault()` 后翻转自身，保留浏览器原生 Enter／空格激活。箭头 `projects-center-chevron` 是无文字的装饰，标题 `projects-center-title` 为“跨项目任务中心（projects.length）”。CSS 只让外层 `[open] > summary` 下的箭头旋转；折叠时 `projectsOpen && ...` 使 `projects-center-body` 整个不挂载（零工作区提示、工作区列表、`artifact-space` 的产物列表和 `artifact-form` 均不在 DOM），不是仅靠 `details` 隐藏。不要再加 `open: !compact || undefined` 或新增首屏兄弟面板。
+- **内层工作区独立。** `ProjectItem` 改为受 `expanded / onToggle` 控制的纯展示行，状态由仍挂载的 `ContinuityPanel.openProjects` 按项目 key 保存；`ProjectItem` 内没有 `useState` 或浏览器存储，默认空集合让所有自动发现的工作区仍折起。行结构、箭头与纯名称同排、路径与计数下方、点击才构造任务行保持不变。点开项目只改内层集合；收合再开中心沿用集合，实时轮询仍更新行内任务、计数及产物列表，直达打开项目的回调也未改。产物草稿的受控 state 仍在父面板，折叠只卸下子 DOM，重开保留；登记后仍走既有 API 与回读。
+- **相关测试。** `test/client-stability.test.mjs` 末尾新增 1 项静态契约，锚定默认值、条件挂载、两层控制与样式；`test/projects-center.test.mjs` 保留后端跨项目发现／实时摘要测试。`scripts/ui-smoke.mjs` 开头 `SMOKE_LATEST='0.34.2'` 严格高于本地 0.34.1；真实 React/Edge 用例从详细模式首屏开始，断言折叠/展开、自动发现所有项目（含轮询新增项目）仍默认折、任务实时更新、两层的保持与复位、真键盘 Enter、产物草稿与提交，以及真实 `Page.reload` 后外层重新折叠。原有详情模式产物功能断言已适配“产物登记属于中心、中心先展开”，未删除旧回归。
+- **实测与发布。** `npm run check` 通过；集成工作树全量 `npm test` **152 / 152 通过，0 失败**；`DSH_REACT_LIB='D:/TRAE_B~1/Temp/codrive-react-assets' npm run ui-smoke` 真实 React 19 + Edge 通过，输出 `UI smoke OK v0.34.1`；`git -c core.whitespace=cr-at-eol diff --check` 通过。版本与描述同步在 `package.json`，README、本文件与本版 CHANGELOG 已更新；未修改宿主、未加依赖、不提交 `.research/`。并行任务共享工作树，提交只包含本任务文件与本任务的 client.js 增量。
 
 ## v0.34.0：主会话只做项目经理，彻底取消消息抬升
 
