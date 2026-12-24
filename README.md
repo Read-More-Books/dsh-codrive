@@ -1,6 +1,32 @@
-# 共驾台 dsh-codrive · v0.34.1
+# 共驾台 dsh-codrive · v0.34.2
 
 面向 DeepSeek Harness 的人机协作层。用户只写自然语言原话；**唯一主会话是项目经理**，接收要求、保存活设计、拆解分派、接收真实员工汇报、对照证据验收并向用户反馈，不抢员工的实施工作，也不阻塞等员工。独立执行子 Agent 是负责实施、测试、取证并汇报的员工。必要的选择回到人，其余时间用户可以直接看结果，想看过程再展开。
+
+## v0.34.2：优先复用已有员工，原会话承接新切片
+
+**0.34.2 新增可直接执行的员工复用路径：相关任务优先交给同一工作区里已完成且空闲的原员工，只有不合适或不可用时才新开子智能体。** 这不是只在提示词里建议；分派 API、持久化、真实子 Agent 续派、提示、回执和侧栏都使用同一套复用流程，默认的旧调用仍然兼容。v0.34.1 的整中心默认折叠、v0.34.0 的取消抬升与项目经理职责保持不变。
+
+### 复用 API 与选择顺序
+
+- **主会话先选人。** 常驻主提示与 `lib/coordinator.js` 的每原话路由提示列出同工作区「已完成且空闲的原员工」（编号、原员工、上次验收、设计、需求、复用次数）。主会话先从已有员工里判断相关性、能力与交付边界：适配时用 `codrive_dispatch action:"reuse"` 并给 `targetLaneId`；没有合适员工、需要并行、现有员工不适配／不可用、跨工作区或用户明确要求新员工时，才用 `action:"create"`。对已完成任务的修订仍可用 `action:"update"`（`targetLaneId` + `text`），送达成功也计为同一员工的复用轮次；明确要求新员工时 open 不强制复用。
+- **`reuse` 是新切片，不是重放旧成功。** 参数为 `action:"reuse"`、`targetLaneId`，以及和 `create` 一样的新切片字段：`utteranceId`、`title`、`brief`、`specVersion`、`requirementIds`、`acceptance`／`acceptanceItems`，可选 `priority`。`brief` 必填且不能只写“继续”；`requirementIds` 必须声明本次覆盖的有效需求并绑定当前设计；不传 `specVersion` 时取当前版。响应明确写「已复用原员工 …（会话 …）…没有新建员工；第 N 轮执行／第 M 次复用」，并仍要求主会话立即一句话反馈后结束本轮，不等待员工。
+- **同一真实子会话被唤醒。** 复用不派生新 Agent：先由 `lib/core.js:claimLaneReuse` 原子校验并归档旧轮，再由 `index.js` 调真实 `ctx.subagents.sendMessage(root, 原 ownerSessionId, …)`；`lib/coordinator.js:reuseMessage` 将新切片、本次验收和“仍是原员工、不是新员工”的上下文送给原会话。宿主已完成子会话可经 `sendMessage` 重新进入执行的边界，依据本机实际安装的 `@deepseek-ai` 运行时源码审查（激活已结束时恢复原目标并按消息唤醒）；本仓库的自动化用真实形状的确定性宿主夹具验证上述调用与派发时序，**没有自动启动真实模型员工**，不把夹具结果写成真实模型端到端。插件不伪造助手完成、不另造假子会话。`update` 对已完成员工的送达由 `deliverLaneUpdate` 先归档再发；发送的是更新原话而非新切片。若更新已因既有流程使任务进入运行中，则沿用原任务补充，不重复记复用。
+- **不抢占，也不悄悄换人。** `reuse` 只接受同一 `rootSessionId`、`kind:"work"`、状态为 `done` 且确有 `ownerSessionId/ownerName` 的原员工；其他工作区（`WORKSPACE_MISMATCH`）、只读集成任务（`NOT_REUSABLE`）、运行中／待启动／暂停／失败／已取消（`NOT_IDLE`）、无原会话（`NO_WORKER`）都明确拒绝。缺少标题、brief、需求、验收或设计基线错误不会留下半次复用。`update` 对运行中员工仍是补充，对暂停任务仍保存待送达，不会为复用而擅自恢复挂起或中断运行中员工。
+- **本次证据不沿用旧验收。** 复用前把旧轮标题、brief、需求、验收项、结果、验收与证据、检查点及历史、原话与时间归档到 `assignmentHistory`（设有历史上限），当前 `runCount` 加一、`reuseCount` 加一，结果、输出与检查点清零，`verification=null`、`verificationStatus="pending"`；`lastReuse` 记录 `mode:"reuse"|"update"`、原员工、轮次、原结果与原验收状态。旧验收若是 `accepted` 或因后来改版变 `stale` 都按原样保留，不冒充本次通过，也不在本次验收时被覆盖。
+- **失败就如实失败。** 原主会话或运行时不在线、唤醒超时／报错或旧轮归档写入失败时，不新建员工、不并发重派，不宣称开工或沿用旧通过。`reuse` 回执明确写「codrive_dispatch 失败」，旧结果、证据与交接点保留在归档，当前切片标为失败（若归档失败则停在前态）；主会话须说明受阻，再由其用 `update` 重试同一员工或确认无法恢复后显式 `create`。`update` 对已完成员工的唤醒失败同样不当成功并提示重试／重派。复用后再失败／取消也仍在同一员工，不自动开新员；之后只有新一轮 `done` 才可再次复用。
+- **看得见是谁在承接。** `codrive_history`／`codrive_lane list`／派发回执显示复用次数与原员工。任务台卡片在尝试复用后显示「↻ 复用原员工 · 第 N 次」、原员工名与“没有新建员工”，并以默认折叠的「已归档的此前任务（K）」保留原轮标题、结果／验收状态、原验收证据与总结；当前卡不再带旧验收徽标。派发历史记录 `reuse`／`update` 详情。没有复用或补充的历史任务不出现这些复用标记。
+
+### 真实宿主主会话守卫增补
+
+- v0.34.0 的 46 项精确名单继续保留，包括用户点名的 `cua_run_code`、`fl_bash`、`send_message`（及别名 `session_send_message`）；员工的原生发送、执行工具不受影响，主会话改用 `codrive_dispatch action:"update"` 定向联系员工。混合读写的 `plugin_manager` 仍按名整体拒绝，计划任务／技能／目标／工作树／主机切换／任务板写入、交付物转换与原生提问也继续拒绝。
+- **PTC 例外，不是放开实现权。** 当前真实宿主把 `cua_run_code` 等作为普通可执行工具，同时提供持久 PTC 的 `run_code` 外层网关。`lib/primary-policy.js:isPrimaryPtcGateway` 仅当宿主传入的 `exec` 确为注册的 root `run_code`（无 `parent`、`definition.name==="run_code"`、`callId` 非空且等于 `rootCallId`、有宿主 `token`）时放行外层，使其中的 `codrive_*` 协调调用可用；这只解除外层 `run_code` 的拒绝，程序内实际调用仍按自己的真实工具名重新经守卫，`bash/edit/write/fl_bash/cua_run_code/send_message/wait_agent/...` 以及嵌套 `run_code` 仍拒绝，伪装的裸 `run_code` 不放行。源码无法审计整段程序或禁用其通用运行环境，故外层放行是**提示约束**：主会话的 PTC 程序只许调用 `codrive_*`，不是沙箱或对任意代码的硬拦截。`cua_run_code`、`fl_bash` 从不作为协调网关放行。
+- 这仍不是强制结束一轮或沙箱：它不限制模型思考、读取工具、宿主已有 goal／后台驱动、工具新别名或守卫名单更新前的未知工具；主会话必须遵守提示与合法参数。真实 `Context`／`ToolsService`／PTC 注册表测试和实际宿主工具名审查见 `test/primary-policy-ptc.test.mjs`、`test/primary-policy.test.mjs`。
+
+### v0.34.2 发布验证
+
+- `npm run check` 通过；全量 `npm test` **157 项通过 / 0 失败 / 0 跳过**，覆盖复用/更新续派、失败不沿用旧验收、PTC 边界、主会话守卫、编排与既有功能。
+- 真实 React 19 + 无头 Edge `DSH_REACT_LIB='D:/TRAE_B~1/Temp/codrive-react-assets' npm run ui-smoke` 通过：`UI smoke OK v0.34.2: reusing an idle employee keeps the same worker and shows ownership plus archived rounds, the whole cross-project center still starts folded, and earlier UI regressions still pass.` 界面验证原员工复用徽标与归属、归档的此前验收状态/证据保留（样例为 `stale` + `needs_regression`，不冒充本轮通过）、真实刷新后整中心与各工作区默认折叠且产物草稿不提交，以及无抬升、计划冲突复审、任务台、跨项目和更新安装回归。
+- 以上是本工作树实际运行结果；自动化员工是真实形状的确定性宿主夹具，真实 Edge 浏览器运行的是插件真实客户端与事件/RPC 流程，没有自动启动真实模型员工或重载正在运行的宿主。
 
 ## v0.34.1：跨项目任务中心整体默认折叠
 

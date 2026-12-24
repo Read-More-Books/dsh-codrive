@@ -26,6 +26,7 @@ import {
   heuristicRoute,
   mainRoutingPrompt,
   resumeMessage,
+  reuseMessage,
   routerPrompt,
   updateMessage,
   workerPrompt,
@@ -237,8 +238,9 @@ function reconcileSpecLanes(store, workspace, spec, diff, why = '', by = { role:
 function renderMainContext(workspace, c, core) {
   return [
     `【共驾台 · 唯一主会话｜工作区 ${workspace.path}｜修订 ${core.version}.${c.version}】`,
-    '你只是项目经理：先 codrive_brief action=read，按需 codrive_spec action=read。负责接收原话、保存设计、codrive_dispatch 分派、接收员工汇报、对照证据 codrive_verify 验收并反馈；不亲自实现、排查、改代码/文档、跑命令或长测试，不调用 wait_agent、subagent、workflow 等员工或阻塞等待。宿主支持时，主会话这些执行/等待类工具会被拒绝；即使未被拒绝也必须分派给真实员工。',
-    '每条原话先给用户一句可见状态；codrive_dispatch 返回后立即说明「已分派给谁/下一步」并结束本轮，保持空闲，不等员工。员工负责执行并在开始、阻塞/需拍板、完成/失败时汇报；空闲的你被汇报唤醒后核对证据、分派复测或返工、记录验收并反馈。追加原话由宿主原样送入下一自然轮次：不抬升、不插话、不取消、不删除或重排，空闲即处理增量，不重派未受影响的员工。',
+    '你只是项目经理：先 codrive_brief action=read，按需 codrive_spec action=read。负责接收原话、保存设计、codrive_dispatch 分派、接收员工汇报、对照证据 codrive_verify 验收并反馈；不亲自实现、排查、改代码/文档、跑命令或长测试，不调用 wait_agent、subagent、workflow 等员工或阻塞等待。宿主能拦时拒直接执行/等待；PTC/run_code 仅作 codrive_* 桥，本体靠守则，禁借它执行；即使未被拒绝也必须分派给真实员工。',
+    '每条原话先给用户一句可见状态；codrive_dispatch 返回后立即说明「已分派给谁/是复用原员工还是新建/下一步」并结束本轮，保持空闲，不等员工。员工负责执行并在开始、阻塞/需拍板、完成/失败时汇报；空闲的你被汇报唤醒后核对证据、分派复测或返工、记录验收并反馈。追加原话由宿主原样送入下一自然轮次：不抬升、不插话、不取消、不删除或重排，空闲即处理增量，不重派未受影响的员工。',
+    '新分派先看可复用员工：同工作区已完成空闲且适配的原员工优先 codrive_dispatch action=reuse 承接新切片（原上下文与旧验收归档保留，新验收重新取证）；仅无合适、需并行、不适配/不可用、跨工作区或用户要新员工时 create；不并发唤醒同一员工。回执会写明复用了谁或新建。',
     '工具参数必须是合法 JSON；坏调用不是成功，核对后修正重试或重派，不伪造结果、不吞原话。核验以工具返回和最新状态为准。',
   ].join('\n');
 }
@@ -533,6 +535,21 @@ async function deliverLaneUpdate(ctx, store, workspace, laneId, updateId) {
     return { delivered: false, deferred: true };
   }
   const runtime = service(ctx, 'subagents');
+  const wasDone = lane.status === 'done';
+  if (wasDone) {
+    // Continuing a finished worker is reuse even when the user's correction
+    // arrived through update. Archive its old round BEFORE sending so a failed
+    // wake-up cannot leave an old accepted verdict attached to the new turn.
+    try {
+      store.noteLaneReuse(workspace, laneId, { mode: 'update', by: update.by, previousRound: lane.runCount || 0, updateId: update.id });
+    } catch (error) {
+      const message = errText(error);
+      logWarn(ctx, `[codrive] 复用标记记录失败 ${laneId}:`, message);
+      // Fail closed: without a durable archive of the previous acceptance,
+      // waking the old child would attach stale evidence to a new turn.
+      return { delivered: false, deferred: false, error: `旧一轮归档失败，尚未向原员工发送：${message}` };
+    }
+  }
   const root = liveAgent(ctx, lane.rootSessionId);
   if (!runtime || typeof runtime.sendMessage !== 'function' || !root) {
     store.patchLane(workspace, laneId, { status: 'failed', lastError: '原会话或子 Agent 运行时不在线，更新尚未送达', endedAt: new Date().toISOString() });
@@ -952,9 +969,11 @@ function ensureIntegrationLane(ctx, store, journal, continuity, workspace) {
   };
   const { lane } = store.addLane(workspace, newLaneInput(workspace, agent, { text: brief, rootSessionId: agent.id }, extra), { role: 'agent', name: '共驾台' });
   continuity.touchProject(workspace, store.load(workspace), c, { latest: '所有子任务已验收，已交给集成员工做最终端到端验证' });
-  // addLane queues/pump-schedules the real employee; the main session gets
-  // its normal tool return immediately and is woken again by the employee's
-  // report. No synthetic message is injected into the human conversation.
+  // addLane only queues the lane; explicitly kick the serialized scheduler so
+  // the integration employee really starts without waiting for an unrelated
+  // dispatch or host event. The main session still gets this tool return
+  // immediately and is woken again by the employee's report.
+  schedulePump(ctx, store, workspace);
   return lane;
 }
 
@@ -1628,15 +1647,15 @@ const ASK_DESCRIPTION =
   '答复自动回写简报并尝试送入本会话队列；accepted 仅表示已入队非已读。不自己回答、不替用户选择、不轮询。';
 
 const DISPATCH_DESCRIPTION =
-  '共驾台主会话专属协调工具：读懂原话、先用 codrive_spec 保存活设计，再把受影响切片分派给执行子 Agent；执行子会话禁调。' +
-  'create：给专属 title、brief（具体、忠于原话、不加要求）、绑定最新 specVersion、requirementIds（覆盖的有效需求）和可检查的 acceptance；若交付有多个独立验收口径，传 acceptanceItems（最多 30 条，建议带稳定 id、text 验收口径，可用 requirementId 精确绑定到本任务覆盖的一条需求）。后续 codrive_verify 必须用 checks 逐项提交这些 id 的 verdict、evidence（可选 note），不能用一整段总结代替。可选 dependsOn（依赖任务 id，挂起至上游完成）、priority（1–9，1 最高）；独立交付分开 create。' +
-  'update：给原执行者定向指示（targetLaneId 目标任务；text 缺省为原话；多目标写清切片），原话仍完整留 u 编号。veto：真正中断并取消目标任务；仅改方案用 update。priority：调整待启动顺序。clarify：记录需用户澄清什么（detail），不改原话。所有动作带本轮 utteranceId。';
-
+  '主会话专属协调工具；执行子会话禁调。先 codrive_spec 保存活设计再分派受影响切片。' +
+  'create：新建员工；填 title、brief（忠于原话）、最新 specVersion、requirementIds、可检查 acceptance；多条验收用 acceptanceItems（稳定 id、text、requirementId；codrive_verify 逐项 checks）。可选 dependsOn、priority（1–9，1最高）；独立交付分开。' +
+  'reuse：相关新切片先复用同工作区已完成空闲原员工：targetLaneId + 同 create 新切片字段，不新建。仅 kind=work、status=done 且有 ownerSessionId；running/parked/failed/cancelled、其他工作区拒绝。旧上下文、交接点、验收归档保留；本次验收重置 pending、重新取证。仅无合适员工、需并行、不适配/不可用或用户要新员工才 create；同步占用不并发，失败不自动新建。' +
+  'update：定向修订/追加（targetLaneId、text 默认原话）；已完成原员工也复用原会话并标明。veto 取消目标任务（仅改方案用 update）；priority 调待启动顺序；clarify 记录待澄清 detail，不改原话。带本轮 utteranceId。';
 const dispatchParameters = {
   type: 'object',
   properties: {
     utteranceId: { type: 'string' },
-    action: { type: 'string', enum: ['create', 'update', 'veto', 'priority', 'clarify'] },
+    action: { type: 'string', enum: ['create', 'reuse', 'update', 'veto', 'priority', 'clarify'] },
     targetLaneId: { type: 'string' },
     title: { type: 'string' },
     brief: { type: 'string' },
@@ -1784,8 +1803,10 @@ export function apply(ctx, config = {}) {
   const live = createLiveActivity();
   PREFS.set(ctx, prefs);
   // Enforced by the host before dispatch for the bound main session only.
-  // Hosts without ctx.tools.guard keep the prompt-only policy; never claim
-  // the guard was installed there.
+  // The model-direct outer PTC run_code bridge is the deliberate prompt-only
+  // exception needed to reach inner codrive_* bindings; every nested tool is
+  // guarded again. Hosts without ctx.tools.guard keep the prompt-only policy;
+  // never claim the guard was installed there.
   const primaryGuardAttached = attachPrimaryToolGuard(ctx, {
     prefs,
     paused: (sessionId) => isSessionPaused(ctx, sessionId),
@@ -2200,6 +2221,53 @@ export function apply(ctx, config = {}) {
           return `已创建 ${lane.id}「${lane.title}」（优先级 ${detail}）。${lane.dependsOn.length ? '依赖未完成前该任务真实挂起，上游完成后自动唤醒。' : '已交给运行时启动独立员工。'}这只是一次分派回执，不代表员工完成。下一步：立即用一句话告诉用户已分派给谁、下一步做什么，然后结束本轮把控制权让回用户，保持空闲；不要在本轮等待员工、亲自实现或跑测试。员工开始、阻塞/需拍板、完成/失败会汇报并唤醒你。`;
         }
         const target = typeof args.targetLaneId === 'string' ? args.targetLaneId.trim() : '';
+        if (args.action === 'reuse') {
+          if (!target) return 'codrive_dispatch 失败：action=reuse 需要 targetLaneId，指向同工作区中要复用的已完成原员工。';
+          const collab = journal.load(workspace);
+          const spec = currentSpec(collab);
+          if (!spec) return 'codrive_dispatch 失败：还没有活设计文档。请先保存当前设计，再复用原员工承接新切片。';
+          const specVersion = args.specVersion || spec.id;
+          if (specVersion !== spec.id) return `codrive_dispatch 失败：设计文档当前为 ${spec.id}，不能把复用的新切片绑到旧基线 ${String(specVersion).slice(0, 40)}；请先读取并基于最新版分派。`;
+          const requirementIds = Array.isArray(args.requirementIds) ? [...new Set(args.requirementIds.map((v) => String(v || '').trim()).filter(Boolean))] : [];
+          for (const rid of requirementIds) {
+            const req = spec.requirements.find((r) => r.id === rid);
+            if (!req) return `codrive_dispatch 失败：${spec.id} 中找不到需求 ${String(rid).slice(0, 40)}。`;
+            if (req.status !== 'active') return `codrive_dispatch 失败：需求 ${rid} 已在 ${spec.id} 撤回，不能继续下发；请核对墓碑与当前设计。`;
+          }
+          if (!requirementIds.length) return 'codrive_dispatch 失败：reuse 是新任务切片，必须声明本次覆盖的有效 requirementIds；旧验收已归档，不能沿用。若只是给原任务补充，请用 update。';
+          let acceptanceItems;
+          try { acceptanceItems = normalizeAcceptanceItems(args.acceptanceItems, requirementIds); }
+          catch (error) { if (error instanceof AcceptanceError) return `codrive_dispatch 失败：${error.message}`; throw error; }
+          const brief = typeof args.brief === 'string' && args.brief.trim() ? args.brief.trim() : typeof args.text === 'string' && args.text.trim() ? args.text.trim() : '';
+          if (!brief) return 'codrive_dispatch 失败：reuse 需要本次新切片的 brief（写清要原员工继续做什么、交付边界与验收；不要只写“继续”让旧验收冒充新任务）。';
+          const claimed = store.claimLaneReuse(workspace, target, {
+            title: args.title, brief, priority: args.priority, acceptance: args.acceptance,
+            acceptanceItems, requirementIds, specVersion, rootSessionId: utterance.rootSessionId, originUtteranceId: utterance.id,
+          }, actor);
+          const lane = claimed.lane;
+          const previous = claimed.previous;
+          const runtime = service(ctx, 'subagents');
+          const root = liveAgent(ctx, lane.rootSessionId);
+          let failure = '';
+          if (!runtime || typeof runtime.sendMessage !== 'function' || !root) failure = '原主会话或子 Agent 运行时不在线，未能唤醒原员工';
+          else {
+            try {
+              await runtime.sendMessage(root, lane.ownerSessionId, [{ type: 'text', text: reuseMessage(lane, previous, workspace.path) }], { signal: AbortSignal.timeout(45_000) });
+            } catch (error) { failure = errText(error); }
+          }
+          if (failure) {
+            logWarn(ctx, `[codrive] 复用原员工未送达 ${lane.id}:`, failure);
+            store.patchLane(workspace, lane.id, { status: 'failed', lastError: `复用续派未送达：${failure}`, endedAt: new Date().toISOString() }, `${lane.id} 复用原员工续派失败，未新建员工`);
+            const detail = `复用原员工 ${lane.ownerName}（${lane.ownerSessionId}）未送达：${failure}`;
+            store.recordDispatch(workspace, utterance.id, 'reuse', lane.id, detail);
+            receipt('reuse', lane.id, detail);
+            return `codrive_dispatch 失败：${lane.id} 未能唤醒原员工 ${lane.ownerName}（${lane.ownerSessionId}）承接新切片：${failure}。没有新建员工，也没有并发重派；本次切片标为失败，旧任务验收仍归档保留。不要当作已开工或已完成；请先向用户如实说明受阻，随后由你明确用 update 恢复同一员工或 create 新建员工重派。`;
+          }
+          const detail = `复用原员工 ${lane.ownerName}（${lane.ownerSessionId}），第 ${lane.runCount} 轮 / 第 ${lane.reuseCount} 次复用，不新建员工；${specVersion} ${requirementIds.join('、')}；切片：${brief.slice(0, 180)}`;
+          store.recordDispatch(workspace, utterance.id, 'reuse', lane.id, detail);
+          receipt('reuse', lane.id, detail);
+          return `已复用原员工 ${lane.ownerName}（会话 ${lane.ownerSessionId}）在 ${lane.id} 的原会话承接新任务切片「${lane.title}」，没有新建员工；这是第 ${lane.runCount} 轮执行 / 第 ${lane.reuseCount} 次复用，旧任务「${previous.title}」的结果、验收证据与交接点已归档保留，本次验收重新为 pending。新切片已交给运行时送达同一员工。这只是一次分派回执，不代表员工完成。下一步：立即用一句话告诉用户已复用哪位原员工、下一步做什么，然后结束本轮把控制权让回用户，保持空闲；不要在本轮等待员工、亲自实现、重派新员工或跑测试。员工汇报会唤醒你。`;
+        }
         if (!target) return `codrive_dispatch 失败：action=${args.action} 需要 targetLaneId。`;
         if (args.action === 'update') {
           const directive = typeof args.text === 'string' && args.text.trim() ? args.text.trim() : utterance.text;
@@ -2212,7 +2280,10 @@ export function apply(ctx, config = {}) {
           store.recordDispatch(workspace, utterance.id, 'update', lane.id, detail);
           receipt('update', lane.id, `${detail}${directive !== utterance.text ? `；主会话下发切片：${directive.slice(0, 240)}` : ''}`);
           const fresh = store.load(workspace).lanes.find((l) => l.id === lane.id);
-          return `已把用户原话完整记到 ${lane.id}（${LANE_STATUSES[fresh.status] ?? fresh.status}）：${detail}。没有改写原话。下一步：立即用一句话向用户说明已更新给谁、下一步做什么，然后结束本轮保持空闲，不等员工或亲自执行；员工汇报会唤醒你验收。`;
+          const reused = delivery.delivered && ['update', 'reuse'].includes(fresh.lastReuse?.mode) ? `本次复用原员工 ${fresh.ownerName}（${fresh.ownerSessionId}）在原会话继续，没有新建员工（累计复用 ${fresh.reuseCount} 次）。` : '';
+          const wakeFailed = delivery.error && fresh.lastReuse?.mode === 'update' ? `本次尝试复用原员工 ${fresh.ownerName}（${fresh.ownerSessionId}）未送达，不当作已开工；旧一轮验收已归档保留，当前不沿用为已通过。` : '';
+          const retryHint = delivery.error ? '请如实向用户说明原员工暂未收到更新及原因，不要声称它已开始或完成；可按原话重新尝试 update 唤醒同一员工，或确认确实无法恢复后再由你决定是否 create 新员工重派。' : '立即用一句话向用户说明已更新给谁、下一步做什么，然后结束本轮保持空闲，不等员工或亲自执行；员工汇报会唤醒你验收。';
+          return `已把用户原话完整记到 ${lane.id}（${LANE_STATUSES[fresh.status] ?? fresh.status}）：${detail}。${reused}${wakeFailed}没有改写原话。下一步：${retryHint}`;
         }
         if (args.action === 'veto') {
           const { lane } = store.vetoLane(workspace, target, utterance.text, human);
@@ -2227,7 +2298,7 @@ export function apply(ctx, config = {}) {
           receipt('priority', lane.id, `优先级 P${lane.priority}`);
           return `已将 ${lane.id}「${lane.title}」优先级设为 P${lane.priority}（1 最高）。下一步：用一句话告知用户并结束本轮保持空闲，不等员工或亲自执行。`;
         }
-        return 'codrive_dispatch 失败：action 必须是 create / update / veto / priority。';
+        return 'codrive_dispatch 失败：action 必须是 create / reuse / update / veto / priority / clarify。';
       } catch (error) {
         if (error instanceof CoDriveError) return `codrive_dispatch 失败：${error.message}`;
         logWarn(ctx, '[codrive] codrive_dispatch 内部错误:', errText(error));

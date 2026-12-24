@@ -576,6 +576,10 @@ window.__ModuleLoader__.load({
 .cdv-live-elapsed{margin-left:auto;font-size:11px;color:var(--dsw-alias-label-tertiary,#8a94a3);font-variant-numeric:tabular-nums;}
 .cdv-live-text{flex-basis:100%;white-space:pre-wrap;overflow-wrap:anywhere;max-height:5em;overflow:auto;color:var(--dsw-alias-label-primary,#1f2328);}
 .cdv-lane-meta{display:flex;align-items:center;gap:6px;flex-wrap:wrap;font-size:11.5px;line-height:1.5;color:var(--dsw-alias-label-tertiary,#8a94a3);}
+.cdv-reuse-history{margin-top:7px;padding:7px 9px;border-radius:8px;border:1px dashed rgba(96,165,250,.38);background:rgba(59,130,246,.055);font-size:11.5px;line-height:1.6;color:var(--dsw-alias-label-secondary,#57606a);}
+.cdv-reuse-history summary{cursor:pointer;font-weight:600;color:var(--dsw-alias-label-primary,#1f2328);}
+.cdv-reuse-round{display:flex;flex-direction:column;gap:2px;margin-top:6px;padding-top:6px;border-top:1px solid rgba(96,165,250,.18);word-break:break-word;}
+.cdv-page[data-compact="true"] .cdv-reuse-history{display:none;}
 .cdv-lane-output{font-size:12.5px;line-height:1.68;white-space:pre-wrap;word-break:break-word;overflow-wrap:anywhere;max-height:260px;overflow-y:auto;padding:9px 10px;border-radius:9px;background:var(--dsw-alias-bg-layer-2,rgba(128,128,128,.07));color:var(--dsw-alias-label-primary,#1f2328);}
 .cdv-lane-updates{display:flex;flex-direction:column;gap:5px;padding-top:7px;border-top:1px dashed var(--dsw-alias-border-l2,rgba(128,128,128,.22));}
 .cdv-lane-update{display:flex;align-items:flex-start;gap:7px;font-size:12px;line-height:1.55;color:var(--dsw-alias-label-secondary,#5b6472);word-break:break-word;}
@@ -1937,7 +1941,7 @@ window.__ModuleLoader__.load({
     // The human types only their own words. The host-side router decides whether
     // an existing lane needs a steer, a veto, a priority change, or a new child
     // Agent. The UI never asks the human to pre-classify a sentence.
-    const DISPATCH_LABELS = { create: '新建任务', update: '补充 / 修正', veto: '叫停', priority: '调整优先级', clarify: '需要向用户确认', note: '主会话已记录' };
+    const DISPATCH_LABELS = { create: '新建任务', reuse: '复用原员工', update: '补充 / 修正', veto: '叫停', priority: '调整优先级', clarify: '需要向用户确认', note: '主会话已记录' };
     const UTTERANCE_STATUS = {
       received: '已收到原文',
       routing: '正在理解并分派…',
@@ -2762,6 +2766,8 @@ window.__ModuleLoader__.load({
                 const laneBusy = (key) => busy === `${key}:${lane.id}`;
                 const waitingFor = Array.isArray(lane.dependsOn) && lane.dependsOn.length ? lane.dependsOn.join('、') : '';
                 const updates = Array.isArray(lane.updates) ? lane.updates : [];
+                const assignmentHistory = Array.isArray(lane.assignmentHistory) ? lane.assignmentHistory : [];
+                const lastReuse = lane.lastReuse && typeof lane.lastReuse === 'object' ? lane.lastReuse : null;
                 const live = lane.live && status === 'running' ? lane.live : null;
                 const livePhase = { starting: '正在启动', thinking: '正在思考', writing: '正在撰写进展', tool: '正在操作', 'tool-result': '正在整理结果', finishing: '正在收尾' }[live?.phase] || '正在处理';
                 const liveSeconds = live ? Math.max(0, Math.floor((live.elapsedMs || 0) / 1000)) : 0;
@@ -2775,6 +2781,7 @@ window.__ModuleLoader__.load({
                     h('span', { className: 'cdv-lane-title' }, lane.title),
                     h('span', { className: 'cdv-chip cdv-chip-neutral' }, `P${lane.priority}`),
                     h('span', { className: 'cdv-lane-status', 'data-status': status }, statusLabel),
+                    lane.reuseCount > 0 && h('span', { className: 'cdv-chip cdv-chip-brand', 'data-testid': `lane-reused-${lane.id}`, title: '本次任务由原有员工在原会话继续承接，没有新建子智能体' }, `↻ 复用原员工 · 第${lane.reuseCount}次`),
                     lane.specVersion && h('span', { className: 'cdv-chip cdv-chip-neutral', title: `绑定设计基线；需求 ${(lane.requirementIds || []).join('、') || '未指定'}` }, `${lane.specVersion} · ${(lane.requirementIds || []).join('、') || '基线'}`),
                     lane.verificationStatus === 'accepted' && h('span', { className: 'cdv-chip cdv-chip-certain', 'data-testid': `lane-verified-${lane.id}` }, '✓ 主会话已验收'),
                     lane.verificationStatus === 'stale' && h('span', { className: 'cdv-chip cdv-chip-medium', 'data-testid': `lane-stale-${lane.id}` }, '设计已变更 · 待复核'),
@@ -2809,6 +2816,7 @@ window.__ModuleLoader__.load({
                     'div',
                     { className: 'cdv-lane-meta' },
                     lane.ownerName && h('span', null, `执行者：${lane.ownerName}`),
+                    lastReuse && h('span', { 'data-testid': `lane-reuse-owner-${lane.id}` }, `复用原员工：${lastReuse.ownerName}（${lastReuse.ownerSessionId}）· 未新建员工`),
                     waitingFor && h('span', null, status === 'parked' ? `等待 ${waitingFor} 完成后自动启动` : `依赖：${waitingFor}`),
                     status === 'parked' && lane.parkReason === 'manual' && h('span', null, '已暂停，保留上下文，可随时恢复'),
                     lane.runCount > 0 && h('span', null, `已推进 ${lane.runCount} 轮`),
@@ -2832,6 +2840,22 @@ window.__ModuleLoader__.load({
                     'div',
                     { className: 'cdv-lane-updates' },
                     updates.slice(-4).map((u) => h('div', { key: u.id, className: 'cdv-lane-update' }, h('span', { className: 'cdv-lane-update-mark' }, u.delivered ? '✓ 已送达 Agent' : '… 等待送达'), h('span', null, u.text))),
+                  ),
+                  assignmentHistory.length > 0 && h(
+                    'details',
+                    { className: 'cdv-reuse-history', 'data-testid': `lane-reuse-history-${lane.id}` },
+                    h('summary', null, `已归档的此前任务（${assignmentHistory.length}）· 原员工复用保留历史，旧验收不替代本次`),
+                    assignmentHistory.slice().reverse().map((old, index) => h(
+                      'div',
+                      { key: `${old.archivedAt || old.round}-${index}`, className: 'cdv-reuse-round', 'data-testid': `lane-reuse-round-${lane.id}-${old.round || index + 1}` },
+                      h('b', null, `第 ${old.round || '?'} 轮 · ${old.title || '（无标题）'}`),
+                      h('span', null, `原结果：${old.resultStatus || '未报告'} · 原验收：${old.verificationStatus || 'pending'}${old.archivedAt ? ` · 归档于 ${fullTime(old.archivedAt)}` : ''}`),
+                      old.acceptance && h('span', null, `原验收说明：${old.acceptance}`),
+                      old.verification?.summary && h('span', null, `原验收总结：${old.verification.summary}`),
+                      old.verification?.evidence && h('span', null, `原验收证据：${old.verification.evidence}`),
+                      old.lastOutput && h('span', null, `原结果摘要：${excerpt(old.lastOutput, 500)}`),
+                      old.checkpoint && h('span', null, `原交接点 v${old.checkpoint.revision}：${old.checkpoint.summary}`),
+                    )),
                   ),
                   h(
                     'div',

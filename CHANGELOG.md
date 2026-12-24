@@ -2,6 +2,20 @@
 
 本文件记录共驾台的版本变更；较早版本的完整背景与验证记录保留在 [README](README.md)。
 
+## 0.34.2 — 2026-12-24
+
+### 优先复用已有员工，原会话承接新切片（r-38）
+
+- **复用成为默认路径。** `codrive_dispatch` 新增 `action:"reuse"`（`targetLaneId` + 同 `create` 的新切片字段），由 `lib/core.js:claimLaneReuse` 原子归档再让同一真实子会话经 `ctx.subagents.sendMessage` 承接；`update` 发给已完成员工也在送达时归档旧轮、复用原会话。提示现在列出已完成空闲的原员工并明确只有无合适员工、需并行、不适配／不可用、跨工作区或用户要求新员工时才新建。
+- **历史、验收与隔离。** `assignmentHistory` 原文保留旧轮任务、需求、验收、证据、结果、输出和交接点；本次 `runCount/reuseCount` 增加、结果与检查点清空、验收重新 `pending`，旧 `accepted` 或 `stale` 不冒充新证据。跨工作区、运行中／暂停／待启动／失败／已取消、只读集成任务均拒绝复用，不并发抢占。宿主唤醒失败明确报错、不当成功、不自动新建或并行重派；主会话可如实说明后用 `update` 重试或经判断后 `create`。未传新字段的 `create` 等调用向后兼容。
+- **回执与界面。** dispatch 回执写明复用哪位原员工及第几轮；任务卡显示「↻ 复用原员工 · 第 N 次」「没有新建员工」和默认折起的归档轮，含原结果与原验收（证据、总结、说明）。不产生新员工，不悄悄把复用记成新建。
+- **主会话守卫仍严格。** 保留 46 个精确拒绝名（含 `cua_run_code`、`fl_bash`、`send_message`、`plugin_manager`）；v0.34.2 仅让真实宿主 PTC 的外层 root `run_code` 通过，使其中 `codrive_*` 可用；程序内实际工具仍按名拒绝，外层只是提示约束，不是任意代码沙箱。
+- **回归与文档。** 新增 `test/reuse.test.mjs`、`test/primary-policy-ptc.test.mjs`，扩充 `test/orchestration.test.mjs`、`test/host.test.mjs` 与真实 React 19 + Edge `scripts/ui-smoke.mjs`（复用原员工与归档界面，同时保留 v0.34.1 折叠、v0.34.0 no-steer、直发复审、任务台、跨项目与更新回归）。`package.json`、README、MODIFYING 与 smoke `SMOKE_LATEST='0.34.3'` 同步；未修改 DSH 核心，不提交 `.research/`。
+
+### 验证
+
+- `npm run check` 通过；全量 `npm test` **157 项通过 / 0 失败**。真实 React 19 + 无头 Edge `npm run ui-smoke` 通过（`UI smoke OK v0.34.2`），验证复用原员工的归属徽标、归档旧验收不冒充本轮、默认折叠与既有回归。自动化宿主为确定性夹具，不宣称已启动真实模型员工或重载运行中宿主。
+
 ## 0.34.1 — 2026-12-24
 
 ### 跨项目任务中心整体默认折叠（r-29）

@@ -21,7 +21,7 @@ import { archiveResponse, makeUpdateArchive } from '../test/update-fixture.mjs';
 const here = dirname(fileURLToPath(import.meta.url));
 const project = dirname(here);
 const pkg = JSON.parse(readFileSync(join(project, 'package.json'), 'utf8'));
-const SMOKE_LATEST = '0.34.2'; // 模拟的远端新版必须严格新于本地 package.version
+const SMOKE_LATEST = '0.34.3'; // 模拟的远端新版必须严格新于本地 package.version
 const SMOKE_CURRENT = pkg.version;
 const edge = process.env.EDGE_PATH || 'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe';
 const reactDir = process.env.DSH_REACT_LIB || 'D:/DeepSeek Harness/resources/app/dsh/node_modules/@deepseek-ai/dsh-client-ui-react/lib';
@@ -1840,7 +1840,61 @@ try {
   assert.equal(await evaluate(`[...document.querySelectorAll('.cdv-project')].every((el) => el.open === false && el.querySelector('.cdv-project-body').childElementCount === 0)`), true, 'every workspace starts folded again after refresh, even though the outer center is explicitly reopened');
   assert.equal(await evaluate(`document.querySelector('[data-testid="artifact-space"]').textContent.includes('跨项目折叠回归产物')`), true, 'registered artifacts survive the refresh');
 
-  console.log('UI smoke OK v0.34.1: the whole cross-project center starts folded, its workspaces fold independently, live polling preserves both layers, drafts survive folding, and earlier UI regressions still pass.');
+  // v0.34.2: the real task desk distinguishes an explicitly reused employee
+  // from a newly created one, retains the archived round, and never pretends
+  // the old accepted result belongs to the new assignment.
+  const beforeReuse = await apiState();
+  const originalRound = beforeReuse.lanes.find((lane) => lane.id === 'l-1');
+  assert.equal(originalRound.status, 'done', 'the original worker is idle before reuse');
+  assert.ok(originalRound.ownerSessionId && originalRound.ownerName);
+  const oldTitle = originalRound.title;
+  const oldRoundNo = originalRound.runCount;
+  const activationsBeforeReuse = subagentRuntime.activations.size;
+  out = await tool('codrive_dispatch', {
+    utteranceId: 'u-2', action: 'reuse', targetLaneId: 'l-1', title: '设置页回归复验', priority: 2,
+    brief: '沿用原员工上下文，只复验设置页边界并提交本次证据。', acceptance: '本次复验通过',
+    requirementIds: ['r-1'], acceptanceItems: [{ id: 'reuse-color', requirementId: 'r-1', text: '复用后以本次截图验收暖蓝主按钮' }],
+  }, 'sess-ui');
+  assert.match(out, /已复用原员工/);
+  assert.match(out, /没有新建员工/);
+  const afterReuse = await apiState();
+  const reusedLane = afterReuse.lanes.find((lane) => lane.id === 'l-1');
+  assert.equal(subagentRuntime.activations.size, activationsBeforeReuse, 'reuse created no new subagent activation');
+  assert.equal(reusedLane.ownerSessionId, originalRound.ownerSessionId);
+  assert.equal(reusedLane.reuseCount, (originalRound.reuseCount || 0) + 1);
+  assert.equal(reusedLane.runCount, oldRoundNo + 1);
+  assert.equal(reusedLane.verification, null, 'the previous verdict is not carried into the new round');
+  assert.equal(reusedLane.verificationStatus, 'pending');
+  assert.equal(reusedLane.assignmentHistory.at(-1).title, oldTitle);
+  assert.equal(reusedLane.assignmentHistory.at(-1).verificationStatus, originalRound.verificationStatus);
+  assert.equal(reusedLane.assignmentHistory.at(-1).verification.summary, originalRound.verification.summary);
+  assert.equal(reusedLane.assignmentHistory.at(-1).verification.checks.length, originalRound.verification.checks.length);
+  assert.match(subagentRuntime.activations.get(reusedLane.ownerSessionId).messages.at(-1), /复用原员工承接新任务切片/);
+  await evaluate(`document.querySelector('[data-testid="tab-flow"]')?.click()`);
+  await waitFor('reused employee card mounts in the task desk', () => evaluate(`!!document.querySelector('[data-testid="lane-l-1"]') || [...document.querySelectorAll('.cdv-project-summary')].some((s) => { const c = s.closest('.cdv-project'); if (c.open) return false; s.click(); return true; })`));
+  await waitFor('reuse shows the same worker ownership, new round badge, and archived previous verdict and evidence', async () => (await apiState()).lanes.find((lane) => lane.id === 'l-1')?.reuseCount === reusedLane.reuseCount && evaluate(`(() => {
+    const card = document.querySelector('[data-testid="lane-l-1"]');
+    const badge = card?.querySelector('[data-testid="lane-reused-l-1"]');
+    const owner = card?.querySelector('[data-testid="lane-reuse-owner-l-1"]');
+    const history = card?.querySelector('[data-testid="lane-reuse-history-l-1"]');
+    const old = card?.querySelector('[data-testid="lane-reuse-round-l-1-${oldRoundNo}"]');
+    return !!card && badge?.textContent.includes('复用原员工 · 第${reusedLane.reuseCount}次')
+      && owner?.textContent.includes(${JSON.stringify(originalRound.ownerName)}) && owner.textContent.includes('未新建员工')
+      && history?.tagName === 'DETAILS' && history.open === false && !history.textContent.includes('新验收')
+      && history.querySelector('summary')?.textContent.includes('已归档的此前任务（1）')
+      && !!old && old.textContent.includes(${JSON.stringify(oldTitle)}) && old.textContent.includes(${JSON.stringify(`原结果：${originalRound.resultStatus || '未报告'} · 原验收：${originalRound.verificationStatus}`)})
+      && card.dataset.status === 'running' && !card.querySelector('[data-testid="lane-verified-l-1"]');
+  })()`));
+  await evaluate(`document.querySelector('[data-testid="lane-reuse-history-l-1"] summary').click()`);
+  await waitFor('opening archived rounds reveals the previous accepted result only as history', () => evaluate(`(() => {
+    const history = document.querySelector('[data-testid="lane-reuse-history-l-1"]');
+    const old = history?.querySelector('[data-testid="lane-reuse-round-l-1-${oldRoundNo}"]');
+    return history?.open === true && old?.textContent.includes(${JSON.stringify('原验收证据：' + originalRound.verification.evidence)}) && old.textContent.includes(${JSON.stringify('原验收总结：' + originalRound.verification.summary)}) && old.textContent.includes('原验收说明：真实截图确认主按钮为蓝色');
+  })()`));
+  assert.equal(await evaluate(`window.getComputedStyle(document.querySelector('[data-testid="lane-reuse-history-l-1"]')).display !== 'none'`), true, 'archived rounds are visible when expanded on the detailed desk');
+  assert.equal(afterReuse.lanes.find((lane) => lane.id === 'l-1').lastOutput, '', 'no stale current-round output is shown after reuse');
+
+  console.log('UI smoke OK v0.34.2: reusing an idle employee keeps the same worker and shows ownership plus archived rounds, the whole cross-project center still starts folded, and earlier UI regressions still pass.');
   console.log(`Final fixture v${st.version}: raw words=${(await apiState()).journal.rawCount}, design versions=${st.design.versions.length}, lanes=${st.lanes.length}, policy=${st.policy.mode}; ${prompts.length} prompts queued to main only.`);
 } catch (error) {
   console.error('UI smoke FAILED:', error.stack || error);

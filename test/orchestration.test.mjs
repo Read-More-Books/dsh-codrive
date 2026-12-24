@@ -36,6 +36,7 @@ function harness(options = {}) {
   const guards = [];
   const settlement = [];
   let seq = 0;
+  let settlementSeq = 0;
   const emit = (event, ...args) => listeners.get(event)?.(...args);
   if (options.liveInbox || options.humanInbox) {
     for (const id of ['sess-a', 'sess-b']) {
@@ -166,7 +167,9 @@ function harness(options = {}) {
     return { status, json: text ? JSON.parse(text) : null };
   };
   const execFor = (id) => ({ agent: sessions.get(id) });
-  const end = (childId, stopReason = 'completed', text = '') => {
+  // `again` models a later turn of the SAME already-existing child after the
+  // plugin resumed it with subagents.sendMessage; a first turn still settles once.
+  const end = (childId, stopReason = 'completed', text = '', again = false) => {
     const child = sessions.get(childId);
     const activation = activations.find((item) => item.childId === childId);
     const parent = child?.parentId ? sessions.get(child.parentId) : undefined;
@@ -174,10 +177,10 @@ function harness(options = {}) {
     // closing report to a parent-delivered child's direct parent before emitting
     // subagent/end. An idle parent is woken into a new native turn; a running
     // parent receives it in nextStep. This is NOT the real DSH runtime.
-    if (activation?.delivery === 'parent' && parent && !endedChildren.has(`settled:${childId}`)) {
+    if (activation?.delivery === 'parent' && parent && (again || !endedChildren.has(`settled:${childId}`))) {
       endedChildren.add(`settled:${childId}`);
       const message = {
-        id: `settlement-${childId}-${seq}`,
+        id: `settlement-${childId}-${++settlementSeq}`,
         role: 'user',
         source: { kind: 'agent', senderId: childId, senderName: activation.name },
         content: [{ type: 'text', text: `Agent ${activation.name} sent a message:\n${text || `(${stopReason}; no closing text)`}` }],
@@ -887,4 +890,289 @@ test('v0.34 bad-tools: malformed plugin arguments fail without dispatching or mu
   assert.match(routing, /重新生成合法 JSON 再试/);
   assert.match(routing, /重试或重派/);
   assert.match(routing, /不要把失败当成功/);
+});
+
+test('v0.34.1 reuse: an accepted idle employee is woken in the same lane for a related slice, with no new activation, while the idle PM first handles the appended human', async () => {
+  const h = harness({ guard: true, humanInbox: true, capacityLimit: 2 });
+  let st = await firstLane(h, '先实现登录页并跑测试。');
+  const main = h.sessions.get('sess-a');
+  main.status = 'idle';
+  const firstChild = h.activations[0].childId;
+  const firstWorkerName = h.activations[0].name;
+  assert.equal(st.lanes[0].ownerSessionId, firstChild);
+  // The employee executes, then the native settlement wakes the idle PM.
+  h.end(firstChild, 'completed', '完成：登录页可用，单测 12 passed。');
+  await h.waitFor(async () => (await h.stateOf()).lanes[0].status === 'done', 'first employee finishes');
+  assert.equal(main.wakeCount, 1);
+  assert.equal(main.inbox.nextTurn.at(-1), h.settlement[0].message);
+  finishMainTurn(h);
+  st = await h.stateOf();
+  assert.equal(st.lanes[0].resultStatus, 'completed');
+  assert.equal(st.lanes[0].verificationStatus, 'pending');
+  const oldEvidence = '第一轮验收：真实单测日志 12 passed，登录截图核对通过';
+  assert.match(await h.tools.get('codrive_verify').execute({ laneId: 'l-1', verdict: 'accepted', summary: '第一轮通过', evidence: oldEvidence }, h.execFor('sess-a')), /验收通过/);
+  await h.waitFor(() => h.activations.some((a) => a.label.includes('总控集成')), 'accepted work schedules its independent integration employee');
+  const baselineActivations = h.activations.length;
+  st = await h.stateOf();
+  assert.equal(st.lanes.find((l) => l.id === 'l-1').verificationStatus, 'accepted');
+  assert.equal(st.lanes.find((l) => l.id === 'l-1').verification.evidence, oldEvidence);
+  assert.equal(main.status, 'idle');
+
+  // The user sends a related new requirement while the old employee is idle,
+  // and the PM is idle too. It arrives as a normal native human turn.
+  const rawSecond = '登录成功后请把错误提示也改成中文，补对应测试；沿用刚才熟悉登录页的员工。';
+  await h.post('utterance', { sessionId: 'sess-a', text: rawSecond });
+  const human = nativeHumanMessage('human-related-slice', rawSecond);
+  nativeReceive(h, human);
+  assert.equal(main.wakeCount, 2, 'idle PM is woken naturally by the new user request');
+  assert.equal(main.inbox.nextTurn.at(-1), human);
+  assert.equal(main.status, 'running');
+  await saveDesign(h, { title: '登录页及中文错误提示', goals: ['登录可用', '错误提示中文化'], requirements: [
+    { id: 'r-1', text: '实现登录页并验证', kind: 'requirement', acceptance: '测试通过并汇报', sources: ['u-1'] },
+    { id: 'r-2', text: '登录失败的错误提示改为中文并验证', kind: 'requirement', acceptance: '中文错误提示有测试证据', sources: ['u-2'] },
+  ] }, { parentVersion: 'spec-v1', changeKind: 'amend', changeSummary: '追加中文错误提示切片', sourceUtteranceIds: ['u-2'] });
+  const sentBefore = h.sent.length;
+  const started = performance.now();
+  const reused = await h.tools.get('codrive_dispatch').execute({
+    utteranceId: 'u-2', action: 'reuse', targetLaneId: 'l-1', title: '错误提示中文化',
+    brief: '沿用原员工对登录页的上下文，只改错误提示为中文并补测试；不要重做已完成登录功能。',
+    acceptance: '中文错误提示有对应测试且实际通过', requirementIds: ['r-2'],
+    acceptanceItems: [{ id: 'zh-error-test', text: '中文错误提示的自动化测试实际通过', requirementId: 'r-2' }],
+  }, h.execFor('sess-a'));
+  const elapsed = performance.now() - started;
+  assert.match(reused, new RegExp(`已复用原员工 ${firstWorkerName}（会话 ${firstChild}）`));
+  assert.match(reused, /在 l-1 的原会话承接新任务切片「错误提示中文化」/);
+  assert.match(reused, /没有新建员工/);
+  assert.match(reused, /第 2 轮执行 \/ 第 1 次复用/);
+  assert.match(reused, /旧任务「实现登录页」的结果、验收证据与交接点已归档保留/);
+  assert.match(reused, /不代表员工完成/);
+  assert.match(reused, /立即用一句话告诉用户已复用哪位原员工.*结束本轮.*保持空闲/);
+  assert.match(reused, /不要在本轮等待员工、亲自实现、重派新员工或跑测试/);
+  assert.ok(elapsed < 500, `reuse dispatch returns on host acceptance, not employee completion (${elapsed}ms)`);
+  assert.equal(h.sent.length, sentBefore + 1, 'exactly one directive is addressed to the old child');
+  assert.equal(h.sent.at(-1).targetId, firstChild);
+  assert.equal(h.sent.at(-1).senderId, 'sess-a');
+  assert.match(h.sent.at(-1).text, /复用原员工承接新任务切片/);
+  assert.match(h.sent.at(-1).text, /本次任务标题】错误提示中文化/);
+  assert.match(h.sent.at(-1).text, /对应设计基线 spec-v2；覆盖需求 r-2/);
+  assert.match(h.sent.at(-1).text, /沿用原员工对登录页的上下文/);
+  assert.match(h.sent.at(-1).text, /zh-error-test.*中文错误提示的自动化测试实际通过/);
+  assert.match(h.sent.at(-1).text, /上一项已完成的任务：「实现登录页」/);
+  assert.equal(h.activations.length, baselineActivations, 'reuse never starts a new employee activation');
+  assert.equal(h.settlement.length, 1, 'no new employee has completed when dispatch returns');
+  assert.deepEqual(h.cancels, [], 'no auto-cancel');
+  assert.deepEqual(h.interrupts, [], 'no interrupt of the old employee or anyone else');
+
+  st = await h.stateOf();
+  const lane = st.lanes.find((l) => l.id === 'l-1');
+  assert.equal(st.lanes.filter((l) => l.ownerSessionId === firstChild).length, 1);
+  assert.equal(lane.id, 'l-1');
+  assert.equal(lane.ownerSessionId, firstChild);
+  assert.equal(lane.ownerName, firstWorkerName, 'the same named employee continues');
+  assert.equal(lane.kind, 'work');
+  assert.equal(lane.status, 'running');
+  assert.equal(lane.runCount, 2);
+  assert.equal(lane.reuseCount, 1);
+  assert.equal(lane.title, '错误提示中文化');
+  assert.equal(lane.specVersion, 'spec-v2');
+  assert.deepEqual(lane.requirementIds, ['r-2']);
+  assert.equal(lane.acceptance, '中文错误提示有对应测试且实际通过');
+  assert.deepEqual(lane.acceptanceItems.map((item) => item.id), ['zh-error-test']);
+  assert.equal(lane.originUtteranceId, 'u-2');
+  assert.equal(lane.resultStatus, null);
+  assert.equal(lane.verificationStatus, 'pending', 'old acceptance cannot pass the new slice');
+  assert.equal(lane.verification, null);
+  assert.equal(lane.checkpoint, null);
+  assert.equal(lane.lastOutput, '');
+  assert.equal(lane.lastReuse.mode, 'reuse');
+  assert.equal(lane.lastReuse.ownerSessionId, firstChild);
+  assert.equal(lane.lastReuse.previousVerificationStatus, 'accepted');
+  assert.equal(lane.lastReuse.updateId, undefined);
+  assert.equal(lane.assignmentHistory.length, 1);
+  const archived = lane.assignmentHistory[0];
+  assert.equal(archived.title, '实现登录页');
+  assert.equal(archived.verificationStatus, 'accepted');
+  assert.equal(archived.resultStatus, 'accepted');
+  assert.equal(archived.verification.summary, '第一轮通过');
+  assert.equal(archived.verification.evidence, oldEvidence);
+  assert.match(archived.lastOutput, /完成：登录页可用/);
+  assert.deepEqual(st.utterances.find((u) => u.id === 'u-2').text, rawSecond, 'user raw words are unchanged');
+  assert.ok(st.events.some((event) => event.type === 'lane_reused' && /复用原员工/.test(event.text) && /不新建员工/.test(event.text)));
+  // Dispatch returned immediately; the PM can now give its one-line status and become idle again.
+  finishMainTurn(h);
+  assert.equal(main.status, 'idle');
+
+  // A second, unrelated human follow-up is also accepted while the SAME
+  // original child is still busy on its reused turn.
+  const interruption = nativeHumanMessage('human-while-reused-child-busy', '另外把回归测试清单发我，先别改其他模块。');
+  nativeReceive(h, interruption);
+  assert.equal(main.wakeCount, 3, 'idle PM accepts another human although the reused employee is running');
+  assert.equal(main.inbox.nextTurn.at(-1), interruption);
+  assert.equal(main.status, 'running');
+  assert.equal(st.lanes.find((l) => l.id === 'l-1').status, 'running', 'employee is genuinely still running');
+  assert.deepEqual(h.cancels, []);
+  assert.ok(h.inbox.every((entry) => entry.message.source.kind !== 'user'), 'no human message was moved to steer/followup');
+  finishMainTurn(h);
+
+  // The SAME child settles a second time; the native notification wakes the idle PM.
+  const newEvidence = '第二轮验收：中文错误提示自动化测试 3 passed，旧登录测试仍通过';
+  h.end(firstChild, 'completed', '完成新切片：错误提示已中文化，新增测试 3 passed，旧测试仍通过。', true);
+  assert.equal(h.settlement.length, 2);
+  assert.equal(h.settlement[1].childId, firstChild);
+  assert.equal(h.settlement[1].parentId, 'sess-a');
+  assert.equal(main.wakeCount, 4, 'settlement from the reused original child wakes the idle PM');
+  assert.equal(main.status, 'running');
+  assert.equal(main.inbox.nextTurn.at(-1), h.settlement[1].message);
+  assert.equal(main.inbox.nextTurn.at(-1).source.senderId, firstChild);
+  assert.match(main.inbox.nextTurn.at(-1).content[0].text, /完成新切片：错误提示已中文化/);
+  assert.equal(h.activations.length, baselineActivations, 'still no new activation after the reused child finishes');
+  st = await h.stateOf();
+  assert.equal(st.lanes.find((l) => l.id === 'l-1').status, 'done');
+  assert.equal(st.lanes.find((l) => l.id === 'l-1').resultStatus, 'completed');
+  assert.equal(st.lanes.find((l) => l.id === 'l-1').verificationStatus, 'pending');
+  assert.equal(st.lanes.find((l) => l.id === 'l-1').assignmentHistory[0].verification.evidence, oldEvidence);
+  finishMainTurn(h);
+  assert.match(await h.tools.get('codrive_verify').execute({ laneId: 'l-1', verdict: 'accepted', summary: '新切片通过', evidence: newEvidence, checks: [{ itemId: 'zh-error-test', verdict: 'accepted', evidence: 'zh 测试文件实际输出 3 passed' }] }, h.execFor('sess-a')), /验收通过/);
+  st = await h.stateOf();
+  const finalLane = st.lanes.find((l) => l.id === 'l-1');
+  assert.equal(finalLane.verification.evidence, newEvidence);
+  assert.equal(finalLane.verification.checks[0].itemId, 'zh-error-test');
+  assert.equal(finalLane.reuseCount, 1);
+  assert.equal(finalLane.assignmentHistory.length, 1);
+  assert.equal(finalLane.assignmentHistory[0].verification.evidence, oldEvidence, 'new acceptance did not overwrite archived old evidence');
+  assert.equal(finalLane.assignmentHistory[0].title, '实现登录页');
+  assert.equal(finalLane.title, '错误提示中文化');
+  assert.equal(finalLane.ownerSessionId, firstChild);
+});
+
+test('v0.34.1 reuse: updating a finished employee archives its accepted round, reuses the same child, and a failed wake never claims started or leaves the old verdict current', async () => {
+  const h = harness({ guard: true, humanInbox: true, capacityLimit: 2 });
+  await firstLane(h, '先实现登录页并验证。');
+  const main = h.sessions.get('sess-a');
+  main.status = 'idle';
+  const child = h.activations[0].childId;
+  const workerName = h.activations[0].name;
+  h.end(child, 'completed', '第一轮完成：登录校验通过，单测 12 passed。');
+  await h.waitFor(async () => (await h.stateOf()).lanes[0].status === 'done', 'employee finishes first turn');
+  assert.equal(main.wakeCount, 1);
+  finishMainTurn(h);
+  const oldEvidence = '第一轮真实测试输出：12 passed';
+  assert.match(await h.tools.get('codrive_verify').execute({ laneId: 'l-1', verdict: 'accepted', summary: '第一轮通过', evidence: oldEvidence }, h.execFor('sess-a')), /验收通过/);
+  await h.waitFor(() => h.activations.some((a) => a.label.includes('总控集成')), 'accepted work schedules its independent integration employee');
+  const baselineActivations = h.activations.length;
+  assert.equal((await h.stateOf()).lanes[0].verificationStatus, 'accepted');
+
+  const rawDirective = '刚才登录页的空格校验还漏了全角空格；请在同一员工继续修好并补测试。';
+  await h.post('utterance', { sessionId: 'sess-a', text: rawDirective });
+  await saveDesign(h, { title: '登录页及边界修复', goals: ['登录可用', '修复空格边界'], requirements: [
+    { id: 'r-1', text: '实现登录页并验证', kind: 'requirement', acceptance: '测试通过并汇报', sources: ['u-1'] },
+    { id: 'r-2', text: '修复登录空格边界并补测试', kind: 'requirement', acceptance: '边界测试实际通过', sources: ['u-2'] },
+  ] }, { parentVersion: 'spec-v1', changeKind: 'amend', changeSummary: '追加空格边界修复', sourceUtteranceIds: ['u-2'] });
+  const oldState = await h.stateOf();
+  assert.equal(oldState.lanes.find((l) => l.id === 'l-1').verification.evidence, oldEvidence, 'amend does not erase accepted evidence');
+
+  const before = performance.now();
+  const updated = await h.tools.get('codrive_dispatch').execute({ utteranceId: 'u-2', action: 'update', targetLaneId: 'l-1', text: '只修复登录空格边界（包含全角空格），补自动化测试并重新取证。' }, h.execFor('sess-a'));
+  assert.ok(performance.now() - before < 500, 'update returns on wake acceptance');
+  assert.match(updated, /已把用户原话完整记到 l-1/);
+  assert.match(updated, /本次复用原员工 .*在原会话继续，没有新建员工（累计复用 1 次）/);
+  assert.match(updated, /没有改写原话/);
+  assert.match(updated, /结束本轮保持空闲/);
+  assert.equal(h.sent.length, 1);
+  assert.equal(h.sent[0].targetId, child);
+  assert.match(h.sent[0].text, /只修复登录空格边界/);
+  assert.equal(h.activations.length, baselineActivations, 'no new employee for a done-worker update');
+  assert.deepEqual(h.cancels, []);
+  let st = await h.stateOf();
+  let lane = st.lanes.find((l) => l.id === 'l-1');
+  assert.equal(st.utterances.find((u) => u.id === 'u-2').text, rawDirective, 'raw user message stays immutable');
+  assert.equal(lane.id, 'l-1');
+  assert.equal(lane.ownerSessionId, child);
+  assert.equal(lane.ownerName, workerName);
+  assert.equal(lane.updates.length, 1);
+  assert.equal(lane.updates[0].text, '只修复登录空格边界（包含全角空格），补自动化测试并重新取证。', 'the main scoped directive is delivered');
+  assert.equal(lane.updates[0].delivered, true);
+  assert.equal(lane.status, 'running');
+  assert.equal(lane.runCount, 2);
+  assert.equal(lane.reuseCount, 1);
+  assert.equal(lane.lastReuse.mode, 'update');
+  assert.equal(lane.lastReuse.updateId, lane.updates[0].id);
+  assert.equal(lane.resultStatus, null);
+  assert.equal(lane.verificationStatus, 'pending');
+  assert.equal(lane.verification, null);
+  assert.equal(lane.lastOutput, '');
+  assert.equal(lane.assignmentHistory.length, 1);
+  assert.equal(lane.assignmentHistory[0].title, '实现登录页');
+  assert.equal(lane.assignmentHistory[0].verificationStatus, 'accepted');
+  assert.equal(lane.assignmentHistory[0].verification.evidence, oldEvidence);
+  assert.match(lane.assignmentHistory[0].lastOutput, /第一轮完成/);
+  assert.equal(st.lanes.filter((l) => l.ownerSessionId === child).length, 1);
+  assert.ok(st.events.some((event) => event.type === 'lane_reused' && /按主会话的补充指示继续处理/.test(event.text)));
+
+  const newEvidence = '第二轮真实测试输出：边界测试 4 passed，全部 16 passed';
+  h.end(child, 'completed', '第二轮完成：全角/半角空格边界已修复，新增 4 条测试通过。', true);
+  assert.equal(h.settlement.length, 2);
+  assert.equal(h.settlement[1].childId, child);
+  assert.equal(main.wakeCount, 2, 'second settlement of same child wakes the idle PM');
+  finishMainTurn(h);
+  assert.match(await h.tools.get('codrive_verify').execute({ laneId: 'l-1', verdict: 'accepted', summary: '边界修复通过', evidence: newEvidence }, h.execFor('sess-a')), /验收通过/);
+  st = await h.stateOf();
+  lane = st.lanes.find((l) => l.id === 'l-1');
+  assert.equal(lane.verification.evidence, newEvidence);
+  assert.equal(lane.assignmentHistory[0].verification.evidence, oldEvidence);
+  assert.equal(lane.reuseCount, 1);
+  assert.equal(h.activations.length, baselineActivations);
+
+  // Failure path: the transport rejects when updating another finished
+  // employee. The old acceptance is already safely archived, the lane is
+  // failed (not running/done), nothing is reported as acknowledged, and a
+  // retry wakes exactly the same original child without creating an employee.
+  const failureRaw = '再修一个已验收任务的遗漏，只改它对应的提示文本。';
+  await h.post('utterance', { sessionId: 'sess-a', text: failureRaw });
+  const savedSend = h.subagents.sendMessage.bind(h.subagents);
+  const wakes = [];
+  h.subagents.sendMessage = async (sender, targetId, content, opts) => {
+    wakes.push(targetId);
+    throw new Error('simulated host wake transport unavailable');
+  };
+  const failed = await h.tools.get('codrive_dispatch').execute({ utteranceId: 'u-3', action: 'update', targetLaneId: 'l-1', text: '只修改提示文本并重新执行对应测试。' }, h.execFor('sess-a'));
+  assert.match(failed, /已把用户原话完整记到 l-1（遇到错误）/);
+  assert.match(failed, /已保存但暂未送达：simulated host wake transport unavailable/);
+  assert.match(failed, /本次尝试复用原员工 .*未送达，不当作已开工；旧一轮验收已归档保留，当前不沿用为已通过/);
+  assert.match(failed, /请如实向用户说明原员工暂未收到更新/);
+  assert.doesNotMatch(failed, /在原会话继续，没有新建员工/);
+  assert.deepEqual(wakes, [child], 'only the original child was attempted once');
+  assert.equal(h.activations.length, baselineActivations, 'failed update spawns no replacement employee');
+  st = await h.stateOf();
+  lane = st.lanes.find((l) => l.id === 'l-1');
+  assert.equal(lane.status, 'failed');
+  assert.match(lane.lastError, /更新未送达：simulated host wake transport unavailable/);
+  assert.equal(lane.verificationStatus, 'pending');
+  assert.equal(lane.verification, null);
+  assert.equal(lane.resultStatus, null);
+  assert.equal(lane.assignmentHistory.length, 2, 'the second accepted round is also archived before the failed wake');
+  assert.equal(lane.assignmentHistory[1].verification.evidence, newEvidence);
+  assert.equal(lane.assignmentHistory[0].verification.evidence, oldEvidence);
+  assert.equal(lane.updates.at(-1).delivered, false);
+  assert.equal(lane.updates.at(-1).id, 'l-1-u2');
+  assert.equal(st.utterances.find((u) => u.id === 'u-3').text, failureRaw, 'the failed wake did not swallow the raw user words');
+
+  h.subagents.sendMessage = savedSend;
+  await h.post('utterance', { sessionId: 'sess-a', text: '刚才只是送达失败；请重新尝试把上一条修复交给同一原员工。' });
+  const retried = await h.tools.get('codrive_dispatch').execute({ utteranceId: 'u-4', action: 'update', targetLaneId: 'l-1' }, h.execFor('sess-a'));
+  assert.match(retried, /本次复用原员工 .*在原会话继续，没有新建员工（累计复用 2 次）/);
+  assert.equal(h.sent.length, 2, 'the failed wake is not counted as sent; the retry sends only the new directive');
+  assert.equal(h.sent[1].targetId, child);
+  assert.match(h.sent[1].text, /刚才只是送达失败/);
+  assert.equal(h.activations.length, baselineActivations);
+  st = await h.stateOf();
+  lane = st.lanes.find((l) => l.id === 'l-1');
+  assert.equal(lane.status, 'running');
+  assert.equal(lane.ownerSessionId, child);
+  assert.equal(lane.lastReuse.mode, 'update');
+  assert.equal(lane.verificationStatus, 'pending');
+  assert.equal(lane.assignmentHistory.length, 2);
+  assert.equal(lane.assignmentHistory[0].verification.evidence, oldEvidence);
+  assert.equal(lane.assignmentHistory[1].verification.evidence, newEvidence);
+  assert.equal(h.activations.length, baselineActivations, 'recovery still uses the original employee');
 });

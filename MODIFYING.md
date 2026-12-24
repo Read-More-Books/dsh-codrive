@@ -1,9 +1,20 @@
 
-# dsh-codrive 修改地图（v0.34.1）
+# dsh-codrive 修改地图（v0.34.2）
 
-> 基线：2026-12-24，`package.json` 0.34.0，Node v26.15.0。当前行为只以本文件顶部「v0.34.0」为准；下方 v0.33.0、v0.32.0、v0.31.0、v0.30.0 及更早都是历史地图，行号与测试数字会漂移。**自动取消（v0.31.0）与优先抬升／插话／送达回执（v0.30–v0.33）均已被 v0.34.0 彻底移除，不能按旧地图恢复。**旧「发送前预审拦截、自动校订、选项签收」整条路径也早已退出 Enter 流程，旧数据只留追溯。
+> 基线：2026-12-24，`package.json` 0.34.2，Node v26.15.0。当前行为只以本文件顶部「v0.34.2」及仍有效的「v0.34.1／v0.34.0」为准；下方 v0.33.0、v0.32.0、v0.31.0、v0.30.0 及更早都是历史地图，行号与测试数字会漂移。**自动取消（v0.31.0）与优先抬升／插话／送达回执（v0.30–v0.33）均已被 v0.34.0 彻底移除，不能按旧地图恢复。**旧「发送前预审拦截、自动校订、选项签收」整条路径也早已退出 Enter 流程，旧数据只留追溯。
 
 > v0.34.1 增量（2026-12-24）：`package.json` 已升为 **0.34.1**；最新 UI 交互地图是下方「v0.34.1：跨项目任务中心整体默认折叠」。v0.34.0 的主会话、员工与更新行为仍有效，历史小节中“当前版本 0.34.0／smoke 最新值 0.34.1／测试 144 项”等数字仅保留为那一版的记录。
+
+> v0.34.2 增量（2026-12-24）：`package.json` 升为 **0.34.2**；顶部新增「v0.34.2：优先复用已有员工」是复用 API 与数据地图，也是 `PRIMARY_BLOCKED_TOOLS`／PTC 例外的当前口径。v0.34.1 的整中心折叠地图与 v0.34.0 的 no-steer、员工汇报、坏工具边界仍有效；历史小节的旧测试数字不作当前基线。
+
+## v0.34.2：优先复用已有员工（r-38）
+
+- **选择规则与提示。** `lib/coordinator.js:mainRoutingPrompt` 从当前 `coreState` 筛出 `kind !== 'integration'`、`status === 'done'` 且有 `ownerSessionId/ownerName` 的原员工，列出编号、标题、原员工、上次验收、基线、已复用次数；提示明确先判断相关性再 `codrive_dispatch action:"reuse"`，只有无合适员工、需并行、不适配／不可用、跨工作区或用户明确要求新员工才 `create`。`renderBrief`／`renderQueueReport` 与 `lib/core.js` 的任务卡文本同步标出原员工、已复用次数、最近复用模式；不改用户原话，不把旧验收当本次通过。
+- **原子归档与状态机（`lib/core.js`）。** `claimLaneReuse` 校验工作区根、`kind:"work"`、状态 `done` 与原 owner；保存 `previous` 快照（本轮任务、需求、验收项、结果、输出、错误、验收与历史、检查点与历史、原话、时间）到有限长的 `assignmentHistory`；随后同对象进入新一轮：标题／brief／priority／specVersion／requirements／acceptance（items）取新切片，`status:"running"`、`runCount+1`、`reuseCount+1`、清空本次结果与输出、`verification=null`、`verificationStatus:"pending"`、清本检查点与 relay，写 `lastReuse:{mode:"reuse",...}` 及 `lane_reused` 事件。`noteLaneReuse` 为已完成员工收到 `update` 时执行同目的归档，保留原任务字段只重置本次运行态，记 `mode:"update"`。`load` 对旧档补默认 `assignmentHistory:[]`、`reuseCount:0`、`lastReuse:null`。归档上限在 `LIMITS.assignmentsPerLane`，不要把大输出、文件内容或全量原文复制进归档，原会话上下文仍由宿主保有。
+- **真实续派（`index.js`）。** `codrive_dispatch` 的路由分支在参数校验后调用 `store.claimLaneReuse`，再用 `ctx.subagents.sendMessage(root, lane.ownerSessionId, reuseMessage(lane, previous, workspace.path))`；`lib/coordinator.js:reuseMessage` 是新切片载荷，明确同员工、同会话、第几轮与归档说明，不伪装成新的用户原话。成功写 `recordDispatch/receipt` 并给出「已复用原员工 … 没有新建员工」；失败将当前轮标 `failed` 并返回明确失败+重试/重派指引，不自动 create。`update` 走原有 `addLaneUpdate`→`deliverLaneUpdate`：待启动／挂起只存不唤醒；运行中只补充；`done` 时先 `noteLaneReuse` 再发送更新原话，失败时保持非通过、不当开工。`veto` 旧行为不变。`codrive_dispatch` schema 增加 `reuse` 枚举（`dispatchParameters`），其余字段不加必填，不破坏旧 `create/update/veto/priority/clarify` 调用。
+- **RPC 与侧栏（`client.js`）。** 任务卡头部在 `laneLastReuse(lane)`（复用或 update 续派人）时显示 `data-testid="lane-reused-<id>"` 的复用徽标、「没有新建员工」的 owner 行与默认关闭的归档 `details`；仅已归档轮展开后显示旧标题、原结果与原验收状态、`原验收证据／总结／说明`与旧验收历史说明，当前验收仍只看当前 `checks`。归档随 `assignmentHistory` 下发，不新增存储通道；没有归档或未复用不改变旧卡。相关样式只用现有设计 token。
+- **守卫（`lib/primary-policy.js`）。** 46 个精确名继续拒绝绑定主会话的调用，`cua_run_code`、`fl_bash`、`send_message`／`session_send_message`、`plugin_manager` 等均在名单内；员工及未绑定会话不拦截。新增 `isPrimaryPtcGateway(exec)`：只认真实宿主 root `run_code`（无 parent、注册 definition、`callId===rootCallId`、带 token）；外部 `run_code` 拒绝、程序内每个嵌套工具再经同一 guard 检查，故协调调用可用而实现／等待工具仍拒。外层仅 prompt-only，不能按源码审计或做 OS 沙箱，`cua_run_code` 等绝不当作协调网关。新增真实 `Context/ToolsService` 测试 `test/primary-policy-ptc.test.mjs`；该测试是宿主真实工具栈回归，不声称由本次改动重载了线上宿主。
+- **测试与发布。** `test/reuse.test.mjs` 覆盖规则、状态机、归档、隔离与失败不换人；`test/orchestration.test.mjs`／`test/host.test.mjs` 用真实形状的确定性宿主夹具覆盖提示、dispatch、原会话续派、已完成 update、失败不新建和旧调用兼容；真实模型员工的往返没有被本仓库自动启动，安装宿主源码的恢复／唤醒边界只作人工审查记录。`scripts/ui-smoke.mjs` 用真实 React 19 + Edge 在已完成的原员工上执行 `codrive_dispatch reuse`，断言同一 owner／同一 activation 数、轮次计数、待验收重置、原结果归档、旧验收状态／证据展示与默认关闭历史，并保留整中心折叠和 v0.34.0 no-steer 既有回归；`SMOKE_LATEST='0.34.3'` 防止本机版本被误判为最新。最终实测数字见 README 验证记录与 CHANGELOG，文档和 `package.json` 同步为 0.34.2。
 
 ## v0.34.1：跨项目任务中心整体默认折叠（r-29）
 

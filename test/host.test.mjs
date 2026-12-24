@@ -111,7 +111,7 @@ test('tool schemas stay compact while keeping every public action, field and bou
   assert.deepEqual(h.tools.get('codrive_brief').parameters.properties.kind.enum, ['constraint', 'decision', 'contract', 'artifact', 'note']);
   assert.deepEqual(h.tools.get('codrive_spec').parameters.properties.action.enum, ['read', 'save', 'restore', 'versions']);
   assert.deepEqual(h.tools.get('codrive_ask').parameters.properties.action.enum, ['ask', 'list', 'cancel']);
-  assert.deepEqual(h.tools.get('codrive_dispatch').parameters.properties.action.enum, ['create', 'update', 'veto', 'priority', 'clarify']);
+  assert.deepEqual(h.tools.get('codrive_dispatch').parameters.properties.action.enum, ['create', 'reuse', 'update', 'veto', 'priority', 'clarify']);
   assert.deepEqual(h.tools.get('codrive_lane').parameters.properties.action.enum, ['list', 'park', 'checkpoint', 'relay']);
   assert.deepEqual(h.tools.get('codrive_history').parameters.properties.type.enum, ['all', 'raw', 'spec', 'receipt', 'verification']);
   assert.deepEqual(h.tools.get('codrive_progress').parameters.properties.action.enum, ['plan', 'status', 'start', 'update', 'complete', 'reopen', 'cancel']);

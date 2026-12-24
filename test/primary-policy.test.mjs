@@ -1,7 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  PRIMARY_BLOCKED_TOOLS, attachPrimaryToolGuard, createPrimaryToolGuard,
+  COORDINATION_TOOL_PREFIX, PRIMARY_BLOCKED_TOOLS, attachPrimaryToolGuard,
+  createPrimaryToolGuard, isCoordinationTool, isPrimaryPtcGateway,
   isPrimaryToolBlocked, primaryGuardMessage,
 } from '../lib/primary-policy.js';
 
@@ -95,4 +96,85 @@ test('v0.34.0 guard expansion: current executable tools, main-to-worker messages
   for (const name of ['list_agents', 'get_goal', 'list_host', 'plugin_market', 'schedule_list', 'schedule_view', 'team_task_list', 'team_task_get', 'document_render', 'present', 'read_image', 'todo_write']) {
     assert.equal(guard({ ...main, name }), undefined, `${name} stays available for inspection, presentation or personal planning`);
   }
+});
+
+const COORDINATION_TOOLS = [
+  'codrive_brief', 'codrive_spec', 'codrive_dispatch', 'codrive_verify',
+  'codrive_progress', 'codrive_ask', 'codrive_lane', 'codrive_history',
+  // Present in the policy tests' allowlist although not yet registered;
+  // any future tool in the plugin's own namespace must stay accessible too.
+  'codrive_checkpoint', 'codrive_future_coordination',
+];
+
+// Shape observed from the installed DSH host's real ToolsService → PTC outer
+// dispatch before the host invokes PTC runtime.run. It is not a native root:
+// only a PTC root offers run_code directly to the model.
+const outerPtc = {
+  agent: main.agent, name: 'run_code', definition: { name: 'run_code' },
+  token: 'host-call-token', callId: 'call-1', rootCallId: 'call-1',
+};
+
+function nestedExec(name, overrides = {}) {
+  return {
+    ...outerPtc, name, definition: { name }, callId: 'call-1:ptc:7',
+    parent: { token: 'host-call-token', host: undefined }, ...overrides,
+  };
+}
+
+test('l-9/r-33: every codrive_* tool is permanently allowed for the bound main, including future coordination tools', () => {
+  const guard = createPrimaryToolGuard({ prefs, locate });
+  assert.equal(COORDINATION_TOOL_PREFIX, 'codrive_');
+  for (const name of COORDINATION_TOOLS) {
+    assert.equal(isCoordinationTool(name), true, `${name} is in the plugin-owned coordination namespace`);
+    assert.equal(isPrimaryToolBlocked(name), false, `${name} is never treated as an employee tool`);
+    assert.equal(PRIMARY_BLOCKED_TOOLS.includes(name), false, `${name} is not in the blocked snapshot`);
+    assert.equal(guard({ ...main, name }), undefined, `${name} direct call is open to the main`);
+    assert.equal(guard({ ...nestedExec(name), agent: main.agent }), undefined, `${name} nested PTC call is also allowed`);
+  }
+  for (const name of ['codrive_', 'codrive', 'codrivebash', 'not_codrive_bash', 'Codrive_bash', 'bash']) {
+    if (name !== 'bash') assert.equal(isCoordinationTool(name), false, `${name} does not spoof the coordination namespace`);
+  }
+  assert.equal(isPrimaryToolBlocked('bash'), true, 'the namespace exception does not make host tools readable as coordination');
+});
+
+test('l-9/r-33+r-35: only the host-dispatched outer PTC run_code gateway is prompt-only; direct or nested execution keeps its denial', () => {
+  const guard = createPrimaryToolGuard({ prefs, locate });
+  assert.equal(isPrimaryPtcGateway(outerPtc), true);
+  assert.equal(guard(outerPtc), undefined, 'outer PTC program may enter and reach its inner codrive_* bindings');
+  assert.equal(guard({ ...outerPtc, agent: worker.agent }), undefined, 'employees were already unrestricted');
+
+  // A bare { name: 'run_code', agent } is not evidence of a host PTC root.
+  const bareRunCode = { ...main, name: 'run_code' };
+  assert.equal(isPrimaryPtcGateway(bareRunCode), false);
+  assert.match(guard(bareRunCode), /不亲自调用 run_code/);
+  // Any missing/contradictory part of the observed host shape fails closed.
+  for (const [label, broken] of [
+    ['no definition', { ...outerPtc, definition: undefined }],
+    ['non-root definition', { ...outerPtc, definition: { name: 'bash' } }],
+    ['no token', { ...outerPtc, token: undefined }],
+    ['missing call id', { ...outerPtc, callId: undefined }],
+    ['not root', { ...outerPtc, rootCallId: 'outer-2' }],
+    ['nested call id', { ...outerPtc, callId: 'call-1:ptc:1' }],
+    ['nested parent', { ...outerPtc, parent: {} }],
+  ]) {
+    assert.equal(isPrimaryPtcGateway(broken), false, `${label} is not the outer gateway`);
+    assert.match(guard(broken) || '', /主会话只做项目经理/, `${label} remains denied`);
+  }
+  for (const name of ['cua_run_code', 'cua', 'bash', 'edit', 'write', 'wait_agent', 'subagent', 'send_message', 'ask_user_question', 'plugin_manager']) {
+    assert.equal(isPrimaryPtcGateway({ ...outerPtc, name }), false);
+    assert.match(guard({ ...outerPtc, name, definition: { name } }) || '', /主会话只做项目经理/, `${name} is not the coordination gateway`);
+  }
+});
+
+test('l-9/r-35: inside an allowed PTC program every non-coordination host tool still reaches the guard, keeps its denial and never executes; employees remain unrestricted', () => {
+  const guard = createPrimaryToolGuard({ prefs, locate });
+  for (const name of PRIMARY_BLOCKED_TOOLS) {
+    const exec = nestedExec(name);
+    const verdict = guard({ ...exec, agent: main.agent });
+    assert.equal(typeof verdict, 'string', `bound main nested ${name} must still be rejected`);
+    assert.match(verdict, /^共驾台主会话守则：主会话只做项目经理/);
+    assert.equal(guard({ ...exec, agent: worker.agent }), undefined, `worker nested ${name} remains unrestricted`);
+  }
+  assert.equal(isPrimaryPtcGateway(nestedExec('run_code')), false, 'a hypothetical nested run_code binding is not a gateway');
+  assert.match(guard({ ...nestedExec('run_code'), agent: main.agent }) || '', /主会话只做项目经理/);
 });
