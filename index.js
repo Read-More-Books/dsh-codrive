@@ -1878,17 +1878,17 @@ const BRIEF_DESCRIPTION =
   '影响协作的变化及时记入并立即同步界面；写具体、可核对、简洁，勿写密码令牌。不得绕过硬约束或代替用户推翻已定决策，需变动用 codrive_ask；用户手写目标/条目受保护，agent 改写会被拒绝，应保留原文并提问。';
 
 const ASK_DESCRIPTION =
-  '共驾台决策收件箱：把确需用户拍板的事转成结构化请求，异步等待、不阻塞；限当前工作区。' +
-  'action=ask：question（一句话说清决定）；options（2–8 个互斥 {label, description}，description 写取舍/代价）；recommended（推荐 label 或 id，建议给）；rationale（推荐理由）；risk（low/medium/high，默认 medium）；reversible（能否低成本回退）；impact（0–50，默认 0，阻塞下游数，仅透明排序）；context（可选背景）。list 查看请求与答复；cancel+id 撤回未决。' +
-  '仅在偏好、价值取舍、授权冲突或权限阻塞等确需用户决定时问；能通过代码、文档或测试查证的不问。一次一问，说明影响与代价。' +
-  '遵循本工作区决策策略：auto 时带 recommended 立即采用并继续（autoResolved=true，记为按用户授权自动放行），无推荐仍等待；ask 时等待。不得替用户改策略或以主观风险代替已授权事项。' +
-  '答复自动回写简报并尝试送入本会话队列；accepted 仅表示已入队非已读。不自己回答、不替用户选择、不轮询。';
+  '共驾台决策收件箱：把确需用户拍板的事转成结构化请求，异步不阻塞；限当前工作区。' +
+  'action=ask：question（一句话说清决定）；options（2–8 个互斥 {label, description}，后者写取舍/代价）；recommended（推荐 label/id，建议给）；rationale（推荐理由）；risk（low/medium/high，默认 medium）；reversible（可低成本回退）；impact（0–50，默认0，阻塞下游数，仅透明排序）；context（可选背景）。list 查看请求与答复；cancel+id 撤回未决。' +
+  '仅在偏好/价值取舍/授权或权限阻塞确需用户决定时问；代码、文档或测试可查证的不问。一次一问，说明影响与代价。' +
+  '遵循工作区决策策略：auto 时带 recommended 立即采用并继续（autoResolved=true，记为按用户授权自动放行），无推荐仍等待；ask 时等待。不得替用户改策略或主观风险代替授权事项。' +
+  '答复回写简报并尝试送入本队列；accepted 仅表示入队非已读。不替用户回答、选择或轮询。';
 
 const DISPATCH_DESCRIPTION =
   '主会话专属协调工具；执行子会话禁调。先 codrive_spec 保存活设计再分派受影响切片。' +
   'create：新建员工；填 title、brief（忠于原话）、最新 specVersion、requirementIds、可检查 acceptance；多条验收用 acceptanceItems（稳定 id、text、requirementId；codrive_verify 逐项 checks）。可选 dependsOn、priority（1–9，1最高）；独立交付分开。' +
-  'reuse：相关新切片先复用同工作区已完成空闲原员工：targetLaneId + 同 create 新切片字段，不新建。仅 kind=work、status=done 且有 ownerSessionId；running/parked/failed/cancelled、其他工作区拒绝。旧上下文、交接点、验收归档保留；本次验收重置 pending、重新取证。仅无合适员工、需并行、不适配/不可用或用户要新员工才 create；同步占用不并发，失败不自动新建。' +
-  'update：修订/追加（targetLaneId、text 默认原话）；已完成原员工也复用并标明。veto 取消目标任务（仅改方案用 update）；priority 调待启动顺序；clarify 记录 detail。省略 utteranceId 即绑定最新待分派原话。';
+  'reuse：相关新切片先复用同工作区已完成空闲原员工：targetLaneId + 同 create 字段，不新建。仅 kind=work、status=done 且有 ownerSessionId，不跨工作区。旧上下文、交接点、验收归档；本次验收重置 pending、重新取证。仅无合适员工、需并行、不适配/不可用或用户要新员工才 create；同步占用不并发，失败不自动新建。' +
+  'update：修订/追加（targetLaneId，text 可省，默认最新原话）；运行中仅补充，保持 running、不重启不记复用；已完成才归档复用。勿对推进中员工用 reuse：先按真实状态拒绝并指引 update。veto 取消目标任务（仅改方案用 update）；priority 调待启动顺序；clarify 记录 detail。省略 utteranceId 绑定最新待分派原话。';
 const dispatchParameters = {
   type: 'object',
   properties: {
@@ -2520,6 +2520,20 @@ export function apply(ctx, config = {}) {
         const target = typeof args.targetLaneId === 'string' ? args.targetLaneId.trim() : '';
         if (args.action === 'reuse') {
           if (!target) return 'codrive_dispatch 失败：action=reuse 需要 targetLaneId，指向同工作区中要复用的已完成原员工。';
+          // Classify the target before checking the new-slice payload. A live
+          // main that mistakenly sends a follow-up as reuse must hear the real
+          // state conflict and the supported update action, not a secondary
+          // "missing requirementIds" complaint that hides the routing error.
+          // Read-only preflight: a rejected attempt cannot claim, archive,
+          // create, send, consume the utterance or schedule an activation.
+          const existing = store.load(workspace).lanes.find((l) => l.id === target);
+          if (existing && existing.status !== 'done') {
+            const statusLabel = LANE_STATUSES[existing.status] || existing.status;
+            const guidance = existing.status === 'running'
+              ? `若这是同一任务的补充、纠错或追加，请直接改用 action:"update"、targetLaneId:"${existing.id}"；无需重复提交 reuse 的 requirementIds，也不要 create 新员工重复启动。`
+              : '请先读取该任务的实际状态并按原恢复/续派流程处理，不要抢占、重复启动或新建并行员工。';
+            return `codrive_dispatch 失败：不能 reuse ${existing.id}「${existing.title}」：当前为「${statusLabel}」（${existing.status}），reuse 只供已完成且空闲的原员工承接新切片，不抢占非空闲会话。${guidance}`;
+          }
           const collab = journal.load(workspace);
           const spec = currentSpec(collab);
           if (!spec) return 'codrive_dispatch 失败：还没有活设计文档。请先保存当前设计，再复用原员工承接新切片。';
@@ -2574,20 +2588,25 @@ export function apply(ctx, config = {}) {
         if (!target) return `codrive_dispatch 失败：action=${args.action} 需要 targetLaneId。`;
         if (args.action === 'update') {
           const directive = typeof args.text === 'string' && args.text.trim() ? args.text.trim() : utterance.text;
+          const wasRunning = store.load(workspace).lanes.find((l) => l.id === target)?.status === 'running';
           const { lane, update } = store.addLaneUpdate(workspace, target, directive, human);
           const delivery = await deliverLaneUpdate(ctx, store, workspace, lane.id, update.id);
           let detail = '已保存，等待任务启动后送达';
-          if (delivery.delivered) detail = '用户原话已由宿主消息运行时接受投递，原员工进入 running（尚未完成）';
+          if (delivery.delivered && wasRunning) detail = '宿主消息运行时已接受更新，任务保持 running（推进中，尚未完成）';
+          else if (delivery.delivered) detail = '用户原话已由宿主消息运行时接受投递，原员工进入 running（尚未完成）';
           else if (delivery.error) detail = `已保存但暂未送达：${delivery.error}`;
           else if (lane.status === 'parked') detail = '任务被挂起，原话已保存，恢复时送达';
           store.recordDispatch(workspace, utterance.id, 'update', lane.id, detail);
           if (!delivery.error) markRouted(lane.id, '更新已送达');
           receipt('update', lane.id, `${detail}${directive !== utterance.text ? `；主会话下发切片：${directive.slice(0, 240)}` : ''}`);
           const fresh = store.load(workspace).lanes.find((l) => l.id === lane.id);
-          const reused = delivery.delivered && ['update', 'reuse'].includes(fresh.lastReuse?.mode) ? `本次复用原员工 ${fresh.ownerName}（${fresh.ownerSessionId}）在原会话继续，没有新建员工（累计复用 ${fresh.reuseCount} 次）。` : '';
+          const continued = delivery.delivered && wasRunning
+            ? `已送达正在推进的原员工 ${fresh.ownerName || '（未记录姓名）'}（${fresh.ownerSessionId || '无会话标识'}）；没有新建员工、没有再次启动，任务保持 running（推进中），不代表已完成。`
+            : '';
+          const reused = delivery.delivered && !wasRunning && ['update', 'reuse'].includes(fresh.lastReuse?.mode) ? `本次复用原员工 ${fresh.ownerName}（${fresh.ownerSessionId}）在原会话继续，没有新建员工（累计复用 ${fresh.reuseCount} 次）。` : '';
           const wakeFailed = delivery.error && fresh.lastReuse?.mode === 'update' ? `本次尝试复用原员工 ${fresh.ownerName}（${fresh.ownerSessionId}）未送达，不当作已开工；旧一轮验收已归档保留，当前不沿用为已通过。` : '';
           const retryHint = delivery.error ? '请如实向用户说明原员工暂未收到更新及原因，不要声称它已开始或完成；可按原话重新尝试 update 唤醒同一员工，或确认确实无法恢复后再由你决定是否 create 新员工重派。' : '立即用一句话向用户说明已更新给谁、下一步做什么，然后结束本轮保持空闲，不等员工或亲自执行；员工汇报会唤醒你验收。';
-          return `已把用户原话完整记到 ${lane.id}（${LANE_STATUSES[fresh.status] ?? fresh.status}）：${detail}。${reused}${wakeFailed}没有改写原话。下一步：${retryHint}`;
+          return `已把用户原话完整记到 ${lane.id}（${LANE_STATUSES[fresh.status] ?? fresh.status}）：${detail}。${continued}${reused}${wakeFailed}没有改写原话。下一步：${retryHint}`;
         }
         if (args.action === 'veto') {
           const { lane } = store.vetoLane(workspace, target, utterance.text, human);

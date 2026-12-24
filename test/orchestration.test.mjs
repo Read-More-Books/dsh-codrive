@@ -1257,6 +1257,112 @@ test('v0.34.3 P0: a brand-new native human message is captured on arrival, needs
   assert.equal(state.utterances.length, 1, 'capture, dispatch recovery and mirror do not duplicate u-1');
 });
 
+test('v0.34.3 live follow-up: running-worker reuse is classified before schema checks, guides update, and the corrected update delivers the new original once without restart', async () => {
+  const h = harness({ humanInbox: true });
+  await h.post('state', { sessionId: 'sess-a' });
+  const firstText = '诊断壁纸视频先动后卡住，先查明播放证据。';
+  nativeReceive(h, nativeHumanMessage('m-live-first', firstText));
+  await saveDesign(h, { title: '诊断壁纸卡顿', goals: ['查明卡顿根因'], requirements: [
+    { id: 'r-10', text: '定位并修复壁纸视频先动后卡住', kind: 'requirement', acceptance: '提供根因证据与回归', sources: ['u-1'] },
+  ] }, { parentVersion: null, changeKind: 'initial', sourceUtteranceIds: ['u-1'] });
+  const first = await h.tools.get('codrive_dispatch').execute({
+    action: 'create', title: '诊断壁纸卡顿', brief: '用真实播放证据定位根因并完成回归。',
+    requirementIds: ['r-10'], acceptance: '提供根因证据与回归',
+  }, h.execFor('sess-a'));
+  assert.match(first, /已创建 l-1/);
+  assert.match(first, /原话 u-1/);
+  await h.waitFor(() => h.activations.length === 1, 'original worker starts');
+  await h.waitFor(async () => (await h.stateOf()).lanes[0].status === 'running', 'original worker running');
+  const child = h.activations[0].childId;
+  assert.equal(h.sessions.get('sess-a').status, 'running');
+
+  // The next real human sentence arrives while both the primary and its
+  // worker are busy. The host retains it natively and the observer captures it.
+  const secondText = '补充：先回报根因证据，再修复并回归；不要扩大范围。';
+  nativeReceive(h, nativeHumanMessage('m-live-follow-up', secondText));
+  let state = await h.stateOf();
+  assert.deepEqual(state.utterances.map((u) => [u.id, u.text, u.messageId, u.origin]), [
+    ['u-1', firstText, 'm-live-first', 'native-inbox'],
+    ['u-2', secondText, 'm-live-follow-up', 'native-inbox'],
+  ]);
+  assert.notEqual(state.utterances[1].status, 'routed', 'the fresh sentence is waiting for a real dispatch');
+  await saveDesign(h, { title: '诊断壁纸卡顿', goals: ['查明卡顿根因'], requirements: [
+    { id: 'r-10', text: '定位壁纸视频先动后卡住，先交根因证据再修复回归', kind: 'requirement', acceptance: '提供根因证据与回归', sources: ['u-1', 'u-2'] },
+  ] }, { parentVersion: 'spec-v1', changeKind: 'clarify', changeSummary: '先交根因证据，不扩大范围', sourceUtteranceIds: ['u-2'] });
+
+  const caller = h.execFor('sess-a');
+  // Exact live mistake #1: reuse the still-running l-7/l-1 without the new-round
+  // payload fields. The old ordering complained about requirementIds first.
+  const incompleteReuse = await h.tools.get('codrive_dispatch').execute({
+    action: 'reuse', targetLaneId: 'l-1', title: '继续诊断壁纸卡顿', brief: '补充根因证据要求', acceptance: '重新验收',
+  }, caller);
+  assert.match(incompleteReuse, /^codrive_dispatch 失败：不能 reuse l-1「诊断壁纸卡顿」：当前为「推进中」（running）/);
+  assert.match(incompleteReuse, /reuse 只供已完成且空闲的原员工承接新切片/);
+  assert.match(incompleteReuse, /请直接改用 action:"update"、targetLaneId:"l-1"/);
+  assert.match(incompleteReuse, /不要 create 新员工重复启动/);
+  assert.doesNotMatch(incompleteReuse, /找不到用户输入|必须声明.*requirementIds|已复用原员工|已创建 l-/);
+
+  // Exact live mistake #2: submit every field for a new round. The target is
+  // still running, so this is not a new slice; it must reject before claiming
+  // the lane, changing its archived rounds, consuming u-2 or sending anything.
+  const completeReuse = await h.tools.get('codrive_dispatch').execute({
+    action: 'reuse', targetLaneId: 'l-1', title: '另起壁纸续查', brief: '把补充当成新的员工轮次',
+    acceptance: '重新验收', requirementIds: ['r-10'], specVersion: 'spec-v2',
+  }, caller);
+  assert.equal(completeReuse, incompleteReuse, 'classification is independent of optional payload completeness');
+  state = await h.stateOf();
+  const laneAfterReject = state.lanes.find((lane) => lane.id === 'l-1');
+  assert.equal(state.design.currentId, 'spec-v2', 'the valid design saved by main is intact');
+  assert.equal(state.utterances.find((u) => u.id === 'u-2').status, 'received');
+  assert.equal(state.utterances.find((u) => u.id === 'u-2').routerSessionId, undefined);
+  assert.equal(laneAfterReject.status, 'running');
+  assert.equal(laneAfterReject.ownerSessionId, child);
+  assert.equal(laneAfterReject.title, '诊断壁纸卡顿');
+  assert.equal(laneAfterReject.runCount, 1);
+  assert.equal(laneAfterReject.reuseCount, 0);
+  assert.equal(laneAfterReject.assignmentHistory.length, 0);
+  assert.equal(laneAfterReject.lastReuse, null);
+  assert.equal(h.activations.length, 1, 'neither rejected reuse attempt starts or replaces an employee');
+  assert.equal(h.sent.length, 0, 'no directive was sent on a rejected reuse');
+  const receiptCount = (history) => (history.match(/\[receipt /g) || []).length;
+  const receiptsAfterReject = await h.tools.get('codrive_history').execute({ type: 'receipt', limit: 100 }, caller);
+  assert.equal(receiptCount(receiptsAfterReject), 1, 'only the original create is a recorded receipt');
+  assert.match(receiptsAfterReject, /create → l-1/);
+  assert.doesNotMatch(receiptsAfterReject, /reuse →|update →/);
+
+  // Correct contract: update the already-running original employee. Omitting
+  // both utteranceId and text selects the latest true original and preserves it.
+  const updated = await h.tools.get('codrive_dispatch').execute({ action: 'update', targetLaneId: 'l-1' }, caller);
+  assert.match(updated, /已把用户原话完整记到 l-1（推进中）/);
+  assert.match(updated, /宿主消息运行时已接受更新，任务保持 running（推进中，尚未完成）/);
+  assert.ok(updated.includes(`已送达正在推进的原员工 ${laneAfterReject.ownerName}（${child}）`));
+  assert.match(updated, /没有新建员工、没有再次启动，任务保持 running/);
+  assert.doesNotMatch(updated, /本次复用原员工|找不到用户输入|代表员工完成/);
+  await h.waitFor(() => h.sent.length === 1, 'update reaches the existing worker');
+  assert.equal(h.sent[0].targetId, child);
+  assert.ok(h.sent[0].text.includes(secondText), 'the new raw sentence, not a guess at an older id, reaches the worker');
+  state = await h.stateOf();
+  const consumed = state.utterances.find((u) => u.id === 'u-2');
+  assert.equal(consumed.text, secondText);
+  assert.equal(consumed.status, 'routed');
+  const receiptsAfterUpdate = await h.tools.get('codrive_history').execute({ type: 'receipt', limit: 100 }, caller);
+  assert.equal(receiptCount(receiptsAfterUpdate), 2, 'two visible receipts: the original create and the corrected update');
+  assert.match(receiptsAfterUpdate, /create → l-1/);
+  assert.match(receiptsAfterUpdate, /update → l-1/);
+  assert.doesNotMatch(receiptsAfterUpdate, /reuse →/);
+  const rawAfterUpdate = await h.tools.get('codrive_history').execute({ type: 'raw', limit: 100 }, caller);
+  assert.ok(rawAfterUpdate.includes(secondText), 'the latest raw sentence is retrievable from history after routing');
+  const laneAfterUpdate = state.lanes.find((lane) => lane.id === 'l-1');
+  assert.equal(laneAfterUpdate.status, 'running');
+  assert.equal(laneAfterUpdate.ownerSessionId, child);
+  assert.equal(laneAfterUpdate.title, '诊断壁纸卡顿');
+  assert.equal(laneAfterUpdate.runCount, 1);
+  assert.equal(laneAfterUpdate.reuseCount, 0);
+  assert.equal(laneAfterUpdate.assignmentHistory.length, 0);
+  assert.equal(h.activations.length, 1, 'update continues the same owner without a second activation');
+  assert.equal(state.utterances.length, 2, 'capture and dispatch neither drop nor duplicate either raw sentence');
+});
+
 test('v0.34.3 race: a missed inbox event is backfilled before the very first dispatch, which selects the latest real utterance and starts running', async () => {
   const h = harness({ enableTranscript: true, humanInbox: true });
   h.sessions.get('sess-a').status = 'running';
