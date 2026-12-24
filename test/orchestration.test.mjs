@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -35,6 +35,7 @@ function harness(options = {}) {
   const cancels = [];
   const guards = [];
   const settlement = [];
+  const initiatorCleared = [];
   let seq = 0;
   let settlementSeq = 0;
   const emit = (event, ...args) => listeners.get(event)?.(...args);
@@ -134,9 +135,17 @@ function harness(options = {}) {
     },
   };
   const services = {
-    agents: { get: (id) => sessions.get(id) },
+    agents: {
+      get: (id) => sessions.get(id),
+      // Installed host AgentsService clears inherited initiator attribution
+      // around lazy background work. Keep that exact synchronous-wrapper shape.
+      withoutInitiator: (operation) => { initiatorCleared.push(true); return operation(); },
+    },
     workspaceRegistry: { list: () => roots },
-    sessionController: { async prompt(request, signal) { signal.throwIfAborted(); deliveries.push(request); return { accepted: true }; } },
+    sessionController: {
+      async prompt(request, signal) { signal.throwIfAborted(); deliveries.push(request); return { accepted: true }; },
+      ...(options.sessionController || {}),
+    },
     subagents,
   };
   const ctx = {
@@ -154,7 +163,10 @@ function harness(options = {}) {
       return () => { const index = guards.indexOf(fn); if (index >= 0) guards.splice(index, 1); };
     };
   }
-  apply(ctx, { stateDir: join(base, 'state') });
+  apply(ctx, {
+    stateDir: join(base, 'state'),
+    ...(options.enableTranscript ? { transcriptFile: join(base, 'host-transcript.jsonl'), sessionsRoot: join(base, 'host-sessions') } : {}),
+  });
   const route = routes[0];
   const post = async (method, body) => {
     const req = Readable.from([Buffer.from(JSON.stringify(body ?? {}))]);
@@ -221,7 +233,8 @@ function harness(options = {}) {
     }
     throw new Error(`timed out waiting for ${label}`);
   };
-  return { base, dirA, dirB, sessions, tools, prompts, deliveries, inbox, activations, sent, interrupts, cancels, warnings, guards, settlement, post, execFor, end, stateOf, waitFor, activeByRoot, subagents, emit };
+  const transcriptFile = options.enableTranscript ? join(base, 'host-transcript.jsonl') : undefined;
+  return { base, dirA, dirB, sessions, tools, prompts, deliveries, inbox, activations, sent, interrupts, cancels, warnings, guards, settlement, initiatorCleared, post, execFor, end, stateOf, waitFor, activeByRoot, subagents, emit, transcriptFile };
 }
 
 async function firstLane(h, text = '实现登录页面并运行测试') {
@@ -1175,4 +1188,264 @@ test('v0.34.1 reuse: updating a finished employee archives its accepted round, r
   assert.equal(lane.assignmentHistory[0].verification.evidence, oldEvidence);
   assert.equal(lane.assignmentHistory[1].verification.evidence, newEvidence);
   assert.equal(h.activations.length, baselineActivations, 'recovery still uses the original employee');
+});
+
+const transcriptRow = (seq, at, message) => `${JSON.stringify({ type: 'user/message', seq, time: Date.parse(at), data: { message } })}\n`;
+
+test('v0.34.3 P0: a brand-new native human message is captured on arrival, needs no guessed id, and the first dispatch wakes a cold primary and starts its worker', async () => {
+  let h;
+  const restored = [];
+  const attempts = [];
+  h = harness({
+    enableTranscript: true,
+    humanInbox: true,
+    sessionController: {
+      async resolveAgent(sessionId) {
+        attempts.push(sessionId);
+        await new Promise((resolve) => setTimeout(resolve, 15));
+        if (sessionId !== 'sess-a') return { error: { message: '会话不存在' } };
+        restored.push(sessionId);
+        // Like the real sessionController.resolveAgent, rehydration puts the
+        // persisted session back into the host's live agent registry.
+        const revived = h.sessions.get('sess-a') || savedRoot;
+        h.sessions.set('sess-a', revived);
+        return { agent: revived };
+      },
+    },
+  });
+  const savedRoot = h.sessions.get('sess-a');
+  await h.post('state', { sessionId: 'sess-a' });
+  const freshText = '请诊断壁纸视频先动后卡住；先查证据再修复，不要改无关文件。';
+  nativeReceive(h, nativeHumanMessage('m-fresh-13676', freshText));
+  let state = await h.stateOf();
+  assert.deepEqual(state.utterances.map((u) => [u.id, u.text, u.messageId, u.origin]), [['u-1', freshText, 'm-fresh-13676', 'native-inbox']], 'inbox observer writes the canonical ledger immediately');
+  assert.equal(h.activations.length, 0);
+  const saved = await saveDesign(h, { title: '壁纸诊断', goals: ['定位根因并修复'], requirements: [
+    { id: 'r-10', text: '诊断并修复壁纸视频卡顿', kind: 'requirement', acceptance: '有根因证据与回归', sources: ['u-1'] },
+  ] }, { parentVersion: null, changeKind: 'initial', sourceUtteranceIds: ['u-1'] });
+  assert.match(saved, /已保存活设计 spec-v1/, 'the original is already available to design tools without an RPC intake');
+  const history = await h.tools.get('codrive_history').execute({ type: 'raw' }, h.execFor('sess-a'));
+  assert.match(history, /u-1/);
+  assert.ok(history.includes(freshText));
+  // The host's live agent map can lose the primary while its persisted session
+  // and transcript remain. Dispatch must revive it and return before the child starts.
+  const caller = h.execFor('sess-a');
+  h.sessions.delete('sess-a');
+  const began = Date.now();
+  const made = await h.tools.get('codrive_dispatch').execute({ action: 'create', title: '诊断壁纸视频卡顿', brief: '在真实播放证据中定位先动后卡住的根因，完成修复与回归。', acceptance: '提交根因证据、修复与测试。', requirementIds: ['r-10'] }, caller);
+  const dispatchMs = Date.now() - began;
+  assert.match(made, /已创建 l-1/);
+  assert.match(made, /原话 u-1/);
+  assert.match(made, /当前 queued（已入待启动队列，尚未确认 running）/);
+  assert.match(made, /插件已请求自动恢复原主会话/);
+  assert.equal(h.activations.length, 0, 'dispatch returns without waiting for the worker activation');
+  assert.ok(dispatchMs < 1000, `dispatch should return promptly (took ${dispatchMs}ms)`);
+  await h.waitFor(() => h.activations.length === 1, 'worker starts after dispatch');
+  assert.deepEqual(attempts, ['sess-a'], 'the original persisted primary is revived once, not a replacement session');
+  assert.deepEqual(restored, ['sess-a']);
+  assert.equal(h.activations[0].parentId, 'sess-a');
+  assert.equal(h.activations[0].delivery, 'parent');
+  assert.match(h.activations[0].text, /你是受主会话分派的真实执行员工/);
+  await h.waitFor(async () => (await h.stateOf()).lanes[0].status === 'running', 'lane running after accepted activation');
+  state = await h.stateOf();
+  const lane = state.lanes.find((item) => item.id === 'l-1');
+  assert.equal(lane.status, 'running');
+  assert.equal(lane.ownerSessionId, 'child-1');
+  assert.equal(lane.runCount, 1);
+  assert.equal(lane.lastError, '');
+  assert.equal(state.utterances.find((u) => u.id === 'u-1').text, freshText);
+  assert.equal(state.utterances.length, 1, 'capture, dispatch recovery and mirror do not duplicate u-1');
+});
+
+test('v0.34.3 race: a missed inbox event is backfilled before the very first dispatch, which selects the latest real utterance and starts running', async () => {
+  const h = harness({ enableTranscript: true, humanInbox: true });
+  h.sessions.get('sess-a').status = 'running';
+  await h.post('state', { sessionId: 'sess-a' });
+  const oldText = '上一轮要求：记录诊断方案。';
+  nativeReceive(h, nativeHumanMessage('m-old', oldText));
+  assert.match(await saveDesign(h, { title: '壁纸诊断', goals: ['定位根因并修复'], requirements: [
+    { id: 'r-10', text: '诊断并修复壁纸视频卡顿', kind: 'requirement', acceptance: '有根因证据与回归', sources: ['u-1'] },
+  ] }, { parentVersion: null, changeKind: 'initial', sourceUtteranceIds: ['u-1'] }), /已保存活设计 spec-v1/);
+  const clarified = await h.tools.get('codrive_dispatch').execute({ action: 'clarify', utteranceId: 'u-1', detail: '上一轮方案等待用户确认' }, h.execFor('sess-a'));
+  assert.match(clarified, /已将 u-1 标为待用户澄清/);
+
+  const newText = '新原话：现在就开始把诊断分派给员工，不要让我再回到原会话。';
+  const rows = [
+    transcriptRow(11, '2026-12-24T12:00:00.100Z', nativeHumanMessage('m-old', oldText)),
+    transcriptRow(12, '2026-12-24T12:00:01.200Z', { id: 'agent-report-1', role: 'user', source: { kind: 'agent', senderId: 'child-old' }, content: [{ type: 'text', text: '员工回报不是用户原话' }] }),
+    transcriptRow(13, '2026-12-24T12:00:02.300Z', { id: 'tool-result-1', role: 'tool', source: { kind: 'tool' }, content: [{ type: 'text', text: '工具输出不是用户原话' }] }),
+    transcriptRow(14, '2026-12-24T12:00:03.400Z', nativeHumanMessage('m-fresh-13676', newText)),
+  ];
+  writeFileSync(h.transcriptFile, rows.join(''));
+
+  const made = await h.tools.get('codrive_dispatch').execute({ action: 'create', title: '立即诊断壁纸卡顿', brief: '根据新原话启动员工排查先动后卡住，运行针对性回归并汇报。', acceptance: '真实启动并完成诊断。', requirementIds: ['r-10'] }, h.execFor('sess-a'));
+  assert.match(made, /已创建 l-1/);
+  assert.match(made, /原话 u-2/, 'the newly recovered genuine human utterance is selected, not old u-1');
+  assert.doesNotMatch(made, /找不到用户输入/);
+  await h.waitFor(() => h.activations.length === 1, 'worker activation after missed-event recovery');
+  await h.waitFor(async () => (await h.stateOf()).lanes[0].status === 'running', 'lane running after recovery');
+  let state = await h.stateOf();
+  assert.deepEqual(state.utterances.map((u) => [u.id, u.text, u.messageId, u.origin]), [
+    ['u-1', oldText, 'm-old', 'native-inbox'],
+    ['u-2', newText, 'm-fresh-13676', 'transcript-backfill'],
+  ]);
+  assert.equal(state.utterances.some((u) => u.text.includes('员工回报') || u.text.includes('工具输出')), false);
+  assert.equal(state.utterances.find((u) => u.id === 'u-1').status, 'needs_user');
+  assert.equal(state.utterances.find((u) => u.id === 'u-2').status, 'routed');
+  assert.equal(state.lanes[0].ownerSessionId, 'child-1');
+  assert.equal(h.activations[0].parentId, 'sess-a');
+  const history = await h.tools.get('codrive_history').execute({ type: 'raw' }, h.execFor('sess-a'));
+  assert.ok(history.includes(newText));
+  assert.ok(history.includes(oldText));
+  assert.equal(history.includes('员工回报不是用户原话'), false);
+});
+
+test('v0.34.3 receipt race: the first dispatch waits a bounded grace for a real human turn whose host transcript append is still in flight', async () => {
+  const h = harness({ enableTranscript: true, humanInbox: true });
+  await h.post('state', { sessionId: 'sess-a' });
+  const freshText = '刚发出的新原话：先核对播放日志，再分派诊断壁纸卡顿。';
+  assert.match(await saveDesign(h, { title: '壁纸诊断', goals: ['定位根因'], requirements: [
+    { id: 'r-10', text: '诊断并修复壁纸卡顿', kind: 'requirement', acceptance: '有根因证据与回归', sources: [] },
+  ] }, {
+    parentVersion: null, changeKind: 'initial', sourceUtteranceIds: [],
+  }), /已保存活设计 spec-v1/, 'design can be saved before the human ledger append settles');
+  let state = await h.stateOf();
+  assert.equal(state.utterances.length, 0, 'the model turn is already live, but the host has not written the human row yet');
+  const message = nativeHumanMessage('m-delayed-real-human', freshText);
+  const writer = setTimeout(() => {
+    // The real host owns this append; the plugin only reads its completed row.
+    writeFileSync(h.transcriptFile, transcriptRow(1, '2026-12-24T12:10:00.000Z', message));
+  }, 80);
+  let made;
+  const began = Date.now();
+  try {
+    made = await h.tools.get('codrive_dispatch').execute({
+      action: 'create', title: '诊断壁纸卡顿', brief: '依据播放日志定位先动后卡住的根因。', acceptance: '提交根因证据与修复。', requirementIds: ['r-10'],
+    }, h.execFor('sess-a'));
+  } finally {
+    clearTimeout(writer);
+  }
+  const elapsed = Date.now() - began;
+  assert.match(made, /已创建 l-1/, 'the very first dispatch succeeds without a guessed utteranceId');
+  assert.match(made, /原话 u-1/);
+  assert.match(made, /当前 queued.*尚未确认 running/);
+  assert.ok(elapsed >= 65 && elapsed < 1000, `one bounded wait covers the real append, not a hang (took ${elapsed}ms)`);
+  await h.waitFor(() => h.activations.length === 1, 'worker activation after delayed arrival');
+  await h.waitFor(async () => (await h.stateOf()).lanes[0].status === 'running', 'lane truthfully running after delayed arrival');
+  state = await h.stateOf();
+  assert.deepEqual(state.utterances.map((u) => [u.id, u.text, u.messageId, u.origin, u.status]), [
+    ['u-1', freshText, 'm-delayed-real-human', 'transcript-backfill', 'routed'],
+  ], 'exactly one human row is recovered, bound and consumed by that first dispatch');
+  assert.equal(h.activations.length, 1);
+  assert.equal(state.lanes.length, 1);
+  assert.equal(state.lanes[0].ownerSessionId, 'child-1');
+  assert.equal(state.lanes[0].runCount, 1);
+  const history = await h.tools.get('codrive_history').execute({ type: 'raw' }, h.execFor('sess-a'));
+  assert.ok(history.includes(freshText), 'the original human words remain readable in the raw ledger');
+});
+
+test('v0.34.3 stale ids: an explicitly requested old pending utterance cannot swallow the newest request; omitting id binds the latest', async () => {
+  const h = harness({ humanInbox: true });
+  h.sessions.get('sess-a').status = 'running';
+  await h.post('state', { sessionId: 'sess-a' });
+  assert.equal((await h.post('utterance', { sessionId: 'sess-a', text: '旧要求：先写方案。' })).status, 200);
+  assert.match(await saveDesign(h, { title: '诊断', goals: ['完成诊断'], requirements: [
+    { id: 'r-10', text: '诊断并修复卡顿', kind: 'requirement', acceptance: '有证据', sources: ['u-1'] },
+  ] }, { parentVersion: null, changeKind: 'initial', sourceUtteranceIds: ['u-1'] }), /已保存活设计 spec-v1/);
+  const newest = '最新要求：别等旧编号，立刻分派排查壁纸卡顿。';
+  nativeReceive(h, nativeHumanMessage('m-newest', newest));
+  let state = await h.stateOf();
+  assert.deepEqual(state.utterances.map((u) => u.id), ['u-1', 'u-2']);
+  const brief = { action: 'create', title: '排查壁纸卡顿', brief: '复现并定位卡顿根因。', acceptance: '真实测试证据', requirementIds: ['r-10'] };
+  const stale = await h.tools.get('codrive_dispatch').execute({ ...brief, utteranceId: 'u-1' }, h.execFor('sess-a'));
+  assert.match(stale, /不是最新待分派消息/);
+  assert.match(stale, /当前最新待分派原话是 u-2/);
+  assert.match(stale, /请省略 utteranceId 重试/);
+  assert.equal(h.activations.length, 0, 'stale explicit id never dispatches or starts a worker');
+  state = await h.stateOf();
+  assert.equal(state.lanes.length, 0);
+  assert.equal(state.utterances.find((u) => u.id === 'u-1').status, 'awaiting_main', 'the earlier RPC-routed original was delivered to main but not yet dispatched');
+  assert.equal(state.utterances.find((u) => u.id === 'u-2').status, 'received');
+  const fresh = await h.tools.get('codrive_dispatch').execute(brief, h.execFor('sess-a'));
+  assert.match(fresh, /已创建 l-1/);
+  assert.match(fresh, /原话 u-2/);
+  await h.waitFor(() => h.activations.length === 1, 'latest utterance dispatch starts worker');
+  await h.waitFor(async () => (await h.stateOf()).lanes[0].status === 'running', 'worker running');
+  state = await h.stateOf();
+  assert.equal(state.lanes.length, 1, 'the rejected stale attempt created no lane');
+  assert.equal(state.lanes[0].originUtteranceId, 'u-2');
+  assert.equal(state.utterances.find((u) => u.id === 'u-1').status, 'awaiting_main', 'old request is preserved as delivered to main, neither routed as the new instruction nor discarded');
+  assert.equal(state.utterances.find((u) => u.id === 'u-2').status, 'routed');
+});
+
+test('v0.34.3 unavailable host: dispatch stays truthfully queued with a diagnostic, then the plugin retries itself and starts exactly one worker without returning to the old session', async () => {
+  let mode = 'writer-held';
+  const attempts = [];
+  let h;
+  h = harness({
+    humanInbox: true,
+    sessionController: {
+      async resolveAgent(sessionId) {
+        attempts.push({ sessionId, mode });
+        if (mode === 'writer-held') return { error: { message: 'session/writer-held: another writer owns the persisted session' } };
+        const revived = h.sessions.get('sess-a') || savedRoot;
+        h.sessions.set('sess-a', revived);
+        return { agent: revived };
+      },
+    },
+  });
+  const savedRoot = h.sessions.get('sess-a');
+  await h.post('state', { sessionId: 'sess-a' });
+  const freshText = '新原话：把壁纸卡顿排查交给员工，原会话暂时离线也要自动启动。';
+  nativeReceive(h, nativeHumanMessage('m-fresh-retry', freshText));
+  assert.match(await saveDesign(h, { title: '壁纸诊断', goals: ['定位卡顿根因'], requirements: [
+    { id: 'r-10', text: '诊断壁纸视频卡顿', kind: 'requirement', acceptance: '可验证的根因证据', sources: ['u-1'] },
+  ] }, { parentVersion: null, changeKind: 'initial', sourceUtteranceIds: ['u-1'] }), /已保存活设计 spec-v1/);
+
+  const caller = h.execFor('sess-a');
+  h.sessions.delete('sess-a');
+  const receipt = await h.tools.get('codrive_dispatch').execute({
+    action: 'create', title: '排查壁纸视频卡顿', brief: '复现先动后卡住，定位根因并运行回归。', acceptance: '根因证据和测试结果。', requirementIds: ['r-10'],
+  }, caller);
+  assert.match(receipt, /已创建 l-1/);
+  assert.match(receipt, /当前 queued（已入待启动队列，尚未确认 running）/);
+  assert.match(receipt, /若宿主暂不可用，队列会保留诊断与重试能力/);
+  await h.waitFor(() => attempts.length >= 1, 'first revival attempt');
+  const queuedReport = await h.tools.get('codrive_lane').execute({ action: 'list' }, caller);
+  assert.match(queuedReport, /l-1.*待启动/, 'unavailable host is not reported as running and not turned into a fake failure');
+  assert.equal(h.activations.length, 0);
+  assert.match(queuedReport, /自动恢复尚未成功.*session\/writer-held.*仍保留在队列/);
+  assert.equal(attempts[0].sessionId, 'sess-a', 'only the original persisted primary is asked to resume');
+  const rawWhileQueued = await h.tools.get('codrive_history').execute({ type: 'raw' }, caller);
+  assert.ok(rawWhileQueued.includes(freshText), 'a startup failure never swallows the original human words');
+
+  // The other writer releases the session; no new user message, UI click, or
+  // manual dispatch is needed. The already-scheduled unref'ed retry recovers it.
+  mode = 'ready';
+  await h.waitFor(() => h.activations.length === 1, 'self-scheduled retry starts the worker');
+  await h.waitFor(async () => (await h.stateOf()).lanes[0].status === 'running', 'lane truthfully running after retry');
+  let state = await h.stateOf();
+  let lane = state.lanes.find((item) => item.id === 'l-1');
+  assert.equal(state.utterances.find((u) => u.id === 'u-1').text, freshText, 'a startup failure never swallows the original human words');
+  assert.equal(lane.status, 'running');
+  assert.equal(lane.ownerSessionId, 'child-1');
+  assert.equal(lane.runCount, 1);
+  assert.equal(lane.lastError, '');
+  assert.equal(h.activations.length, 1, 'retries never create duplicate workers');
+  assert.equal(h.activations[0].parentId, 'sess-a');
+  // The first self-scheduled retry may also fire before the simulated writer
+  // releases the session; only the final attempt may see a ready host, and all
+  // failed attempts must keep the lane queued without activating a child.
+  assert.ok(attempts.length >= 2, 'at least one automatic retry happened');
+  assert.deepEqual(attempts.slice(0, -1).map((item) => item.mode), Array(attempts.length - 1).fill('writer-held'));
+  assert.equal(attempts.at(-1).mode, 'ready');
+  assert.ok(attempts.every((item) => item.sessionId === 'sess-a'));
+  assert.equal(h.initiatorCleared.length, attempts.length, 'every background revival clears inherited initiator attribution like the host auto-resume path');
+  const retryReceipt = await h.tools.get('codrive_dispatch').execute({
+    utteranceId: 'u-1', action: 'create', title: '重复分派', brief: '不应重复执行。', acceptance: '不重复。', requirementIds: ['r-10'],
+  }, caller);
+  assert.match(retryReceipt, /已经处理完毕，没有重复执行/);
+  state = await h.stateOf();
+  assert.equal(state.lanes.length, 1);
+  assert.equal(h.activations.length, 1);
 });

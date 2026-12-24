@@ -2,7 +2,7 @@
 // Registers: shared brief + decision tools, a workspace-scoped lightweight
 // context pointer, and a same-origin HTTP API for the browser's native page.
 import { randomUUID } from 'node:crypto';
-import { existsSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import {
@@ -20,6 +20,8 @@ import {
   renderQueueReport,
   renderRetired,
   resolveWorkspace,
+  workspaceFileName,
+  workspaceKey,
 } from './lib/core.js';
 import {
   deriveTitle,
@@ -33,6 +35,7 @@ import {
 } from './lib/coordinator.js';
 import { explainLanes, orderedLanes } from './lib/queue.js';
 import { analyzeRequest } from './lib/intake.js';
+import { recoverHumanLedger } from './lib/human-ledger.js';
 import { deriveAttention } from './lib/attention.js';
 import { createInputReviews, requestInputReview, requestPlanReview } from './lib/input-review.js';
 import { createContinuity, deliveryGate, postReviewContext, reviewFailure } from './lib/continuity.js';
@@ -388,9 +391,124 @@ function observeCapacities(ctx, state) {
 }
 
 function laneQueueFor(ctx, state) {
-  return explainLanes(state, observeCapacities(ctx, state));
+  const explained = explainLanes(state, observeCapacities(ctx, state));
+  for (const lane of state.lanes || []) {
+    const item = explained.items?.[lane.id];
+    if (item?.code !== 'root-offline') continue;
+    const wake = wakeInfo(ctx, lane.rootSessionId);
+    if (wake.state === 'failed' || wake.state === 'unavailable') item.reason = `原主会话暂未在线；自动恢复尚未成功：${wake.error} 任务仍保留在队列，宿主可用或恢复后可安全重试。`;
+    else if (wake.state === 'live') item.reason = '主会话已恢复在线，正在重新观察并发容量并自动启动，无需用户回到旧会话。';
+    else item.reason = '原主会话暂未在线；插件正通过宿主自动恢复并启动队列，无需用户回到旧会话。';
+  }
+  return explained;
 }
 
+
+// Host-authenticated revival of a persisted main session. It creates/resumes
+// only the ordinary host session; it never starts a model turn or fabricates
+// a human message. The real inbox notice/turn proceeds under host control.
+const rootWakeFlights = new WeakMap();
+const rootWakeInfo = new WeakMap();
+const rootRetryState = new WeakMap();
+function wakeInfoFor(ctx) {
+  let map = rootWakeInfo.get(ctx);
+  if (!map) { map = new Map(); rootWakeInfo.set(ctx, map); }
+  return map;
+}
+function wakeInfo(ctx, sessionId) {
+  return wakeInfoFor(ctx).get(sessionId) || { state: 'cold', error: '', attempts: 0, at: null };
+}
+async function ensureRootAgent(ctx, sessionId, { timeoutMs = 20_000 } = {}) {
+  if (!sessionId) return { agent: null, revived: false, error: '缺少发起任务的原会话标识' };
+  const existing = liveAgent(ctx, sessionId);
+  if (existing) {
+    wakeInfoFor(ctx).set(sessionId, { state: 'live', error: '', at: new Date().toISOString(), attempts: wakeInfo(ctx, sessionId).attempts });
+    return { agent: existing, revived: false };
+  }
+  let flights = rootWakeFlights.get(ctx);
+  if (!flights) { flights = new Map(); rootWakeFlights.set(ctx, flights); }
+  if (flights.has(sessionId)) return flights.get(sessionId);
+  const run = (async () => {
+    const before = wakeInfo(ctx, sessionId);
+    let timer = null;
+    try {
+      let controller;
+      try { controller = service(ctx, 'sessionController'); } catch { controller = null; }
+      if (typeof controller?.resolveAgent !== 'function') {
+        const error = '当前宿主未提供 sessionController.resolveAgent，无法自动恢复冷会话；任务保留在队列，不伪造启动。请升级宿主或先手工恢复原主会话后重试。';
+        wakeInfoFor(ctx).set(sessionId, { state: 'unavailable', error, attempts: before.attempts + 1, at: new Date().toISOString() });
+        return { agent: null, revived: false, error };
+      }
+      // Mirror the installed host's own auto-resume path: restoring a
+      // persisted Session must not inherit whichever Agent happened to trigger
+      // this async pump. withoutInitiator only clears attribution; resolveAgent
+      // itself restores the ordinary Session and does not submit a turn.
+      const agents = service(ctx, 'agents');
+      const pending = Promise.resolve().then(() => {
+        const resolve = () => controller.resolveAgent(sessionId);
+        return typeof agents?.withoutInitiator === 'function' ? agents.withoutInitiator(resolve) : resolve();
+      });
+      const timeout = new Promise((resolve) => { timer = setTimeout(() => resolve({ __codriveTimeout: true }), timeoutMs); timer.unref?.(); });
+      const result = await Promise.race([pending, timeout]);
+      if (result?.__codriveTimeout) {
+        const error = `宿主恢复原主会话超时（${Math.round(timeoutMs / 1000)} 秒）；任务保留在队列，稍后可安全重试。`;
+        wakeInfoFor(ctx).set(sessionId, { state: 'failed', error, attempts: before.attempts + 1, at: new Date().toISOString() });
+        return { agent: null, revived: false, error };
+      }
+      if (result?.error) {
+        const detail = result.error?.message || String(result.error);
+        const error = `宿主未能恢复原主会话：${detail}`;
+        wakeInfoFor(ctx).set(sessionId, { state: 'failed', error, attempts: before.attempts + 1, at: new Date().toISOString() });
+        return { agent: null, revived: false, error };
+      }
+      const resolved = result?.agent || (result?.id === sessionId ? result : null) || liveAgent(ctx, sessionId);
+      if (!resolved) {
+        const error = '宿主恢复了会话但没有返回可用的主会话；任务保留在队列，稍后可安全重试。';
+        wakeInfoFor(ctx).set(sessionId, { state: 'failed', error, attempts: before.attempts + 1, at: new Date().toISOString() });
+        return { agent: null, revived: false, error };
+      }
+      wakeInfoFor(ctx).set(sessionId, { state: 'live', error: '', attempts: before.attempts + 1, at: new Date().toISOString() });
+      return { agent: resolved, revived: true };
+    } catch (error) {
+      const message = errText(error);
+      wakeInfoFor(ctx).set(sessionId, { state: 'failed', error: `宿主恢复原主会话失败：${message}`, attempts: before.attempts + 1, at: new Date().toISOString() });
+      return { agent: null, revived: false, error: `宿主恢复原主会话失败：${message}` };
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  })();
+  flights.set(sessionId, run);
+  try { return await run; } finally { if (flights.get(sessionId) === run) flights.delete(sessionId); }
+}
+function scheduleRootRetry(ctx, store, workspace, rootSessionId) {
+  let maps = rootRetryState.get(ctx);
+  if (!maps) { maps = new Map(); rootRetryState.set(ctx, maps); }
+  const key = `${workspace.key}:${rootSessionId}`;
+  if (maps.has(key)) return;
+  const count = maps.get(`${key}:count`) || 0;
+  maps.set(`${key}:count`, count + 1);
+  // Keep retrying with a capped backoff while ready work still exists. The
+  // timer is unref'ed and there is at most one per workspace/root; a later
+  // successful activation clears it. This covers a host runtime that becomes
+  // usable after more than the first few seconds without requiring a UI click.
+  const delay = [400, 1200, 3000, 6000, 15000, 30000][Math.min(count, 5)];
+  maps.set(key, true);
+  const timer = setTimeout(() => {
+    maps.delete(key);
+    maps.delete(`${key}:timer`);
+    schedulePump(ctx, store, workspace);
+  }, delay);
+  timer.unref?.();
+  maps.set(`${key}:timer`, timer);
+}
+function clearRootRetry(ctx, workspace, rootSessionId) {
+  const maps = rootRetryState.get(ctx);
+  if (!maps) return;
+  const base = `${workspace.key}:${rootSessionId}`;
+  const timer = maps.get(`${base}:timer`);
+  if (timer) clearTimeout(timer);
+  maps.delete(base); maps.delete(`${base}:count`); maps.delete(`${base}:timer`);
+}
 /** Start one ready lane as a real continuable DSH child Agent. */
 async function startLane(ctx, store, workspace, laneId) {
   let state = store.load(workspace);
@@ -402,13 +520,16 @@ async function startLane(ctx, store, workspace, laneId) {
   const priorRuns = lane.runCount || 0;
   const previousStartedAt = lane.startedAt || null;
   const startedAt = lane.startedAt || new Date().toISOString();
-  store.patchLane(workspace, laneId, { status: 'running', parkReason: null, runCount: priorRuns + 1, startedAt, endedAt: null, lastError: '' }, `${laneId} 正在推进：${lane.title}`);
-  lane = store.load(workspace).lanes.find((l) => l.id === laneId);
   try {
     const runtime = service(ctx, 'subagents');
     if (!runtime || typeof runtime.startActivation !== 'function') throw new Error('当前 DSH 未提供 subagent 运行时');
-    const root = liveAgent(ctx, lane.rootSessionId);
-    if (!root) throw new Error('发起该任务的原会话当前不在线，请回到原会话后继续');
+    let root = liveAgent(ctx, lane.rootSessionId);
+    let wake = null;
+    if (!root) {
+      wake = await ensureRootAgent(ctx, lane.rootSessionId);
+      root = wake.agent;
+    }
+    if (!root) throw new Error(wake?.error || '发起该任务的原会话当前不在线，且宿主未能自动恢复它');
     const rootWorkspace = workspaceForAgent(ctx, root);
     if (!rootWorkspace || rootWorkspace.key !== workspace.key) throw new Error('原会话已不属于这个工作区');
     const provider = typeof runtime.getProvider === 'function' ? runtime.getProvider('spawn') : undefined;
@@ -430,8 +551,12 @@ async function startLane(ctx, store, workspace, laneId) {
       // synthetic completion notice.
       delivery: 'parent',
     });
-    store.patchLane(workspace, laneId, { ownerSessionId: activation.childId, ownerName: activation.name || activation.childId });
+    // Only a host-accepted activation becomes running. The employee id and
+    // truthful running state are persisted together; a failed/timed-out call
+    // never leaves a fake running lane behind.
+    store.patchLane(workspace, laneId, { status: 'running', parkReason: null, runCount: priorRuns + 1, startedAt, endedAt: null, lastError: '', ownerSessionId: activation.childId, ownerName: activation.name || activation.childId }, `${laneId} 正在推进：${lane.title}`);
     for (const item of pending) store.markLaneUpdateDelivered(workspace, laneId, item.id);
+    clearRootRetry(ctx, workspace, lane.rootSessionId);
     return activation;
   } catch (error) {
     const message = errText(error);
@@ -441,10 +566,10 @@ async function startLane(ctx, store, workspace, laneId) {
       if (code === 'ACTIVATION_LIMIT_REACHED') {
         // Capacity is a queue condition, not a task failure. The runtime's
         // reservation is authoritative; restore our optimistic running mark.
-        store.patchLane(workspace, laneId, { status: 'ready', parkReason: null, runCount: priorRuns, startedAt: previousStartedAt, endedAt: null, lastError: '', ownerSessionId: null }, `${laneId} 暂留队列：运行时并发名额已满，等待补位`);
+        store.patchLane(workspace, laneId, { status: 'ready', parkReason: null, runCount: priorRuns, startedAt: previousStartedAt, endedAt: null, lastError: '运行时并发名额已满，仍在队列等待补位', ownerSessionId: null }, `${laneId} 暂留队列：运行时并发名额已满，等待补位`);
         return { capacity: true };
       }
-      store.patchLane(workspace, laneId, { status: 'failed', lastError: message, endedAt: new Date().toISOString(), ownerSessionId: null }, `${laneId} 启动失败：${message}`);
+      store.patchLane(workspace, laneId, { status: 'failed', runCount: priorRuns, startedAt: previousStartedAt, lastError: message, endedAt: new Date().toISOString(), ownerSessionId: null }, `${laneId} 启动失败：${message}`);
     } catch (e) {
       logWarn(ctx, '[codrive] 记录任务启动失败时出错:', errText(e));
     }
@@ -472,8 +597,22 @@ async function pumpOnce(ctx, store, workspace) {
       const fresh = store.load(workspace).lanes.find((l) => l.id === item.id);
       if (fresh?.status !== 'ready') continue;
       if (isSessionPaused(ctx, item.rootSessionId)) continue;
-      const cap = capacityForRoot(ctx, item.rootSessionId);
-      if (!cap.online) continue; // offline root: stay explainable in queue, never fabricate a failure
+      let cap = capacityForRoot(ctx, item.rootSessionId);
+      if (!cap.online) {
+        // A persisted main session is not a dead end: ask the host to restore
+        // its ordinary Agent, then re-observe capacity before admitting work.
+        const wake = await ensureRootAgent(ctx, item.rootSessionId);
+        if (!wake.agent) {
+          logWarn(ctx, `[codrive] 原主会话暂未恢复 ${item.rootSessionId}:`, wake.error || '宿主未返回 Agent');
+          scheduleRootRetry(ctx, store, workspace, item.rootSessionId);
+          continue; // still truthfully queued; no fake running/failed state
+        }
+        cap = capacityForRoot(ctx, item.rootSessionId);
+        if (!cap.online) {
+          scheduleRootRetry(ctx, store, workspace, item.rootSessionId);
+          continue;
+        }
+      }
       if (cap.limit !== null && Number.isInteger(cap.running) && cap.running >= cap.limit) continue;
       const result = await startLane(ctx, store, workspace, item.id);
       if (result && result.capacity === true) continue; // lost a reservation race; leave it queued
@@ -550,10 +689,17 @@ async function deliverLaneUpdate(ctx, store, workspace, laneId, updateId) {
       return { delivered: false, deferred: false, error: `旧一轮归档失败，尚未向原员工发送：${message}` };
     }
   }
-  const root = liveAgent(ctx, lane.rootSessionId);
+  let root = liveAgent(ctx, lane.rootSessionId);
+  let wakeError = '';
+  if (runtime && typeof runtime.sendMessage === 'function' && !root) {
+    const wake = await ensureRootAgent(ctx, lane.rootSessionId);
+    root = wake.agent;
+    wakeError = wake.error || '';
+  }
   if (!runtime || typeof runtime.sendMessage !== 'function' || !root) {
-    store.patchLane(workspace, laneId, { status: 'failed', lastError: '原会话或子 Agent 运行时不在线，更新尚未送达', endedAt: new Date().toISOString() });
-    return { delivered: false, deferred: false, error: '原会话或子 Agent 运行时不在线' };
+    const reason = wakeError || '原会话或子 Agent 运行时不在线，更新尚未送达';
+    store.patchLane(workspace, laneId, { status: 'failed', lastError: reason, endedAt: new Date().toISOString() });
+    return { delivered: false, deferred: false, error: reason };
   }
   const wasIdle = lane.status !== 'running';
   if (wasIdle) {
@@ -592,8 +738,12 @@ async function resumeLaneWork(ctx, store, workspace, laneId) {
     return { ...result, started: true };
   }
   const runtime = service(ctx, 'subagents');
-  const root = liveAgent(ctx, lane.rootSessionId);
+  let root = liveAgent(ctx, lane.rootSessionId);
   const pending = lane.updates.filter((u) => !u.delivered);
+  if (runtime && typeof runtime.sendMessage === 'function' && !root) {
+    const wake = await ensureRootAgent(ctx, lane.rootSessionId);
+    root = wake.agent;
+  }
   if (!runtime || typeof runtime.sendMessage !== 'function' || !root) {
     store.patchLane(workspace, laneId, { status: 'failed', lastError: '原会话或子 Agent 运行时不在线，无法恢复', endedAt: new Date().toISOString() });
     return { state: store.load(workspace), lane: store.load(workspace).lanes.find((l) => l.id === laneId), started: false };
@@ -867,6 +1017,80 @@ function rawUserText(message) {
   return content.map((block) => block && block.type === 'text' && typeof block.text === 'string' ? block.text : '').join('\n').trim();
 }
 
+const ledgerConfig = new WeakMap();
+const ledgerRecoveryCache = new WeakMap();
+// A real user message is normally committed synchronously by the native inbox
+// observer before the model can call a tool. If a different host path exposes
+// the model turn a few ticks before its transcript/inbox write settles, give
+// that real write a short bounded window instead of failing the first
+// dispatch. This only re-reads host/journal data; it never fabricates or
+// reorders an utterance.
+const DISPATCH_LEDGER_GRACE_MS = 350;
+const DISPATCH_LEDGER_POLL_MS = 20;
+const VALID_MESSAGE_ID = /^[A-Za-z0-9._:-]{1,200}$/;
+// Native inbox observer writes both durable ledgers synchronously. The
+// journal append is the commit point; a store failure is repaired from it.
+function captureNativeHuman(ctx, store, journal, workspace, agent, message, raw) {
+  const messageId = typeof message.id === 'string' && VALID_MESSAGE_ID.test(message.id.trim()) ? message.id.trim() : undefined;
+  const hostSeq = Number.isInteger(message.seq) && message.seq >= 0 ? message.seq : undefined;
+  const options = { origin: 'native-inbox', claimRpc: true, ...(messageId ? { messageId } : {}), ...(hostSeq !== undefined ? { hostSeq } : {}) };
+  const by = { role: 'human', name: '用户', sessionId: agent.id };
+  const saved = journal.addUtterance(workspace, raw, by, options);
+  try {
+    if (saved.duplicate) store.syncUtterances(workspace, [saved.utterance]);
+    else store.addUtterance(workspace, raw, by, { id: saved.utterance.id, at: saved.utterance.at, ...(messageId ? { messageId } : {}), origin: 'native-inbox', ...(hostSeq !== undefined ? { hostSeq } : {}) });
+  } catch (error) {
+    logWarn(ctx, '[codrive] 原话已写入持久账本，任务面板镜像失败:', errText(error));
+  }
+  return saved.utterance;
+}
+// Idempotent repair from the host's actual user/message rows. It never reads
+// agent reports/tool outputs as human words and never edits old raw text.
+function recoverLedger(ctx, store, journal, workspace, { force = false } = {}) {
+  let cache = ledgerRecoveryCache.get(ctx);
+  if (!cache) { cache = new Map(); ledgerRecoveryCache.set(ctx, cache); }
+  const hit = cache.get(workspace.key);
+  const now = Date.now();
+  if (!force && hit && now - hit.at < 3000) return hit.result;
+  try {
+    const result = recoverHumanLedger({ workspace, store, journal, ...(ledgerConfig.get(ctx) || {}) });
+    cache.set(workspace.key, { at: now, result });
+    return result;
+  } catch (error) {
+    logWarn(ctx, '[codrive] 核对宿主真实用户原话失败（不会伪造或改动原话）:', errText(error));
+    cache.set(workspace.key, { at: now, result: null });
+    return null;
+  }
+}
+function savedWorkspaces(store) {
+  const list = [];
+  let files;
+  try { files = readdirSync(store.root).filter((name) => name.endsWith('.json')); } catch { return list; }
+  for (const name of files) {
+    try {
+      const saved = JSON.parse(readFileSync(join(store.root, name), 'utf8'));
+      const ws = saved?.workspace;
+      // Store v4 persists `workspace` as the canonical path string; older
+      // snapshots used {path,key}. Accept both and always derive the key from
+      // the persisted path rather than trusting a filename or arbitrary key.
+      const path = typeof ws === 'string' ? ws : ws && typeof ws.path === 'string' ? ws.path : null;
+      if (!path) continue;
+      const key = workspaceKey(path);
+      if (ws && typeof ws === 'object' && ws.key && ws.key !== key) continue;
+      if (name !== workspaceFileName(key)) continue;
+      list.push({ path, key });
+    } catch { /* unrelated or incomplete file: never modify it */ }
+  }
+  return list;
+}
+function recoverAllLedgers(ctx, store, journal) {
+  const workspaces = savedWorkspaces(store);
+  for (const workspace of workspaces) {
+    try { recoverLedger(ctx, store, journal, workspace, { force: true }); } catch (error) { logWarn(ctx, '[codrive] 启动时恢复原话失败:', errText(error)); }
+  }
+  return workspaces;
+}
+
 // The browser's composer is no longer intercepted. Review is a read-only
 // consequence of the host's real inbox insertion, so it cannot alter, hold or
 // duplicate the words the user actually sent.
@@ -878,8 +1102,21 @@ function onInboxInserted(ctx, prefs, store, journal, continuity, { agent, messag
   try {
     workspace = workspaceForAgent(ctx, agent);
     if (!workspace) return;
-    const c = journal.load(workspace);
+    let c = journal.load(workspace);
+    // A brand-new workspace may receive its first human message before the
+    // browser has called state(). The first real top-level inbox sender is
+    // the natural main session, exactly as identifyIn({bind:true}) decides.
+    // Never steal an already-bound workspace from another main session.
+    if (!c.primary?.sessionId) {
+      journal.bindPrimary(workspace, agent.id, { role: 'human', name: '用户', sessionId: agent.id });
+      c = journal.load(workspace);
+    }
     if (c.primary?.sessionId !== agent.id) return;
+    // Capture is a consequence of the host already accepting the human message.
+    // It is independent of plan review, goal/spec existence and pause of model
+    // turns: the words remain inspectable/dispatchable even while paused.
+    try { captureNativeHuman(ctx, store, journal, workspace, agent, message, raw); }
+    catch (error) { logWarn(ctx, '[codrive] 自动记录用户原话失败（宿主消息未被改动）:', errText(error)); }
     if (isSessionPaused(ctx, agent.id)) return;
     // v0.34.0: never remove, steer, followup, cancel, reorder or rewrite a
     // human message — whether the main session is running, awaiting a report
@@ -1019,6 +1256,7 @@ async function rpc(ctx, prefs, store, journal, method, body, onUpdateIntervalCha
   }
   // Re-read the canonical state after mutations to return the exact persisted view.
   const persisted = () => {
+    recoverLedger(ctx, store, journal, workspace);
     const state = store.view(workspace);
     const c = journal.load(workspace);
     const fresh = identifyIn(ctx, store, journal, workspace, body.sessionId);
@@ -1338,7 +1576,7 @@ async function rpc(ctx, prefs, store, journal, method, body, onUpdateIntervalCha
       // and entries to the human and thereby make them protected. Never let a
       // parser draft overwrite a goal the human already owns.
       const confirmed = body.confirmed === true;
-      const { utterance } = journal.addUtterance(workspace, original, { role: 'human', name: '用户', sessionId: body.sessionId });
+      const { utterance } = journal.addUtterance(workspace, original, { role: 'human', name: '用户', sessionId: body.sessionId }, { origin: 'rpc-intake' });
       // Evidence follows the content, even when the human later adopts a
       // parser draft: origin stays parser, while confirmation becomes human.
       const provenance = {
@@ -1364,7 +1602,7 @@ async function rpc(ctx, prefs, store, journal, method, body, onUpdateIntervalCha
         // automatic 「请求任务」 note per message as an unconfirmed draft: it
         // would pile up in the brief without ever being a decision to review.
       }
-      try { store.addUtterance(workspace, original, { role: 'human', name: '用户', sessionId: body.sessionId }); } catch (error) { logWarn(ctx, '[codrive] mirror utterance:', errText(error)); }
+      try { store.addUtterance(workspace, original, { role: 'human', name: '用户', sessionId: body.sessionId }, { id: utterance.id, origin: 'rpc-intake' }); } catch (error) { logWarn(ctx, '[codrive] mirror utterance:', errText(error)); }
       if (existingReview) {
         if (autoApplied) reviews.adopt(workspace, reviewId, { text: corrected });
         else reviews.sign(workspace, reviewId, { text: corrected, rawBy: HUMAN });
@@ -1391,7 +1629,7 @@ async function rpc(ctx, prefs, store, journal, method, body, onUpdateIntervalCha
       const agent = liveAgent(ctx, body.sessionId);
       if (!agent) throw new CoDriveError('SESSION_NOT_LIVE', '当前会话不在线');
       const original = body.raw.trim();
-      const { utterance, state: afterRaw } = journal.addUtterance(workspace, original, { role: 'human', name: '用户', sessionId: body.sessionId });
+      const { utterance, state: afterRaw } = journal.addUtterance(workspace, original, { role: 'human', name: '用户', sessionId: body.sessionId }, { origin: 'rpc-intake' });
       const confirmProvenance = {
         origin: 'parser', parser: REQUEST_PARSER.name, quote: original.slice(0, LIMITS.sourceQuote), utteranceId: utterance.id,
       };
@@ -1399,7 +1637,7 @@ async function rpc(ctx, prefs, store, journal, method, body, onUpdateIntervalCha
       if (goal) store.setGoal(workspace, goal, HUMAN, confirmMeta);
       for (const text of constraints) store.addEntry(workspace, 'constraint', text, `来自 ${utterance.id} 用户确认的解析`, HUMAN, confirmMeta);
       for (const text of tasks) store.addEntry(workspace, 'note', `请求任务：${text}`, `来自 ${utterance.id} 用户确认的解析`, HUMAN, confirmMeta);
-      try { store.addUtterance(workspace, original, { role: 'human', name: '用户', sessionId: body.sessionId }); } catch (error) { logWarn(ctx, '[codrive] mirror utterance:', errText(error)); }
+      try { store.addUtterance(workspace, original, { role: 'human', name: '用户', sessionId: body.sessionId }, { id: utterance.id, origin: 'rpc-intake' }); } catch (error) { logWarn(ctx, '[codrive] mirror utterance:', errText(error)); }
       const core = store.load(workspace);
       const draft = [goal && `目标：${goal}`, constraints.length && `硬约束：\n${constraints.map((s) => `- ${s}`).join('\n')}`, tasks.length && `待办任务：\n${tasks.map((s) => `- ${s}`).join('\n')}`].filter(Boolean).join('\n');
       const prompt = mainRoutingPrompt(utterance, workspace, afterRaw, core) + `\n\n用户已在后台预审并确认的解析草案（仅供参考；若与原文冲突，以原文和用户意图为准）：\n${draft}`;
@@ -1411,10 +1649,10 @@ async function rpc(ctx, prefs, store, journal, method, body, onUpdateIntervalCha
       const agent = liveAgent(ctx, body.sessionId);
       if (!agent) throw new CoDriveError('SESSION_NOT_LIVE', '当前会话不在线');
       // 1. Preserve the words first; nothing model-generated can overwrite them.
-      const { utterance, state: afterRaw } = journal.addUtterance(workspace, body.text, { role: 'human', name: '用户', sessionId: body.sessionId });
+      const { utterance, state: afterRaw } = journal.addUtterance(workspace, body.text, { role: 'human', name: '用户', sessionId: body.sessionId }, { origin: 'rpc-intake' });
       // Legacy scheduler mirrors routing metadata only; the journal above is
       // the untruncated user-facing history and is never derived from this copy.
-      try { store.addUtterance(workspace, body.text, { role: 'human', name: '用户', sessionId: body.sessionId }); } catch (error) { logWarn(ctx, '[codrive] mirror utterance:', errText(error)); }
+      try { store.addUtterance(workspace, body.text, { role: 'human', name: '用户', sessionId: body.sessionId }, { id: utterance.id, origin: 'rpc-intake' }); } catch (error) { logWarn(ctx, '[codrive] mirror utterance:', errText(error)); }
       const core = store.load(workspace);
       // 2. ONLY the main session interprets it. No extra router model is spawned.
       const prompt = mainRoutingPrompt(utterance, workspace, afterRaw, core);
@@ -1650,7 +1888,7 @@ const DISPATCH_DESCRIPTION =
   '主会话专属协调工具；执行子会话禁调。先 codrive_spec 保存活设计再分派受影响切片。' +
   'create：新建员工；填 title、brief（忠于原话）、最新 specVersion、requirementIds、可检查 acceptance；多条验收用 acceptanceItems（稳定 id、text、requirementId；codrive_verify 逐项 checks）。可选 dependsOn、priority（1–9，1最高）；独立交付分开。' +
   'reuse：相关新切片先复用同工作区已完成空闲原员工：targetLaneId + 同 create 新切片字段，不新建。仅 kind=work、status=done 且有 ownerSessionId；running/parked/failed/cancelled、其他工作区拒绝。旧上下文、交接点、验收归档保留；本次验收重置 pending、重新取证。仅无合适员工、需并行、不适配/不可用或用户要新员工才 create；同步占用不并发，失败不自动新建。' +
-  'update：定向修订/追加（targetLaneId、text 默认原话）；已完成原员工也复用原会话并标明。veto 取消目标任务（仅改方案用 update）；priority 调待启动顺序；clarify 记录待澄清 detail，不改原话。带本轮 utteranceId。';
+  'update：修订/追加（targetLaneId、text 默认原话）；已完成原员工也复用并标明。veto 取消目标任务（仅改方案用 update）；priority 调待启动顺序；clarify 记录 detail。省略 utteranceId 即绑定最新待分派原话。';
 const dispatchParameters = {
   type: 'object',
   properties: {
@@ -1802,6 +2040,7 @@ export function apply(ctx, config = {}) {
   const continuity = createContinuity(configRoot ? { root: configRoot } : {});
   const live = createLiveActivity();
   PREFS.set(ctx, prefs);
+  ledgerConfig.set(ctx, { ...(typeof config.transcriptFile === 'string' ? { transcriptFile: config.transcriptFile } : {}), ...(typeof config.sessionsRoot === 'string' ? { sessionsRoot: config.sessionsRoot } : {}) });
   // Enforced by the host before dispatch for the bound main session only.
   // The model-direct outer PTC run_code bridge is the deliberate prompt-only
   // exception needed to reach inner codrive_* bindings; every nested tool is
@@ -1880,6 +2119,7 @@ export function apply(ctx, config = {}) {
         if (!workspace) return 'codrive_spec 失败：无法确定当前工作区。';
         const ident = identifyIn(ctx, store, journal, workspace, exec?.agent?.id, { bind: true });
         if (ident.role !== 'main') return 'codrive_spec 失败：活设计文档只由掌握用户总需求的唯一主会话读取和修订；执行子会话只依据自己的任务切片与验收条件。';
+        recoverLedger(ctx, store, journal, workspace);
         const by = actorOf(exec);
         if (args.action === 'read') {
           const c = journal.load(workspace);
@@ -1935,6 +2175,7 @@ export function apply(ctx, config = {}) {
         if (!workspace) return 'codrive_history 失败：无法确定当前工作区。';
         const ident = identifyIn(ctx, store, journal, workspace, exec?.agent?.id, { bind: false });
         if (!['main', 'worker'].includes(ident.role)) return 'codrive_history 失败：只有这个工作区的主会话或本任务执行者可以检索历史。';
+        recoverLedger(ctx, store, journal, workspace, { force: true });
         const c = journal.load(workspace);
         const options = { ...args };
         if (ident.role === 'worker') {
@@ -2179,16 +2420,71 @@ export function apply(ctx, config = {}) {
         if (!workspace) return 'codrive_dispatch 失败：无法确定当前会话的工作目录。';
         const ident = identifyIn(ctx, store, journal, workspace, exec?.agent?.id, { bind: true });
         if (ident.role !== 'main') return 'codrive_dispatch 失败：只有掌握用户总需求的唯一主会话可以解释原话、修订设计并分派任务；执行子会话只处理自己的任务切片，不能调度其他 Agent。';
-        const state = store.load(workspace);
-        const utterance = state.utterances.find((u) => u.id === args.utteranceId);
-        if (!utterance) return `codrive_dispatch 失败：找不到用户输入 ${String(args.utteranceId).slice(0, 40)}。`;
-        if (!['routing', 'received'].includes(utterance.status)) return `codrive_dispatch：${utterance.id} 已经处理完毕，没有重复执行。`;
+        // Repair/refresh from real host user messages before resolving the
+        // utterance. This closes both the live-append race and older missed rows.
+        recoverLedger(ctx, store, journal, workspace, { force: true });
+        const readCandidates = () => {
+          const snapshot = store.load(workspace);
+          const pending = snapshot.utterances
+            .filter((u) => ['routing', 'received'].includes(u.status))
+            .sort((a, b) => Number(b.id.replace(/^u-/, '')) - Number(a.id.replace(/^u-/, '')));
+          return { snapshot, pending };
+        };
+        const requestedId = typeof args.utteranceId === 'string' ? args.utteranceId.trim() : '';
+        let { snapshot: state, pending: pendingUtterances } = readCandidates();
+        let utterance = requestedId ? state.utterances.find((u) => u.id === requestedId) : pendingUtterances[0];
+        if (!utterance) {
+          // Receipt/resolve race: the human turn may already be live while
+          // its background ledger/transcript append is still finishing. Poll
+          // the two real sources only, at most DISPATCH_LEDGER_GRACE_MS.
+          const deadline = Date.now() + DISPATCH_LEDGER_GRACE_MS;
+          while (!utterance && Date.now() < deadline) {
+            await new Promise((resolve) => setTimeout(resolve, DISPATCH_LEDGER_POLL_MS));
+            recoverLedger(ctx, store, journal, workspace, { force: true });
+            ({ snapshot: state, pending: pendingUtterances } = readCandidates());
+            utterance = requestedId ? state.utterances.find((u) => u.id === requestedId) : pendingUtterances[0];
+          }
+        }
+        if (!utterance && pendingUtterances.length) {
+          const latest = pendingUtterances[0];
+          return `codrive_dispatch 失败：找不到过时或未知的用户输入编号 ${requestedId.slice(0, 40)}；当前最新待分派原话是 ${latest.id}（${String(latest.text).replace(/\s+/g, ' ').slice(0, 36)}…）。请省略 utteranceId 重试（自动绑定最新待分派原话），不要退回旧编号。`;
+        }
+        // A new create must not accidentally bind an older still-pending
+        // sentence while a newer request is waiting. Reuse/update/veto/
+        // priority intentionally name their source utterance (for example a
+        // newer staff asks to reuse the employee from an earlier request), so
+        // those actions preserve their existing explicit-id semantics.
+        if (args.action === 'create' && utterance && requestedId && ['routing', 'received'].includes(utterance.status) && pendingUtterances[0] && pendingUtterances[0].id !== requestedId) {
+          const latest = pendingUtterances[0];
+          return `codrive_dispatch 失败：指定原话 ${utterance.id} 不是最新待分派消息，不能把旧要求当作本轮指令；当前最新待分派原话是 ${latest.id}（${String(latest.text).replace(/\s+/g, ' ').slice(0, 36)}…）。请省略 utteranceId 重试（自动绑定最新待分派原话）。`;
+        }
+        if (!utterance) {
+          return requestedId ? `codrive_dispatch 失败：没有找到待分派用户输入 ${requestedId.slice(0, 40)}；原话账本已核对宿主真实用户消息，目前没有未处理的新原话。请核对新消息后重试，不会自动复用旧编号。` : 'codrive_dispatch 失败：当前没有待分派的用户原话；请等用户发出新消息后再分派。';
+        }
+        // Once a dispatch has been accepted the utterance is consumed for
+        // create/reuse (no accidental second worker). Control actions on the
+        // lanes it created (update / veto / priority) may still refer to that
+        // same original sentence, as they do not dispatch a new assignment.
+        const managementFollowUp = utterance.status === 'routed' && ['update', 'veto', 'priority'].includes(args.action);
+        if (!['routing', 'received'].includes(utterance.status) && !managementFollowUp) {
+          const newer = pendingUtterances.filter((u) => u.id !== utterance.id);
+          return `codrive_dispatch：${utterance.id} 已经处理完毕，没有重复执行。${!requestedId || !newer.length ? '' : `当前另有最新待分派 ${newer[0].id}，请省略 utteranceId 或使用新编号，不要重派旧原话。`}`;
+        }
         if (utterance.routerSessionId && utterance.routerSessionId !== exec?.agent?.id) return 'codrive_dispatch 失败：只有本轮被指派的路由协调器可以分派这条输入。';
         if (!utterance.routerSessionId) store.setUtteranceRouting(workspace, utterance.id, { routerSessionId: exec?.agent?.id ?? null });
         const actor = actorOf(exec);
         const human = utterance.by;
         const receipt = (action, laneId, detail) => {
           try { journal.addReceipt(workspace, { utteranceId: utterance.id, action, laneId: laneId || null, specVersion: args.specVersion || journal.load(workspace).currentSpecId, detail }, actor); } catch (error) { logWarn(ctx, '[codrive] 回执记录失败:', errText(error)); }
+        };
+        // A successful dispatch consumes this utterance even when the worker is
+        // still queued (dependencies/capacity) or is resumed later. Without this
+        // the next call sees the same received/routing row and creates a second
+        // lane. Failed reuse/update attempts deliberately stay pending so the
+        // caller can safely retry the same utterance after the host recovers.
+        const markRouted = (laneId, note = '') => {
+          try { store.finishUtterance(workspace, utterance.id, 'routed', note ? `${laneId}（${note}）` : laneId); }
+          catch (error) { logWarn(ctx, '[codrive] 原话分派状态更新失败:', errText(error)); }
         };
         if (args.action === 'clarify') {
           const detail = typeof args.detail === 'string' && args.detail.trim() ? args.detail.trim() : '主会话需要向用户澄清后再分派';
@@ -2216,9 +2512,10 @@ export function apply(ctx, config = {}) {
           const { lane } = store.addLane(workspace, laneInput, actor);
           const detail = `P${lane.priority}${lane.dependsOn.length ? `，依赖 ${lane.dependsOn.join('、')}` : ''}`;
           store.recordDispatch(workspace, utterance.id, 'create', lane.id, detail);
+          markRouted(lane.id, detail);
           receipt('create', lane.id, `${detail}；${specVersion} ${requirementIds.join('、')}；切片：${String(args.brief).slice(0, 200)}`);
           schedulePump(ctx, store, workspace);
-          return `已创建 ${lane.id}「${lane.title}」（优先级 ${detail}）。${lane.dependsOn.length ? '依赖未完成前该任务真实挂起，上游完成后自动唤醒。' : '已交给运行时启动独立员工。'}这只是一次分派回执，不代表员工完成。下一步：立即用一句话告诉用户已分派给谁、下一步做什么，然后结束本轮把控制权让回用户，保持空闲；不要在本轮等待员工、亲自实现或跑测试。员工开始、阻塞/需拍板、完成/失败会汇报并唤醒你。`;
+          return `已创建 ${lane.id}「${lane.title}」（优先级 ${detail}；原话 ${utterance.id}）。${lane.dependsOn.length ? '当前 queued：依赖未完成前不启动，上游完成后插件自动补位。' : '当前 queued（已入待启动队列，尚未确认 running）；插件已请求自动恢复原主会话（若冷）并启动独立员工，由宿主接受激活后状态才变为 running，无需用户回到原会话手动触发。'}这只是一次分派回执，不代表员工完成，也不把 queued 当作已运行；若宿主暂不可用，队列会保留诊断与重试能力。下一步：立即用一句话告诉用户已分派给谁、下一步做什么，然后结束本轮把控制权让回用户，保持空闲；不要在本轮等待员工、亲自实现或跑测试。员工开始、阻塞/需拍板、完成/失败会汇报并唤醒你。`;
         }
         const target = typeof args.targetLaneId === 'string' ? args.targetLaneId.trim() : '';
         if (args.action === 'reuse') {
@@ -2247,10 +2544,15 @@ export function apply(ctx, config = {}) {
           const lane = claimed.lane;
           const previous = claimed.previous;
           const runtime = service(ctx, 'subagents');
-          const root = liveAgent(ctx, lane.rootSessionId);
           let failure = '';
-          if (!runtime || typeof runtime.sendMessage !== 'function' || !root) failure = '原主会话或子 Agent 运行时不在线，未能唤醒原员工';
-          else {
+          let root = liveAgent(ctx, lane.rootSessionId);
+          if (runtime && typeof runtime.sendMessage === 'function' && !root) {
+            const wake = await ensureRootAgent(ctx, lane.rootSessionId);
+            root = wake.agent;
+            if (!root) failure = wake.error || '原主会话自动恢复失败，未能唤醒原员工';
+          }
+          if (!runtime || typeof runtime.sendMessage !== 'function') failure = '当前宿主没有可用的子 Agent 消息运行时';
+          else if (root) {
             try {
               await runtime.sendMessage(root, lane.ownerSessionId, [{ type: 'text', text: reuseMessage(lane, previous, workspace.path) }], { signal: AbortSignal.timeout(45_000) });
             } catch (error) { failure = errText(error); }
@@ -2265,8 +2567,9 @@ export function apply(ctx, config = {}) {
           }
           const detail = `复用原员工 ${lane.ownerName}（${lane.ownerSessionId}），第 ${lane.runCount} 轮 / 第 ${lane.reuseCount} 次复用，不新建员工；${specVersion} ${requirementIds.join('、')}；切片：${brief.slice(0, 180)}`;
           store.recordDispatch(workspace, utterance.id, 'reuse', lane.id, detail);
+          markRouted(lane.id, '复用原员工');
           receipt('reuse', lane.id, detail);
-          return `已复用原员工 ${lane.ownerName}（会话 ${lane.ownerSessionId}）在 ${lane.id} 的原会话承接新任务切片「${lane.title}」，没有新建员工；这是第 ${lane.runCount} 轮执行 / 第 ${lane.reuseCount} 次复用，旧任务「${previous.title}」的结果、验收证据与交接点已归档保留，本次验收重新为 pending。新切片已交给运行时送达同一员工。这只是一次分派回执，不代表员工完成。下一步：立即用一句话告诉用户已复用哪位原员工、下一步做什么，然后结束本轮把控制权让回用户，保持空闲；不要在本轮等待员工、亲自实现、重派新员工或跑测试。员工汇报会唤醒你。`;
+          return `已复用原员工 ${lane.ownerName}（会话 ${lane.ownerSessionId}）在 ${lane.id} 的原会话承接新任务切片「${lane.title}」，没有新建员工；这是第 ${lane.runCount} 轮执行 / 第 ${lane.reuseCount} 次复用，旧任务「${previous.title}」的结果、验收证据与交接点已归档保留，本次验收重新为 pending。宿主消息运行时已接受向同一员工投递新切片并驱动其进入 running（原话 ${utterance.id}）；这只确认续派送达/启动，不代表员工完成。下一步：立即用一句话告诉用户已复用哪位原员工、下一步做什么，然后结束本轮把控制权让回用户，保持空闲；不要在本轮等待员工、亲自实现、重派新员工或跑测试。员工汇报会唤醒你。`;
         }
         if (!target) return `codrive_dispatch 失败：action=${args.action} 需要 targetLaneId。`;
         if (args.action === 'update') {
@@ -2274,10 +2577,11 @@ export function apply(ctx, config = {}) {
           const { lane, update } = store.addLaneUpdate(workspace, target, directive, human);
           const delivery = await deliverLaneUpdate(ctx, store, workspace, lane.id, update.id);
           let detail = '已保存，等待任务启动后送达';
-          if (delivery.delivered) detail = '用户原话已送达正在运行的 Agent';
+          if (delivery.delivered) detail = '用户原话已由宿主消息运行时接受投递，原员工进入 running（尚未完成）';
           else if (delivery.error) detail = `已保存但暂未送达：${delivery.error}`;
           else if (lane.status === 'parked') detail = '任务被挂起，原话已保存，恢复时送达';
           store.recordDispatch(workspace, utterance.id, 'update', lane.id, detail);
+          if (!delivery.error) markRouted(lane.id, '更新已送达');
           receipt('update', lane.id, `${detail}${directive !== utterance.text ? `；主会话下发切片：${directive.slice(0, 240)}` : ''}`);
           const fresh = store.load(workspace).lanes.find((l) => l.id === lane.id);
           const reused = delivery.delivered && ['update', 'reuse'].includes(fresh.lastReuse?.mode) ? `本次复用原员工 ${fresh.ownerName}（${fresh.ownerSessionId}）在原会话继续，没有新建员工（累计复用 ${fresh.reuseCount} 次）。` : '';
@@ -2289,12 +2593,14 @@ export function apply(ctx, config = {}) {
           const { lane } = store.vetoLane(workspace, target, utterance.text, human);
           const interrupted = interruptChild(ctx, lane.ownerSessionId);
           store.recordDispatch(workspace, utterance.id, 'veto', lane.id, interrupted ? '已否决并通知运行时中断' : '已否决；当前没有运行中的子 Agent 需要中断');
+          markRouted(lane.id, '已否决');
           receipt('veto', lane.id, interrupted ? '已否决并通知运行时中断' : '已否决；当前无需中断');
           return `已否决并取消 ${lane.id}「${lane.title}」。${interrupted ? '已向运行时发出中断，正在停止其当前工作。' : '它当前没有在运行的子 Agent；不会再被自动启动。'}下一步：用一句话向用户说明已停止哪个方向并结束本轮；不要追等被中断员工，不要把它说成完成。`;
         }
         if (args.action === 'priority') {
           const { lane } = store.setLanePriority(workspace, target, args.priority, human);
           store.recordDispatch(workspace, utterance.id, 'priority', lane.id, `优先级 P${lane.priority}`);
+          markRouted(lane.id, `优先级 P${lane.priority}`);
           receipt('priority', lane.id, `优先级 P${lane.priority}`);
           return `已将 ${lane.id}「${lane.title}」优先级设为 P${lane.priority}（1 最高）。下一步：用一句话告知用户并结束本轮保持空闲，不等员工或亲自执行。`;
         }
@@ -2403,4 +2709,16 @@ export function apply(ctx, config = {}) {
   } else {
     logWarn(ctx, '[codrive] webServer 不可用：只看简报工具时无妨，但界面面板不可用');
   }
+
+  // Self-heal existing workspaces on load: repair missed human utterances from
+  // the host transcript and admit persisted ready lanes. This never starts a
+  // model turn directly; the host's resolveAgent/startActivation own lifecycle.
+  const bootTimer = setTimeout(() => {
+    try {
+      if (!prefs.enabled) return;
+      for (const workspace of recoverAllLedgers(ctx, store, journal)) schedulePump(ctx, store, workspace);
+    } catch (error) { logWarn(ctx, '[codrive] 启动自动恢复出错:', errText(error)); }
+  }, 30);
+  bootTimer.unref?.();
+  if (typeof ctx.effect === 'function') ctx.effect(() => () => clearTimeout(bootTimer));
 }

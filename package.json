@@ -1,8 +1,8 @@
 {
   "name": "dsh-codrive",
-  "version": "0.34.2",
+  "version": "0.34.3",
   "private": true,
-  "description": "共驾台：嵌入 DeepSeek Harness 原生右侧栏与设置页的人机共驾层。v0.34.2 复用已有员工作为默认路径：codrive_dispatch 的 reuse / 对已完成员工 update 会在同一员工与原会话继续，保留多轮归档、交接点和旧验收但不沿用为本次证据；失败不声称开工，主会话与侧栏明确显示复用了哪位员工。工具守卫在真实宿主 PTC 中继续放行全部 codrive_*，仅拒绝主会话直接执行或阻塞等待，PTC 内直接工具受守则约束。保留 v0.34.1 跨项目任务中心默认折叠、v0.34.0 主会话只做项目经理与彻底取消消息抬升、优先回执和自动取消；原话由宿主正常送达，员工执行与汇报，保留发送后计划复核、实时进度、任务台与更新安装。",
+  "description": "共驾台：嵌入 DeepSeek Harness 原生右侧栏与设置页的人机共驾层。v0.34.3 修复原话账本漏收与分派后员工不启动：真实用户的普通消息由宿主 inbox 事件即时幂等写入持久账本，并按绑定主会话的宿主转录只读补回历史遗漏；codrive_dispatch 在解析前核对原话，成功分派标记已路由，失败保留可重试，冷主会话由宿主 sessionController 自动恢复并经真实子 Agent 运行时启动，暂时失败保留 queued 诊断、定时自恢复且不重复启动。v0.34.2 的员工复用与归档、v0.34.1 跨项目任务中心默认折叠、v0.34.0 主会话只做项目经理与彻底取消消息抬升、优先回执和自动取消均保留；原话由宿主正常送达，员工执行与汇报，保留发送后计划复核、实时进度、任务台与更新安装。",
   "type": "module",
   "license": "MIT",
   "engines": {
@@ -27,7 +27,7 @@
   ],
   "scripts": {
     "test": "node --test test/*.test.mjs",
-    "check": "node --check index.js && node --check lib/core.js && node --check lib/progress.js && node --check lib/acceptance.js && node --check lib/coordinator.js && node --check lib/queue.js && node --check lib/prefs.js && node --check lib/journal.js && node --check lib/translate.js && node --check lib/intake.js && node --check lib/update.js && node --check lib/update-install.js && node --check lib/input-review.js && node --check lib/attention.js && node --check lib/continuity.js && node --check lib/live-activity.js && node --check lib/primary-policy.js && node --check client.js && node --check scripts/ui-smoke.mjs && node --check scripts/ui-boot.js",
+    "check": "node --check index.js && node --check lib/core.js && node --check lib/progress.js && node --check lib/acceptance.js && node --check lib/coordinator.js && node --check lib/queue.js && node --check lib/prefs.js && node --check lib/journal.js && node --check lib/human-ledger.js && node --check lib/translate.js && node --check lib/intake.js && node --check lib/update.js && node --check lib/update-install.js && node --check lib/input-review.js && node --check lib/attention.js && node --check lib/continuity.js && node --check lib/live-activity.js && node --check lib/primary-policy.js && node --check client.js && node --check scripts/ui-smoke.mjs && node --check scripts/ui-boot.js",
     "ui-smoke": "node scripts/ui-smoke.mjs"
   },
   "dsh": {

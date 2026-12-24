@@ -21,7 +21,7 @@ import { archiveResponse, makeUpdateArchive } from '../test/update-fixture.mjs';
 const here = dirname(fileURLToPath(import.meta.url));
 const project = dirname(here);
 const pkg = JSON.parse(readFileSync(join(project, 'package.json'), 'utf8'));
-const SMOKE_LATEST = '0.34.3'; // 模拟的远端新版必须严格新于本地 package.version
+const SMOKE_LATEST = '0.34.4'; // 模拟的远端新版必须严格新于本地 package.version
 const SMOKE_CURRENT = pkg.version;
 const edge = process.env.EDGE_PATH || 'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe';
 const reactDir = process.env.DSH_REACT_LIB || 'D:/DeepSeek Harness/resources/app/dsh/node_modules/@deepseek-ai/dsh-client-ui-react/lib';
@@ -1894,7 +1894,7 @@ try {
   assert.equal(await evaluate(`window.getComputedStyle(document.querySelector('[data-testid="lane-reuse-history-l-1"]')).display !== 'none'`), true, 'archived rounds are visible when expanded on the detailed desk');
   assert.equal(afterReuse.lanes.find((lane) => lane.id === 'l-1').lastOutput, '', 'no stale current-round output is shown after reuse');
 
-  console.log('UI smoke OK v0.34.2: reusing an idle employee keeps the same worker and shows ownership plus archived rounds, the whole cross-project center still starts folded, and earlier UI regressions still pass.');
+  console.log('UI smoke OK v0.34.3: the real React/Edge no-steer, direct send, plan recheck, reuse/archived rounds, task desk, cross-project and update regressions still pass.');
   console.log(`Final fixture v${st.version}: raw words=${(await apiState()).journal.rawCount}, design versions=${st.design.versions.length}, lanes=${st.lanes.length}, policy=${st.policy.mode}; ${prompts.length} prompts queued to main only.`);
 } catch (error) {
   console.error('UI smoke FAILED:', error.stack || error);

@@ -1,11 +1,22 @@
 
-# dsh-codrive 修改地图（v0.34.2）
+# dsh-codrive 修改地图（v0.34.3）
 
-> 基线：2026-12-24，`package.json` 0.34.2，Node v26.15.0。当前行为只以本文件顶部「v0.34.2」及仍有效的「v0.34.1／v0.34.0」为准；下方 v0.33.0、v0.32.0、v0.31.0、v0.30.0 及更早都是历史地图，行号与测试数字会漂移。**自动取消（v0.31.0）与优先抬升／插话／送达回执（v0.30–v0.33）均已被 v0.34.0 彻底移除，不能按旧地图恢复。**旧「发送前预审拦截、自动校订、选项签收」整条路径也早已退出 Enter 流程，旧数据只留追溯。
+> 基线：2026-12-24，`package.json` 0.34.3，Node v26.15.0。当前行为只以本文件顶部「v0.34.3」及仍有效的「v0.34.2／v0.34.1／v0.34.0」为准；下方 v0.33.0、v0.32.0、v0.31.0、v0.30.0 及更早都是历史地图，行号与测试数字会漂移。**自动取消（v0.31.0）与优先抬升／插话／送达回执（v0.30–v0.33）均已被 v0.34.0 彻底移除，不能按旧地图恢复。**旧「发送前预审拦截、自动校订、选项签收」整条路径也早已退出 Enter 流程，旧数据只留追溯。
 
 > v0.34.1 增量（2026-12-24）：`package.json` 已升为 **0.34.1**；最新 UI 交互地图是下方「v0.34.1：跨项目任务中心整体默认折叠」。v0.34.0 的主会话、员工与更新行为仍有效，历史小节中“当前版本 0.34.0／smoke 最新值 0.34.1／测试 144 项”等数字仅保留为那一版的记录。
 
 > v0.34.2 增量（2026-12-24）：`package.json` 升为 **0.34.2**；顶部新增「v0.34.2：优先复用已有员工」是复用 API 与数据地图，也是 `PRIMARY_BLOCKED_TOOLS`／PTC 例外的当前口径。v0.34.1 的整中心折叠地图与 v0.34.0 的 no-steer、员工汇报、坏工具边界仍有效；历史小节的旧测试数字不作当前基线。
+
+> v0.34.3 增量（2026-12-24）：`package.json` 升为 **0.34.3**；顶部新增「v0.34.3：真实原话自动入账，分派后员工自动启动」是原话采集、恢复、首次分派与调度恢复的当前地图。v0.34.2 的复用、归档和守卫口径仍有效；旧条目中的测试数字、smoke 远端版本号不作当前基线。
+
+## v0.34.3：真实原话自动入账，分派后员工自动启动
+
+- **实时入口与来源边界（`index.js`）。** 旧版 `onInboxInserted` 只登记计划复审，真实用户消息未进入 canonical journal。现在仍只在 `agent/inbox/inserted` 之后观察；若启用且来源是已绑定主会话的普通人类消息，先由 `captureNativeHuman` 调 `journal.addUtterance` 按宿主 `message.id` 幂等落盘，再镜像任务台。全新工作区只有尚无 primary 时才绑第一个真实顶层发话者；不会从别的会话或员工抢账。暂停只跳过复审，不跳过原话保存。`rawUserText` 只取文本块，不把 `source.kind=agent/tool/system` 归为用户。
+- **只读补账（`lib/human-ledger.js`）。** `readHumanTranscript` 仅按绑定的 `primary.sessionId` 找宿主会话流（zstd 或明文，`sessionsRoot` 从 `apply` 的内部配置或 `DSH_HOME/sessions` 推导，也接受测试用的显式 `transcriptFile`，不是普通工具参数）。`humanTranscriptRows` 只接受 `type=user/message`、`role=user`、`source.kind=user` 且有非空文本的行；畸形行和超限行跳过。`planRecovery` 永不修改旧 raw 文本：只给无 `messageId` 的旧行按顺序与文本相似度至少 0.62 关联真实宿主 id，其余缺失行原样按序追加 `origin=transcript-backfill`、`hostSeq` 和宿主时间。`recoverHumanLedger` 用幂等 `linkUtterance/addUtterance` 写 journal，再 `store.syncUtterances` 镜像。`recoverLedger` 缓存 3 秒、调用方可 `force:true`；调用点是启动 30ms 后一次全量、带 `sourceUtteranceIds` 的 spec 保存、历史读取、状态查询和派发等工具入口，不是后台高频轮询。已有账本无需先存在；无宿主流或尚未写入时只让实时入口负责，不伪造记录。
+- **写入字段与消费（`lib/journal.js`、`lib/core.js`）。** journal `utterance` 事件保留 `id/text/by/sessionId` 及可选来源元数据；`utterance_link` 仅补/修来源元数据且不改原文，同一 `messageId` 不同文本报冲突。`claimRpc` 仅在 `rpc-intake` 待成账的相同文本、相同会话上认领回执，不把一般历史或非人类行混入。`store.syncUtterances` 以 id 或消息 id 对齐镜像，保留既有 routing/状态。`codrive_dispatch` 成功后 `markRouted` 更新任务台状态、真实回执再在 journal 归约 `routed`；失败保留保持可重试。`create/reuse` 不再复用已消费原话，`update/veto/priority` 可在 `routed` 上原位追加管理动作，`clarify` 保持待用户澄清。`dispatchParameters`、工具说明与 coordinator 提示同步要求首次分派不再猜旧 id。
+- **首次分派宽限（`index.js:codrive_dispatch`）。** `DISPATCH_LEDGER_GRACE_MS=350`、每 20ms 的 `DISPATCH_LEDGER_POLL_MS` 只在没有可解析候选时重新 `recoverLedger(force:true)` 并读 store；不写假消息、不占用宿主。新消息已经同步采集时零等待；异步真实转录落盘后才出现时可在同一调用内匹配。无 `utteranceId` 取数字编号最大的待分派真实原话；未知、过期或另一协调器的显式 id 不偷换成新消息；`create` 显式旧 pending id 且已有更新 pending 时拒绝并指向最新。超时仍没有则明确失败，不自动重发历史。`DISPATCH_LEDGER_*` 是可测内部常量，不是用户配置。
+- **真实启动（`index.js:ensureRootAgent`、`startLane`、`pumpOnce`）。** 创建后的 `schedulePump` 调 `pumpWorkspace` 串行调度；冷 primary 先经真实宿主 `sessionController.resolveAgent` 恢复，并在 `agents.withoutInitiator` 内清除继承调用者归属，超时 20s 只影响后台，不阻塞已经返回的 dispatch 工具。仍不伪造 `agents` 对象或用户消息。`startLane` 经真实 `subagents.startActivation({provider:'spawn',parent:root,delivery:'parent'})`，只有宿主返回 `childId` 后才落库 `running/ownerSessionId`。根暂不可用保留 `ready` 并写 `lastError` 与 `wakeState`；`scheduleRootRetry` 以 400/1200/3000/6000/15000/30000ms 退避、unref 且单飞，成功清除；受暂停或容量限制不冒充失败。持久化 `agents` 缺失等真实启动异常标失败并保留诊断，可由主会话对同 worker/任务安全修订重试；不自动重复建员工。`reuse` 保持同 owner 真会话；自动集成员工 `schedulePump` 未改。
+- **回执/验证口径。** dispatch 返回是分派回执，create 默认只可说 `queued`，只有 state 的 lane 从宿主激活结果落为 `running` 才报告 running；员工最终报告与主会话验收仍是两关。`test/human-ledger.test.mjs` 3 项覆盖真实 zstd、来源过滤、去重/补漏/不改旧；`test/orchestration.test.mjs` v0.34.3 5 项覆盖原生首条即入账与冷根首派、漏事件补账首派、真实转录异步落盘宽限首派、过期 id 不吞最新、宿主写入暂不可用保留 queued 并自动重试只启动一次。均为临时目录、真实插件 `apply` 与确定性宿主夹具。真实 `dsh-home` 只作只读副本对账（原 24 条 + 实际漏收 34 条 = 58 条，二次恢复 0 条）；未重载运行宿主、未启动真实模型员工在线验收，未改 DSH 核心。发布版本、实测总数和 UI 证据见 README/CHANGELOG。
 
 ## v0.34.2：优先复用已有员工（r-38）
 
