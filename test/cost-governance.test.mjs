@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { DEFAULT_COST_POLICY, normalizeUsage, normalizeCostPolicy, normalizeGrant, addBudgetGrant, effectiveBudget, estimateInputTokens, evaluateBudget, normalizeGrant as _grant, createCostControl, budgetLabel } from '../lib/cost-control.js';
+import { DEFAULT_COST_POLICY, normalizeUsage, normalizeCostPolicy, normalizeGrant, addBudgetGrant, effectiveBudget, estimateInputTokens, evaluateBudget, normalizeGrant as _grant, createCostControl, budgetLabel, budgetRunway, BUDGET_CONVERGE_RATIO } from '../lib/cost-control.js';
 import { resolveRoute, validatePresetName, agentOptionsForRoute, sameRoute, chooseContextMode, describeRoute } from '../lib/task-routing.js';
 import { ROLE_NAMES, rolePromptBlock, roleTemplate, normalizeRole, defaultRoleForLane } from '../lib/worker-roles.js';
 import { workerPrompt } from '../lib/coordinator.js';
@@ -137,6 +137,32 @@ test('budget limits are hard at the boundary and grants add capacity without res
   assert.equal(verdict({ steps: 176 }, {}, g).kind, 'steps');
   assert.throws(() => addBudgetGrant(g, { runTokens: 1 }), code('COST_GRANT_INVALID'));
   assert.equal(budgetLabel({ kind: 'runTokens' }), '本轮 Token');
+});
+
+test('budget runway warns once a round is 75% used, favors the tightest limit, and never replaces the hard verdict', () => {
+  const now = Date.parse('2026-12-25T20:00:00.000Z');
+  const lane = { runCount: 3, startedAt: new Date(now - 60_000).toISOString() };
+  const runway = (run, extras = {}) => budgetRunway({ policy: DEFAULT_COST_POLICY, lane, run, now, ...extras });
+  assert.equal(BUDGET_CONVERGE_RATIO, 0.75);
+  assert.equal(runway({ tokens: 2_249_999, steps: 112, toolCalls: 299, wallMs: 0 }), null, 'below the warning window stays silent');
+  const first = runway({ tokens: 2_250_000 });
+  assert.deepEqual({ kind: first.kind, used: first.used, limit: first.limit, runCount: first.runCount }, { kind: 'runTokens', used: 2_250_000, limit: 3_000_000, runCount: 3 });
+  assert.equal(first.at, new Date(now).toISOString());
+  assert.equal(first.ratio, 0.75);
+  assert.equal(runway({ tokens: 3_000_000 }).kind, 'runTokens', 'the limit itself still has no overrun and can be warned');
+  assert.equal(runway({ tokens: 3_000_001 }), null, 'over-limit belongs to the existing hard stop only');
+  assert.equal(runway({ steps: 113 }).kind, 'steps');
+  assert.equal(runway({ toolCalls: 300 }).kind, 'toolCalls');
+  assert.equal(runway({}, { now: now + 33 * 60_000 }).kind, 'wallMs', '34 minutes of a 45-minute limit is in the window');
+  assert.equal(runway({}, { now: now + 32 * 60_000 }), null);
+  assert.equal(runway({ tokens: 2_700_000, steps: 150 }).kind, 'steps', 'the highest share is the useful signal');
+  const raised = runway({ tokens: 3_100_000 }, { grants: { runTokens: 1_000_000 } });
+  assert.deepEqual([raised.kind, raised.used, raised.limit], ['runTokens', 3_100_000, 4_000_000], 'grant changes the limit without hiding the warning');
+  const granted = runway({ tokens: 3_000_000 }, { grants: { runTokens: 1_000_000 } });
+  assert.deepEqual([granted.kind, granted.used, granted.limit], ['runTokens', 3_000_000, 4_000_000]);
+  assert.equal(runway({ tokens: 2_990_000 }, { grants: { runTokens: 1_000_000 } }), null);
+  assert.equal(runway({ tokens: 3_000_000 }, { policy: { ...DEFAULT_COST_POLICY, enabled: false } }), null);
+  assert.deepEqual(DEFAULT_COST_POLICY.runMaxTokens, 3_000_000, 'warning ratio is not a budget change');
 });
 
 test('local accounting persists per role, lane and round; tool duplicates do not reset on interleaving', async (t) => {

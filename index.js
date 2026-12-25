@@ -58,11 +58,12 @@ import {
 import {
   UpdateInstallError, createUpdateInstaller, defaultUpdateDownloadDir,
 } from './lib/update-install.js';
-import { createCostControl, estimateInputTokens, budgetLabel, normalizeUsage, REVIEW_PROMPT_VERSION } from './lib/cost-control.js';
+import { createCostControl, estimateInputTokens, budgetLabel, budgetRunway, normalizeUsage, REVIEW_PROMPT_VERSION } from './lib/cost-control.js';
 import { agentOptionsForRoute, chooseContextMode, describeRoute, resolveRoute, routeFingerprint, sameRoute, validatePresetName } from './lib/task-routing.js';
 import { defaultRoleForLane, normalizeRole, ROLE_NAMES } from './lib/worker-roles.js';
 import { createVerifyGate, formatGateResult } from './lib/verify-gate.js';
 import { resolveRuntimeSession, reconcilePersistedOwnership } from './lib/usage-ownership.js';
+import { createToolOutputArchive, normalizeToolOutputInlineChars } from './lib/tool-output.js';
 
 export const name = 'dsh-codrive';
 export const inject = ['tools', 'systemPrompt', 'webServer'];
@@ -84,6 +85,7 @@ const CANCEL_SETTLE_POLL_MS = 120;
 const PREFS = new WeakMap();
 const COST_CONTROLS = new WeakMap();
 const COST_RUNTIME = new WeakMap();
+const COST_BUDGET_NOTICES = new WeakMap();
 // What the host actually installed for this plugin instance. Reported to the
 // UI/diagnostics so "prompt-only" and "host-enforced" are never conflated.
 const PRIMARY_GUARDS = new WeakMap();
@@ -243,6 +245,14 @@ function scopedWorkerStatus(lane) {
   return `【你的任务切片状态】${lane.id}「${lane.title}」｜${LANE_STATUSES[lane.status] || lane.status}。原始任务与验收已在本会话上下文中；此处不重复回显，需要逐字重读时用 codrive_brief action:"read"，只读自己的切片。`;
 }
 
+/** Persistent worker context must stay byte-stable across lifecycle updates.
+ * DSH appends the whole runtime-context again when this text changes. Lane id
+ * and title locate the task; volatile status and checkpoints belong in tool
+ * results (codrive_lane list/checkpoint), which the model already receives. */
+function scopedWorkerAnchor(lane) {
+  return `【共驾台 · 执行子会话常驻定位｜${lane.id}「${lane.title}」｜任务切片已在启动/复用消息中，不重复注入】\n此常驻提示不含进度或状态；实时状态、交接点与证据用 codrive_lane action:"list"，需要接续时用 action:"checkpoint"。`;
+}
+
 /** Reconcile evidence by its own requirement/criterion fingerprint, never by blanket lane reset. */
 function reconcileSpecLanes(store, workspace, spec, diff, why = '', by = { role: 'system', name: '共驾台' }) {
   const touched = [...new Set([...diff.added, ...diff.modified, ...diff.removed, ...diff.restored].map((r) => r.id))];
@@ -251,17 +261,18 @@ function reconcileSpecLanes(store, workspace, spec, diff, why = '', by = { role:
 }
 
 /**
- * Cache-friendly pointer for the single main session. DSH appends a new
- * runtime-context user message whenever this text changes, so the reminder
- * must not carry the brief/design itself. The revision pair only updates the
- * tiny pointer when authoritative state changes; exact content is fetched on
- * demand via codrive_brief / codrive_spec read. The UI reads authoritative
- * state through its own API, so real-time UI updates do not depend on this
- * prompt text. Stable text keeps the cached model prefix intact.
+ * Cache-friendly pointer for the single main session. DSH appends another
+ * runtime-context user message whenever this text changes, so it must stay
+ * byte-stable while enabled. Never put state revisions, counters, timestamps
+ * or task status here: every write would append a full runtime-context copy
+ * to the hot history and replay it on every later model call. Exact state is
+ * fetched on demand via codrive_brief / codrive_spec read. The UI reads
+ * authoritative state through its own API, so real-time UI updates do not
+ * depend on this prompt text. Stable text keeps the cached model prefix intact.
  */
-function renderMainContext(workspace, c, core) {
+function renderMainContext(workspace) {
   return [
-    `【共驾台 · 唯一主会话｜工作区 ${workspace.path}｜修订 ${core.version}.${c.version}】`,
+    `【共驾台 · 唯一主会话｜工作区 ${workspace.path}】`,
     '你只是项目经理：先 codrive_brief action=read，按需 codrive_spec action=read。负责接收原话、保存设计、codrive_dispatch 分派、接收员工汇报、对照证据 codrive_verify 验收并反馈；不亲自实现、排查、改代码/文档、跑命令或长测试，不调用 wait_agent、subagent、workflow 等员工或阻塞等待。宿主能拦时拒直接执行/等待；PTC/run_code 仅作 codrive_* 桥，本体靠守则，禁借它执行；即使未被拒绝也必须分派给真实员工。',
     '每条原话先给用户一句可见状态；codrive_dispatch 返回后立即说明「已分派给谁/是复用原员工还是新建/下一步」并结束本轮，保持空闲，不等员工。员工负责执行并在开始、阻塞/需拍板、完成/失败时汇报；空闲的你被汇报唤醒后核对证据、分派复测或返工、记录验收并反馈。追加原话由宿主原样送入下一自然轮次：不抬升、不插话、不取消、不删除或重排，空闲即处理增量，不重派未受影响的员工。',
     '新分派先看可复用员工：同工作区已完成空闲且适配的原员工优先 codrive_dispatch action=reuse 承接新切片（原上下文与旧验收归档保留，新验收重新取证）；仅无合适、需并行、不适配/不可用、跨工作区或用户要新员工时 create；不并发唤醒同一员工。回执会写明复用了谁或新建。',
@@ -427,13 +438,47 @@ function stopLaneForBudget(ctx, store, workspace, laneId, stop) {
   return stop;
 }
 
-function checkWorkerBudget(ctx, info) {
+function checkWorkerBudget(ctx, info, sessionId = info.sessionId) {
   const rt = COST_RUNTIME.get(ctx);
   if (!rt || info.role !== 'worker' || !info.workspace || !info.laneId) return null;
   const lane = rt.store.load(info.workspace).lanes.find((l) => l.id === info.laneId);
   if (!lane || lane.status !== 'running' || (lane.runCount || 1) !== info.runCount) return null;
   const stop = rt.control.checkLane(info.workspace, lane);
-  return stop ? stopLaneForBudget(ctx, rt.store, info.workspace, lane.id, stop) : null;
+  if (stop) return stopLaneForBudget(ctx, rt.store, info.workspace, lane.id, stop);
+  maybeNoticeWorkerBudget(ctx, rt, info, lane, sessionId);
+  return null;
+}
+
+// The hard limit alone arrives after the expensive step has already happened.
+// At 75% observed usage, steer one short quality-preserving convergence notice
+// into the running worker's existing turn: verify what is essential, save the
+// handoff, and finish if safe. No wake-up, extra model call, reduced budget,
+// automatic 'done', or repeated reminder in the same round.
+function maybeNoticeWorkerBudget(ctx, rt, info, lane, sessionId) {
+  if (isSessionPaused(ctx, sessionId)) return null;
+  const runway = budgetRunway({
+    policy: rt.control.getPolicy(info.workspace), lane,
+    grants: rt.control.load(info.workspace).grants?.[lane.id],
+    run: rt.control.runStats(info.workspace, lane.id, info.runCount || 1), now: new Date(),
+  });
+  if (!runway) return null;
+  let warned = COST_BUDGET_NOTICES.get(ctx);
+  if (!warned) { warned = new Set(); COST_BUDGET_NOTICES.set(ctx, warned); }
+  const key = `${lane.id}:${runway.runCount}`;
+  if (warned.has(key)) return null;
+  const target = liveAgent(ctx, sessionId);
+  if (!target || target.status !== 'running' || typeof target.steer !== 'function') return null;
+  const label = budgetLabel(runway);
+  const percent = Math.floor(runway.used * 100 / runway.limit);
+  const text = `【共驾台 · 本地用量收敛提醒】${label}已观测到 ${runway.used}/${runway.limit}（${percent}%），尚未到硬边界。这不是错误或任务完成：请停止新增探索和整段日志输出，优先完成最重要的必要验证，并用 codrive_lane action:"checkpoint" 保存已证实结论、未决项与下一步；能安全交付就收尾。完整资料留文件，只回短结论；仍须保证质量与证据。达到硬边界会自动停泊，未完成不算成功。`;
+  try {
+    target.steer(coordinationMessage(text, 'codrive-budget-notice', '本地用量收敛提醒（未到硬边界）'));
+    warned.add(key);
+    return runway;
+  } catch (error) {
+    logWarn(ctx, '[codrive] 收敛提醒未能送入运行中的员工:', errText(error));
+    return null;
+  }
 }
 
 function observeSessionEvent(ctx, session, event) {
@@ -468,7 +513,7 @@ function observeSessionEvent(ctx, session, event) {
       provider: info.provider || message.provider || data.provider, model: info.model || message.model || data.model, effort: info.effort,
       usage, estimated: false,
     });
-    if (info.role === 'worker') checkWorkerBudget(ctx, info);
+    if (info.role === 'worker') checkWorkerBudget(ctx, info, sessionId);
   } else if (info.role === 'worker' && info.workspace && info.laneId) {
     const tool = rt.control.noteToolCall(info.workspace, { laneId: info.laneId, runCount: info.runCount, sessionId, name: data.name || '', args: data.arguments ?? data.input ?? '' });
     const lane = rt.store.load(info.workspace).lanes.find((l) => l.id === info.laneId);
@@ -477,6 +522,36 @@ function observeSessionEvent(ctx, session, event) {
       stopLaneForBudget(ctx, rt.store, info.workspace, info.laneId, { kind: 'identicalTools', used: tool.identical, limit, runCount: info.runCount, at: new Date().toISOString(), tool: tool.name, policy: 'local-observed-usage' });
     }
   }
+}
+
+/** Host-enforced, recoverable projection for one managed worker's large stdout. */
+function attachWorkerToolOutputProjection(ctx, prefs, store, journal, archive) {
+  if (typeof ctx.on !== 'function') return false;
+  ctx.on('tools/post-execute', async (exec, result, next) => {
+    const decision = await next();
+    try {
+      if (decision?.kind !== 'accept' || Object.hasOwn(decision, 'value')
+        || !prefs.enabled || exec?.parent !== undefined || exec?.name !== 'run_code'
+        || result?.isError === true) return decision;
+      const agent = exec?.agent;
+      const sessionId = typeof agent?.id === 'string' ? agent.id : agent?.session?.header?.id;
+      if (typeof sessionId !== 'string' || !sessionId || isSessionPaused(ctx, sessionId)) return decision;
+      const workspace = workspaceForAgent(ctx, agent);
+      if (!workspace) return decision;
+      const ident = identifyIn(ctx, store, journal, workspace, sessionId, { bind: false });
+      if (ident.role !== 'worker' || ident.lane?.status !== 'running' || isSessionPaused(ctx, ident.lane.rootSessionId)) return decision;
+      const content = decision.content ?? result?.content;
+      if (!Array.isArray(content) || content.length === 0
+        || !content.every((block) => block?.type === 'text' && typeof block.text === 'string')) return decision;
+      const archived = archive.store(content.map((block) => block.text).join(''));
+      if (!archived) return decision;
+      return { ...decision, content: [{ type: 'text', text: archived.text }] };
+    } catch (error) {
+      logWarn(ctx, '[codrive] 大输出收存失败，保留原工具结果:', errText(error));
+      return decision;
+    }
+  }, { prepend: true });
+  return true;
 }
 
 /**
@@ -2751,7 +2826,8 @@ export function apply(ctx, config = {}) {
   const continuity = createContinuity(configRoot ? { root: configRoot } : {});
   const live = createLiveActivity();
   PREFS.set(ctx, prefs);
-  const cost = createCostControl({ root: configRoot || defaultStateRoot() });
+  const costStateRoot = configRoot || defaultStateRoot();
+  const cost = createCostControl({ root: costStateRoot });
   COST_CONTROLS.set(ctx, cost);
   const costRuntime = { control: cost, store, sessions: new Map(), routerReservations: new Map(), verify: createVerifyGate({ cacheRoot: join(configRoot || defaultStateRoot(), 'cost-control', 'verify') }) };
   COST_RUNTIME.set(ctx, costRuntime);
@@ -3531,9 +3607,9 @@ export function apply(ctx, config = {}) {
         const workspace = workspaceForAgent(ctx, agent);
         if (!workspace) return '';
         const ident = identifyIn(ctx, store, journal, workspace, agent?.id, { bind: true });
-        if (ident.role === 'worker') return ident.lane ? `【共驾台 · 执行子会话状态指针｜任务切片已在启动/复用消息中，不重复注入】\n${scopedWorkerStatus(ident.lane)}` : '';
+        if (ident.role === 'worker') return ident.lane ? scopedWorkerAnchor(ident.lane) : '';
         if (ident.role !== 'main') return '【共驾台】本工作区的协调由唯一主会话负责。这个会话不是主会话，只读查看任务；不要修改协作状态、代替用户拍板或分派其他 Agent。';
-        return renderMainContext(workspace, ident.collab, ident.core);
+        return renderMainContext(workspace);
       } catch (error) {
         logWarn(ctx, '[codrive] 简报注入失败:', error instanceof Error ? error.message : String(error));
         return '';
@@ -3543,6 +3619,15 @@ export function apply(ctx, config = {}) {
 
   if (typeof ctx.on === 'function') {
     const detachLive = attachLiveActivity(ctx, live, { enabled: () => prefs.enabled });
+    if (config.toolOutputProjection !== false) {
+      try {
+        const archive = createToolOutputArchive({
+          root: join(costStateRoot, 'cost-control', 'tool-outputs'),
+          maxInlineChars: normalizeToolOutputInlineChars(config.toolOutputInlineChars),
+        });
+        attachWorkerToolOutputProjection(ctx, prefs, store, journal, archive);
+      } catch (error) { logWarn(ctx, '[codrive] 大输出投影未安装，保留原工具结果:', errText(error)); }
+    }
     ctx.on('session/event', (session, event) => {
       try { observeSessionEvent(ctx, session, event); }
       catch (error) { logWarn(ctx, '[codrive] 观测用量失败（不中断宿主）:', errText(error)); }

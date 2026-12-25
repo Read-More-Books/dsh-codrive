@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, existsSync, readdirSync, readFileSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -171,6 +171,7 @@ function harness(options = {}) {
     stateDir: join(base, 'state'),
     ...(options.protectPromptCache === false ? { protectPromptCache: false } : {}),
     ...(options.enableTranscript ? { transcriptFile: join(base, 'host-transcript.jsonl'), sessionsRoot: join(base, 'host-sessions') } : {}),
+    ...(options.pluginConfig || {}),
   });
   const route = routes[0];
   const post = async (method, body) => {
@@ -240,7 +241,7 @@ function harness(options = {}) {
     throw new Error(`timed out waiting for ${label}`);
   };
   const transcriptFile = options.enableTranscript ? join(base, 'host-transcript.jsonl') : undefined;
-  return { base, dirA, dirB, sessions, tools, prompts, deliveries, inbox, activations, sent, interrupts, cancels, warnings, guards, settlement, initiatorCleared, post, execFor, end, stateOf, waitFor, activeByRoot, subagents, emit, transcriptFile };
+  return { base, dirA, dirB, sessions, tools, prompts, deliveries, inbox, activations, sent, interrupts, cancels, warnings, guards, settlement, initiatorCleared, post, execFor, end, stateOf, waitFor, activeByRoot, subagents, emit, transcriptFile, listeners };
 }
 
 async function firstLane(h, text = '实现登录页面并运行测试') {
@@ -382,8 +383,8 @@ test('worker gets only its slice, cannot read global brief/spec or make decision
   assert.ok(!own.includes('#2563eb'), 'lane list does not replay the full slice already present in the activation message');
   assert.ok(!own.includes('spec-v2'));
   const runtimePointer = h.prompts[0].text({ agent: h.sessions.get(worker.childId) });
-  assert.match(runtimePointer, /状态指针[\s\S]*l-1/);
-  assert.ok(runtimePointer.length < 500, 'per-step automatic context stays a tiny worker status pointer');
+  assert.match(runtimePointer, /执行子会话常驻定位[\s\S]*l-1/);
+  assert.ok(runtimePointer.length < 500, 'per-step automatic context stays a tiny worker positioning pointer');
   assert.ok(!runtimePointer.includes('#2563eb'));
   const workerHistory = await h.tools.get('codrive_history').execute({ query: '998' }, exec);
   assert.ok(!workerHistory.includes('998'));
@@ -395,6 +396,7 @@ test('worker gets only its slice, cannot read global brief/spec or make decision
   await h.stateOf();
   let st = await h.stateOf();
   assert.equal(st.lanes[0].status, 'done');
+  assert.equal(h.prompts[0].text({ agent: h.sessions.get(worker.childId) }), runtimePointer, 'worker lifecycle status changes must not alter persistent system context or append another runtime-context copy');
   assert.equal(st.lanes[0].resultStatus, 'completed');
   assert.equal(st.lanes[0].verificationStatus, 'pending');
   assert.match(st.lanes[0].lastOutput, /自报：按钮已经改蓝/);
@@ -2215,6 +2217,139 @@ test('cost guard wiring: the real plugin registration stops compress for its mai
   assert.equal(raised.json.state.lanes[0].runCount, 3);
   assert.equal(h.sent.length, 2);
   assert.match(h.sent.at(-1).text, /重复相同工具调用/);
+});
+
+test('cost governance runtime: a running worker gets one 75% convergence steer, then the same hard stop and a fresh runway after an explicit grant', async () => {
+  const h = harness();
+  await firstLane(h, '实现费用保护的执行任务');
+  const child = h.activations[0].childId;
+  const worker = h.sessions.get(child);
+  worker.status = 'running';
+  const notices = [];
+  worker.steer = (message) => notices.push(message);
+  const usage = (u) => h.emit('session/event', worker, { type: 'assistant/message', data: { usage: u } });
+  const laneNow = async () => (await h.stateOf()).lanes.find((l) => l.id === 'l-1');
+
+  usage({ inputTokens: 2_000_000, outputTokens: 50_000, cacheReadTokens: 200_000 });
+  let lane = await laneNow();
+  assert.equal(lane.status, 'running', 'early notice does not stop or complete the worker');
+  assert.equal(lane.budgetStop, null);
+  assert.equal(h.interrupts.length, 0);
+  assert.equal(notices.length, 1);
+  assert.equal(notices[0].role, 'user');
+  assert.equal(notices[0].source.kind, 'codrive-budget-notice');
+  assert.equal(notices[0].source.form, 'notice');
+  assert.equal(Object.isFrozen(notices[0]), true);
+  assert.equal(Object.isFrozen(notices[0].content[0]), true);
+  assert.match(notices[0].content[0].text, /本轮 Token/);
+  assert.match(notices[0].content[0].text, /2250000\/3000000（75%）/);
+  assert.match(notices[0].content[0].text, /这不是错误或任务完成/);
+  assert.match(notices[0].content[0].text, /checkpoint/);
+  assert.match(notices[0].content[0].text, /硬边界会自动停泊/);
+  assert.equal(h.activations.length, 1, 'notice creates no new model run');
+
+  usage({ inputTokens: 1, outputTokens: 1 });
+  lane = await laneNow();
+  assert.equal(lane.status, 'running');
+  assert.equal(notices.length, 1, 'one reminder per round, not on every later step');
+
+  h.emit('session/event', h.sessions.get('sess-a'), { type: 'assistant/message', data: { usage: { inputTokens: 2_500_000 } } });
+  assert.equal(notices.length, 1, 'main-session usage receives no employee notice');
+  assert.equal(h.sent.length, 0, 'the notice does not wake an idle employee through the subagent service');
+
+  usage({ inputTokens: 800_000 });
+  lane = await laneNow();
+  assert.equal(lane.status, 'parked');
+  assert.equal(lane.parkReason, 'budget');
+  assert.deepEqual([lane.budgetStop.kind, lane.budgetStop.used, lane.budgetStop.limit], ['runTokens', 3_050_002, 3_000_000]);
+  assert.equal(h.interrupts.length, 1);
+  assert.equal(notices.length, 1, 'crossing the hard limit does not add a duplicate notice');
+
+  const granted = await h.post('lane_budget', { sessionId: 'sess-a', id: 'l-1', grant: { addTokens: 2_000_000 } });
+  assert.equal(granted.status, 200, JSON.stringify(granted.json));
+  assert.equal(granted.json.state.lanes[0].runCount, 2);
+  worker.status = 'running';
+  usage({ inputTokens: 3_000_000 });
+  assert.equal(notices.length, 1, 'new round uses its increased limit (3M of 5M is only 60%)');
+  usage({ inputTokens: 800_000 });
+  lane = await laneNow();
+  assert.equal(lane.status, 'running');
+  assert.equal(h.interrupts.length, 1, 'hard stop was not weakened by the grant');
+  assert.equal(notices.length, 2);
+  assert.match(notices[1].content[0].text, /3800000\/5000000（76%）/);
+
+  worker.status = 'idle';
+  usage({ inputTokens: 20_000 });
+  assert.equal(notices.length, 2, 'an idle target is never woken just to receive a notice');
+});
+
+test('cost governance runtime: a large successful worker run_code result is archived before a bounded preview enters the model', async () => {
+  const h = harness();
+  await firstLane(h, '实现大输出收存与按需读取');
+  const child = h.activations[0].childId;
+  const worker = h.sessions.get(child);
+  const hooks = h.listeners.get('tools/post-execute');
+  assert.equal(hooks?.size, 1);
+  const hook = [...hooks][0];
+  const outDir = join(h.base, 'state', 'cost-control', 'tool-outputs');
+  const files = () => existsSync(outDir) ? readdirSync(outDir) : [];
+  const extra = [{ role: 'user', content: [{ type: 'text', text: 'keep-this-context' }] }];
+  const base = { kind: 'accept', additionalContexts: extra, metadata: { source: 'test' } };
+  const raw = '开头😀\n' + '证据行\n'.repeat(2200) + '结尾';
+  assert.ok(raw.length > 8000, 'the fixture crosses the default inline limit');
+  const exec = { name: 'run_code', arguments: { code: 'print evidence' }, callId: 'call-1', rootCallId: 'call-1', agent: worker };
+  const result = { content: [{ type: 'text', text: raw }], isError: false };
+
+  const projected = await hook(exec, result, async () => base);
+  assert.equal(projected.kind, 'accept');
+  assert.notEqual(projected, base);
+  assert.equal(projected.additionalContexts, extra, 'host additional contexts are preserved');
+  assert.deepEqual(projected.metadata, base.metadata);
+  assert.equal(result.content[0].text, raw, 'the host result is never mutated in place');
+  assert.equal(Object.hasOwn(base, 'content'), false);
+  assert.equal(files().length, 1);
+  const stored = join(outDir, files()[0]);
+  assert.equal(readFileSync(stored, 'utf8'), raw, 'the complete original survives byte-for-byte as UTF-8');
+  assert.equal(projected.content.length, 1);
+  assert.equal(projected.content[0].type, 'text');
+  const inline = projected.content[0].text;
+  assert.match(inline, /大输出已存档，工具已成功执行/);
+  assert.ok(inline.includes(stored));
+  assert.ok(inline.includes(String(raw.length)));
+  assert.ok(inline.startsWith('开头😀\n证据行\n'));
+  assert.ok(inline.includes(raw.slice(-50)));
+  assert.ok(inline.length < raw.length, 'only the head, tail, and short notice enter later prompts');
+  assert.ok(!inline.includes(raw.slice(50, raw.length - 50)), 'the dropped middle is absent from the inline payload');
+  assert.equal((await h.stateOf()).lanes[0].status, 'running', 'projection does not fake task progress or park the lane');
+
+  const small = { content: [{ type: 'text', text: '小结果'.repeat(500) }], isError: false };
+  assert.equal(await hook({ ...exec, callId: 'small' }, small, async () => base), base, 'small outputs stay exactly as the host produced them');
+  assert.equal(await hook({ ...exec, agent: h.sessions.get('sess-a'), callId: 'main' }, result, async () => base), base, 'the primary session is outside this projection');
+  assert.equal(await hook({ ...exec, callId: 'other-tool', name: 'codrive_brief' }, result, async () => base), base, 'only outer run_code output is in scope');
+  assert.equal(await hook({ ...exec, callId: 'nested', parent: { callId: 'outer' } }, result, async () => base), base, 'nested PTC dispatch output is outside this projection');
+  assert.equal(await hook({ ...exec, callId: 'error' }, { ...result, isError: true }, async () => base), base, 'error feedback is never replaced by a success archive notice');
+  const valueDecision = { kind: 'accept', value: { rows: [1, 2, 3] } };
+  assert.equal(await hook({ ...exec, callId: 'value' }, result, async () => valueDecision), valueDecision, 'structured canonical values stay untouched');
+  const mixedDecision = { kind: 'accept', content: [{ type: 'text', text: raw }, { type: 'image', data: 'placeholder' }] };
+  assert.equal(await hook({ ...exec, callId: 'mixed' }, result, async () => mixedDecision), mixedDecision, 'mixed text and image content is not collapsed');
+  assert.equal(await hook({ ...exec, callId: 'unbound', agent: h.sessions.get('sess-b') }, result, async () => base), base, 'unbound sessions are untouched');
+  assert.equal(files().length, 1);
+  const paused = await h.post('set_session_paused', { sessionId: 'sess-a', paused: true });
+  assert.equal(paused.status, 200, JSON.stringify(paused.json));
+  assert.equal(await hook({ ...exec, callId: 'paused' }, result, async () => base), base, 'a paused session keeps the original result');
+  assert.equal(files().length, 1);
+  assert.equal(h.warnings.length, 0);
+  assert.equal(h.interrupts.length, 0, 'large output alone does not interrupt the employee');
+});
+
+test('cost governance runtime: large-output projection can be rolled back and bad configuration fails open', async () => {
+  const off = harness({ pluginConfig: { toolOutputProjection: false } });
+  assert.equal(off.listeners.get('tools/post-execute'), undefined, 'explicit rollback registers no post-execute hook');
+  const invalid = harness({ pluginConfig: { toolOutputInlineChars: 1 } });
+  assert.equal(invalid.listeners.get('tools/post-execute'), undefined, 'invalid limits do not install a half-configured hook');
+  assert.ok(invalid.warnings.some((line) => line.includes('大输出投影未安装，保留原工具结果')));
+  const valid = harness({ pluginConfig: { toolOutputInlineChars: 512 } });
+  assert.equal(valid.listeners.get('tools/post-execute')?.size, 1, 'a bounded custom inline limit installs normally');
 });
 
 test('task routing: explicit role and provider options pass through the real activation without silent downgrade; presets stay strict', async () => {

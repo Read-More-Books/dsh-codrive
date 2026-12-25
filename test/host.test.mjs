@@ -136,17 +136,18 @@ test('tool schemas stay compact while keeping every public action, field and bou
   assert.equal(h.tools.get('codrive_dispatch').parameters.properties.priority.maximum, 9);
 });
 
-test('main prompt is a tiny cache-stable pointer; full brief and design stay available on demand', async () => {
+test('main prompt is a tiny byte-stable pointer; state writes never trigger another runtime-context copy', async () => {
   const h = harness();
   const brief = h.tools.get('codrive_brief');
   const spec = h.tools.get('codrive_spec');
   const main = h.sessions.get('sess-a');
   const prompt = () => h.prompts[0].text({ agent: main });
-  const stable = (text) => text.replace(/｜修订 \d+\.\d+】/, '｜修订 #】');
   const before = prompt();
   assert.match(before, /唯一主会话｜工作区/);
   assert.match(before, /codrive_brief action=read/);
   assert.ok(before.length < 900, `main pointer should stay tiny, got ${before.length} chars`);
+  assert.doesNotMatch(before, /｜修订 /, 'volatile state versions must not enter the persistent system context');
+  assert.equal(prompt(), before, 'unchanged state must render identical bytes');
 
   const marker = '实时状态长文标记-7c91';
   const longGoal = `${marker}：${'目标细节'.repeat(120)}`;
@@ -154,9 +155,8 @@ test('main prompt is a tiny cache-stable pointer; full brief and design stay ava
   assert.match(await brief.execute({ action: 'add', kind: 'decision', text: `${marker}：选定按需读取` }, h.execFor('sess-a')), /已记录已定决策/);
   assert.match(await spec.execute({ action: 'save', title: '缓存优化', goals: ['保持功能'], requirements: [{ text: `${marker}：设计也要可查` }] }, h.execFor('sess-a')), /已保存活设计/);
   const after = prompt();
-  assert.notEqual(after, before, 'the revision token should tell the model state changed');
-  assert.equal(stable(after), stable(before), 'state body must not be re-injected or churn the cached prompt');
-  assert.ok(after.length - before.length <= 4, `a state write should only change revision digits, grew ${after.length - before.length}`);
+  assert.equal(after, before, 'DSH appends runtime-context whenever this text differs; state writes must leave every byte unchanged');
+  assert.equal(prompt(), before, 're-reading after writes still renders the same bytes');
   assert.doesNotMatch(after, /实时状态长文标记-7c91/);
   assert.doesNotMatch(after, /已定决策/);
   const fullBrief = await brief.execute({ action: 'read' }, h.execFor('sess-a'));
