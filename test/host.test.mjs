@@ -95,11 +95,11 @@ test('tool schemas stay compact while keeping every public action, field and bou
     codrive_brief: ['action', 'kind', 'id', 'text', 'rationale', 'scope', 'decision', 'replacementId', 'reason', 'include_retired', 'include_drafts'],
     codrive_spec: ['action', 'parentVersion', 'title', 'goals', 'constraints', 'requirements', 'assumptions', 'unknowns', 'changeKind', 'changeSummary', 'sourceUtteranceIds', 'version', 'reason'],
     codrive_ask: ['action', 'id', 'question', 'context', 'options', 'recommended', 'rationale', 'risk', 'reversible', 'impact'],
-    codrive_dispatch: ['utteranceId', 'action', 'targetLaneId', 'title', 'brief', 'priority', 'dependsOn', 'specVersion', 'requirementIds', 'acceptance', 'acceptanceItems', 'text', 'detail'],
+    codrive_dispatch: ['utteranceId', 'action', 'targetLaneId', 'title', 'brief', 'priority', 'dependsOn', 'specVersion', 'requirementIds', 'acceptance', 'acceptanceItems', 'text', 'detail', 'role', 'contextMode', 'route'],
     codrive_lane: ['action', 'reason', 'summary', 'verified', 'open', 'next'],
     codrive_history: ['query', 'type', 'id', 'laneId', 'limit'],
     codrive_progress: ['action', 'title', 'note', 'reset', 'steps', 'stepId', 'detail', 'evidence', 'status', 'blockedReason', 'reason'],
-    codrive_verify: ['laneId', 'verdict', 'summary', 'evidence', 'checks'],
+    codrive_verify: ['laneId', 'command', 'cwd', 'force', 'verdict', 'summary', 'evidence', 'checks'],
   };
   for (const [name, keys] of Object.entries(expectedKeys)) {
     const tool = h.tools.get(name);

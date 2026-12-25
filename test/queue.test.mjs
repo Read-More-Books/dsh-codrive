@@ -105,3 +105,18 @@ test('question attention order is explainable: impact, consequence, risk, waitin
   assert.equal(questions.find((item) => item.id === 'q-wider').answer, undefined);
   assert.match(QUEUE_POLICY.questions.detail, /不会改变推荐，也不会替你作答/);
 });
+
+test('v0.35.0 queue explains a confirmed cancellation with its canonical reason', () => {
+  const cancelled = lane('l-1', {
+    status: 'cancelled', cancelReason: '安装包已损坏的问题已解决了',
+    cancellation: { state: 'confirmed', reason: '安装包已损坏的问题已解决了，按钮颜色继续调整。' },
+  });
+  const legacy = lane('l-2', { status: 'cancelled', cancelReason: '用户手动停止' });
+  const explained = explainLanes({ lanes: [cancelled, legacy] });
+  assert.equal(explained.items['l-1'].code, 'cancelled');
+  assert.match(explained.items['l-1'].reason, /^已取消并停止：/);
+  assert.match(explained.items['l-1'].reason, /安装包已损坏的问题已解决了，按钮颜色继续调整。/);
+  assert.doesNotMatch(explained.items['l-1'].reason, /undefined/);
+  assert.match(explained.items['l-2'].reason, /已取消并停止：用户手动停止；/);
+  assert.equal(explained.items['l-2'].code, 'cancelled');
+});

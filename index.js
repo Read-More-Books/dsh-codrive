@@ -4,7 +4,7 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import {
   CoDriveError,
   KINDS,
@@ -14,6 +14,7 @@ import {
   RISKS,
   SCOPES,
   createStore,
+  defaultStateRoot,
   renderAnswerMessage,
   renderBrief,
   renderQuestionList,
@@ -41,6 +42,7 @@ import { createInputReviews, requestInputReview, requestPlanReview } from './lib
 import { createContinuity, deliveryGate, postReviewContext, reviewFailure } from './lib/continuity.js';
 import { createLiveActivity, attachLiveActivity } from './lib/live-activity.js';
 import { attachPrimaryToolGuard } from './lib/primary-policy.js';
+import { detectCancelIntent, matchCancelTarget } from './lib/cancel-intent.js';
 import {
   createJournal, currentSpec, diffSpecs, renderDiff, renderSpec,
   searchHistory,
@@ -55,6 +57,10 @@ import {
 import {
   UpdateInstallError, createUpdateInstaller, defaultUpdateDownloadDir,
 } from './lib/update-install.js';
+import { createCostControl, estimateInputTokens, budgetLabel, normalizeUsage, REVIEW_PROMPT_VERSION } from './lib/cost-control.js';
+import { agentOptionsForRoute, chooseContextMode, describeRoute, resolveRoute, routeFingerprint, sameRoute, validatePresetName } from './lib/task-routing.js';
+import { defaultRoleForLane, normalizeRole, ROLE_NAMES } from './lib/worker-roles.js';
+import { createVerifyGate, formatGateResult } from './lib/verify-gate.js';
 
 export const name = 'dsh-codrive';
 export const inject = ['tools', 'systemPrompt', 'webServer'];
@@ -68,7 +74,14 @@ const ROUTER_TIMEOUT_MS = 90_000;
 // the review if a broken stream ignores that signal and never settles.
 const POST_REVIEW_TIMEOUT_MS = 45_000;
 const POST_REVIEW_WATCHDOG_MS = 60_000;
+// `subagents.interrupt()` is fire-and-forget. Keep a bounded, observable
+// cancelling phase until the host reports the child idle (or emits its end);
+// never turn a request into a synthetic "cancelled" just because it was sent.
+const CANCEL_SETTLE_TIMEOUT_MS = 8_000;
+const CANCEL_SETTLE_POLL_MS = 120;
 const PREFS = new WeakMap();
+const COST_CONTROLS = new WeakMap();
+const COST_RUNTIME = new WeakMap();
 // What the host actually installed for this plugin instance. Reported to the
 // UI/diagnostics so "prompt-only" and "host-enforced" are never conflated.
 const PRIMARY_GUARDS = new WeakMap();
@@ -362,6 +375,93 @@ function liveAgent(ctx, sessionId) {
   }
 }
 
+// Runtime cost observation adds no model call and does not rewrite prompts.
+// Only host-reported usage is recorded; missing usage is an estimated zero,
+// never a fabricated vendor amount.
+function costOf(ctx) { return COST_CONTROLS.get(ctx) || null; }
+
+function noteRuntimeSession(ctx, sessionId, details) {
+  const rt = COST_RUNTIME.get(ctx);
+  if (!rt || typeof sessionId !== 'string' || !sessionId) return;
+  rt.sessions.set(sessionId, { ...(rt.sessions.get(sessionId) || {}), ...details });
+  if (rt.sessions.size > 1000) rt.sessions.delete(rt.sessions.keys().next().value);
+}
+
+function stopLaneForBudget(ctx, store, workspace, laneId, stop) {
+  const rt = COST_RUNTIME.get(ctx);
+  if (!rt) return null;
+  let lane = store.load(workspace).lanes.find((l) => l.id === laneId);
+  if (!lane || lane.status !== 'running') return null;
+  if (lane.budgetStop) return lane.budgetStop;
+  const label = budgetLabel(stop);
+  const note = `本地用量硬边界触发：${label} ${stop.used} > ${stop.limit}（第 ${stop.runCount} 轮）。已停止继续推进；这是预算熔断，不是任务成功。追加预算并显式恢复后才可继续。`;
+  try {
+    store.addLanePark(workspace, laneId, 'budget', note);
+    store.patchLane(workspace, laneId, { budgetStop: stop }, `${laneId} 用量熔断：${label}`);
+    lane = store.load(workspace).lanes.find((l) => l.id === laneId);
+    if (lane) {
+      // Every stop gets its own guard revision. Keeping only the first
+      // checkpoint would replay an obsolete reason on a later loop stop;
+      // carrying the prior bounded handoff forward never discards worker facts.
+      const prior = lane.checkpoint;
+      const stopFact = `本地观测${label}达到上限；任务未完成，不得当作成功。`;
+      store.addLaneCheckpoint(workspace, laneId, {
+        summary: (prior?.summary ? `此前交接：${prior.summary}；` : '') + `费用/循环保护自动记录：${label} 达到上限，本次没有新增已验证结论。`,
+        verified: prior?.verified || '尚无本轮新增验证；此前验收事实以存档为准。',
+        open: prior?.open ? `${prior.open}；${stopFact}` : stopFact,
+        next: prior?.next || '需要用户显式追加预算后从当前任务切片恢复。',
+      }, { role: 'agent', name: 'codrive-cost-guard', sessionId: lane.ownerSessionId });
+    }
+    interruptChild(ctx, lane.ownerSessionId);
+  } catch (error) {
+    logWarn(ctx, '[codrive] 费用熔断记录失败:', errText(error));
+  }
+  return stop;
+}
+
+function checkWorkerBudget(ctx, info) {
+  const rt = COST_RUNTIME.get(ctx);
+  if (!rt || info.role !== 'worker' || !info.workspace || !info.laneId) return null;
+  const lane = rt.store.load(info.workspace).lanes.find((l) => l.id === info.laneId);
+  if (!lane || lane.status !== 'running' || (lane.runCount || 1) !== info.runCount) return null;
+  const stop = rt.control.checkLane(info.workspace, lane);
+  return stop ? stopLaneForBudget(ctx, rt.store, info.workspace, lane.id, stop) : null;
+}
+
+function observeSessionEvent(ctx, session, event) {
+  const rt = COST_RUNTIME.get(ctx);
+  if (!rt || !event || !session) return;
+  const type = event.type || event.kind;
+  if (type !== 'assistant/message' && type !== 'tool/call') return;
+  const data = event.data || {};
+  const sessionId = session.id || data.sessionId;
+  let info = rt.sessions.get(sessionId);
+  if (!info) {
+    const agent = liveAgent(ctx, sessionId) || session;
+    const workspace = workspaceForAgent(ctx, agent);
+    if (!workspace) return;
+    info = { role: 'main', trigger: 'host-session', workspace };
+  }
+  if (type === 'assistant/message') {
+    const rawUsage = data.usage || data.message?.usage || event.usage || {};
+    const usage = normalizeUsage(rawUsage);
+    const message = data.message || {};
+    rt.control.recordUsage(info.workspace, {
+      role: info.role, trigger: info.trigger || info.role, sessionId, laneId: info.laneId, runCount: info.runCount,
+      provider: info.provider || message.provider || data.provider, model: info.model || message.model || data.model, effort: info.effort,
+      usage, estimated: false,
+    });
+    if (info.role === 'worker') checkWorkerBudget(ctx, info);
+  } else if (info.role === 'worker' && info.workspace && info.laneId) {
+    const tool = rt.control.noteToolCall(info.workspace, { laneId: info.laneId, runCount: info.runCount, sessionId, name: data.name || '', args: data.arguments ?? data.input ?? '' });
+    const lane = rt.store.load(info.workspace).lanes.find((l) => l.id === info.laneId);
+    const limit = rt.control.getPolicy(info.workspace).maxIdenticalTools;
+    if (lane?.status === 'running' && (lane.runCount || 1) === info.runCount && tool.identical > limit) {
+      stopLaneForBudget(ctx, rt.store, info.workspace, info.laneId, { kind: 'identicalTools', used: tool.identical, limit, runCount: info.runCount, at: new Date().toISOString(), tool: tool.name, policy: 'local-observed-usage' });
+    }
+  }
+}
+
 /**
  * Observe (never reserve) the official per-root-Agent concurrency pool.
  * A missing observation stays unknown instead of being guessed as free.
@@ -410,6 +510,41 @@ function laneQueueFor(ctx, state) {
 const rootWakeFlights = new WeakMap();
 const rootWakeInfo = new WeakMap();
 const rootRetryState = new WeakMap();
+// Cancellation must see a worker that is still being accepted by the host.
+// This tracks the async window from ready -> real child id, per plugin context.
+const laneStartFlights = new WeakMap();
+function laneStartFlight(ctx, workspace, laneId) {
+  return laneStartFlights.get(ctx)?.get(`${workspace.key}:${laneId}`) || null;
+}
+// done→update and done→reuse deliver through subagents.sendMessage, which may
+// stay pending for a while before the host accepts it. Acceptance itself can
+// wake an idle child, so an idle Agent is NOT proof that cancellation won while
+// such a delivery is in flight. Track that transport window explicitly.
+const laneDeliveryFlights = new WeakMap();
+function deliveryFlightsFor(ctx) {
+  let map = laneDeliveryFlights.get(ctx);
+  if (!map) { map = new Map(); laneDeliveryFlights.set(ctx, map); }
+  return map;
+}
+function hasPendingLaneDelivery(ctx, workspace, laneId) {
+  return Boolean(laneDeliveryFlights.get(ctx)?.get(`${workspace.key}:${laneId}`)?.size);
+}
+async function sendTrackedLaneMessage(ctx, workspace, laneId, root, ownerSessionId, content) {
+  const runtime = service(ctx, 'subagents');
+  if (!runtime || typeof runtime.sendMessage !== 'function') throw new Error('当前宿主没有可用的子 Agent 消息运行时');
+  const flights = deliveryFlightsFor(ctx);
+  const key = `${workspace.key}:${laneId}`;
+  let pending = flights.get(key);
+  if (!pending) { pending = new Set(); flights.set(key, pending); }
+  const flight = { ownerSessionId };
+  pending.add(flight);
+  try {
+    return await runtime.sendMessage(root, ownerSessionId, content, { signal: AbortSignal.timeout(45_000) });
+  } finally {
+    pending.delete(flight);
+    if (!pending.size && flights.get(key) === pending) flights.delete(key);
+  }
+}
 function wakeInfoFor(ctx) {
   let map = rootWakeInfo.get(ctx);
   if (!map) { map = new Map(); rootWakeInfo.set(ctx, map); }
@@ -517,6 +652,12 @@ async function startLane(ctx, store, workspace, laneId) {
   // Quick pause stops admitting new work for this session. Already-running
   // child sessions are left to finish; resume admits queued lanes afterward.
   if (isSessionPaused(ctx, lane.rootSessionId)) return null;
+  let startFlights = laneStartFlights.get(ctx);
+  if (!startFlights) { startFlights = new Map(); laneStartFlights.set(ctx, startFlights); }
+  const flightKey = `${workspace.key}:${laneId}`;
+  if (startFlights.has(flightKey)) return null;
+  const flight = { ownerSessionId: null };
+  startFlights.set(flightKey, flight);
   const priorRuns = lane.runCount || 0;
   const previousStartedAt = lane.startedAt || null;
   const startedAt = lane.startedAt || new Date().toISOString();
@@ -534,6 +675,25 @@ async function startLane(ctx, store, workspace, laneId) {
     if (!rootWorkspace || rootWorkspace.key !== workspace.key) throw new Error('原会话已不属于这个工作区');
     const provider = typeof runtime.getProvider === 'function' ? runtime.getProvider('spawn') : undefined;
     if (!provider) throw new Error('当前宿主没有可用的 spawn 子 Agent 后端');
+    // Explicit task routing is capability-checked. Never omit an unsupported
+    // option and silently run the user's task on a different model/effort.
+    let routeOptions;
+    if (lane.route) {
+      if (!provider.capabilities?.agentOptions) {
+        const routeError = new Error('当前 spawn 后端未声明 agentOptions 能力，不能保证任务路由 provider/model/effort 生效；已拒绝静默降档');
+        routeError.code = 'ROUTE_UNSUPPORTED';
+        throw routeError;
+      }
+      routeOptions = agentOptionsForRoute(lane.route);
+    }
+    // ensureRootAgent is asynchronous. If cancellation won while the primary
+    // was being restored, do not even ask the host to start an employee.
+    const beforeAccept = store.load(workspace).lanes.find((l) => l.id === laneId);
+    if (beforeAccept?.status === 'cancelling') {
+      const settled = finishLateCancel(ctx, store, null, workspace, laneId, beforeAccept.cancellation?.attempts, { confirmed: true, confirmedBy: 'cancelled_before_activation' });
+      return { cancelled: true, lane: settled.lane };
+    }
+    if (beforeAccept?.status !== 'ready') return null;
     let promptText = workerPrompt(lane, workspace, state);
     const pending = (lane.updates || []).filter((u) => !u.delivered);
     if (pending.length) promptText += `\n\n【用户随后追加的指示（按时间顺序，仍然有效）】\n${pending.map((u) => `- ${u.text}`).join('\n')}`;
@@ -544,6 +704,7 @@ async function startLane(ctx, store, workspace, laneId) {
       parent: root,
       prompt: [{ type: 'text', text: promptText }],
       signal: AbortSignal.timeout(120_000),
+      ...(routeOptions ? { agentOptions: routeOptions } : {}),
       // Parent-delivered local children are cataloged by DSH: the host sends
       // the employee's final report/settlement back to this main session and
       // wakes it when idle. startActivation returns once accepted; it does not
@@ -551,6 +712,32 @@ async function startLane(ctx, store, workspace, laneId) {
       // synthetic completion notice.
       delivery: 'parent',
     });
+    // Cancellation can arrive while startActivation is pending. The returned
+    // child is real and must be stopped, never hidden behind a cancelled/no-
+    // worker label or overwritten as running by a late patchLane.
+    flight.ownerSessionId = activation?.childId || null;
+    if (activation?.childId) noteRuntimeSession(ctx, activation.childId, {
+      role: 'worker', trigger: 'activation', workspace, laneId, runCount: priorRuns + 1,
+      provider: lane.route?.provider, model: lane.route?.model, effort: lane.route?.reasoningEffort,
+    });
+    const accepted = store.load(workspace).lanes.find((l) => l.id === laneId);
+    if (accepted?.status === 'cancelling') {
+      if (!activation?.childId) {
+        const settled = finishLateCancel(ctx, store, null, workspace, laneId, accepted.cancellation?.attempts, { confirmed: true, confirmedBy: 'activation_returned_no_worker' });
+        return { cancelled: true, lane: settled.lane };
+      }
+      store.bindLaneCancelOwner(workspace, laneId, { ownerSessionId: activation.childId, ownerName: activation.name || activation.childId });
+      const stopped = await stopLateAcceptedWorker(ctx, store, null, workspace, laneId, accepted.cancellation?.attempts);
+      return { cancelled: true, ...stopped };
+    }
+    if (accepted?.status === 'cancelled') {
+      // Defensive fallback for a pre-existing terminal cancellation: still
+      // interrupt the newly revealed child, even though it cannot be relabeled.
+      if (activation?.childId) {
+        try { service(ctx, 'subagents')?.interrupt?.(activation.childId, { kind: 'user' }); } catch (error) { logWarn(ctx, '[codrive] 中断取消后迟到的员工失败:', errText(error)); }
+      }
+      return { cancelled: true, lane: accepted };
+    }
     // Only a host-accepted activation becomes running. The employee id and
     // truthful running state are persisted together; a failed/timed-out call
     // never leaves a fake running lane behind.
@@ -562,6 +749,14 @@ async function startLane(ctx, store, workspace, laneId) {
     const message = errText(error);
     logWarn(ctx, `[codrive] 无法启动任务 ${laneId}:`, message);
     try {
+      const latest = store.load(workspace).lanes.find((l) => l.id === laneId);
+      if (latest?.status === 'cancelling' && latest.cancellation?.state === 'pending') {
+        // No activation handle came back. A rejected/timed-out accept is not a
+        // running worker; settle the user's stop as cancelled without claiming
+        // an employee was stopped. The outer scheduler will not retry it.
+        const settled = finishLateCancel(ctx, store, null, workspace, laneId, latest.cancellation?.attempts, { confirmed: true, confirmedBy: 'activation_not_started', stopReason: message });
+        return { cancelled: true, lane: settled.lane };
+      }
       const code = error?.code ?? error?.cause?.code;
       if (code === 'ACTIVATION_LIMIT_REACHED') {
         // Capacity is a queue condition, not a task failure. The runtime's
@@ -574,6 +769,8 @@ async function startLane(ctx, store, workspace, laneId) {
       logWarn(ctx, '[codrive] 记录任务启动失败时出错:', errText(e));
     }
     return null;
+  } finally {
+    if (startFlights.get(flightKey) === flight) startFlights.delete(flightKey);
   }
 }
 
@@ -660,12 +857,321 @@ function interruptChild(ctx, ownerSessionId) {
   }
 }
 
+/**
+ * Move a lane into cancelling, ask DSH's real subagent runtime to interrupt
+ * its owner, and confirm only from a host fact (idle/unregistered/end event).
+ * Returns queued:true while waiting; false + error when the host refused.
+ */
+async function cancelLaneNow(ctx, store, journal, continuity, workspace, laneId, { reason = '用户要求取消', source = 'manual' } = {}) {
+  let requested;
+  try {
+    requested = store.requestLaneCancel(workspace, laneId, { reason, source }, HUMAN);
+  } catch (error) {
+    const lane = store.load(workspace).lanes.find((l) => l.id === laneId) || null;
+    return { ok: false, queued: false, lane, error: errText(error) };
+  }
+  let lane = requested.lane;
+  if (lane.status === 'cancelled') return { ok: true, queued: false, already: true, lane };
+  if (requested.unchanged && lane.status === 'cancelling' && lane.cancellation?.state === 'pending') {
+    // A second click while the host is already stopping this exact employee
+    // is an idempotent read, not another interrupt request. Only an explicit
+    // retry after `failed` creates a new attempt.
+    return { ok: true, queued: true, already: true, lane };
+  }
+  const finish = (confirmed, detail) => {
+    // A prior turn ending (or an idle poll) is not the end of a dispatch that
+    // the host is still accepting: acceptance can wake the same child again.
+    if (confirmed && hasPendingLaneDelivery(ctx, workspace, laneId)) {
+      lane = store.load(workspace).lanes.find((l) => l.id === laneId) || lane;
+      return { ok: true, queued: true, waitingForDelivery: true, lane };
+    }
+    let result;
+    if (confirmed) result = store.confirmLaneCancel(workspace, lane.id, { confirmedBy: detail.confirmedBy, stopReason: detail.stopReason || null }, HUMAN);
+    else result = store.failLaneCancel(workspace, lane.id, detail.error, HUMAN);
+    lane = result.lane;
+    if (continuity) {
+      try { continuity.touchProject(workspace, store.load(workspace), journal.load(workspace), { latest: confirmed ? `已取消 ${lane.id}：${lane.title}；${lane.ownerName || '执行者'} 已停止` : `取消 ${lane.id} 未确认：${lane.lastError}` }); }
+      catch { /* poll refresh heals the snapshot */ }
+    }
+    return confirmed
+      ? { ok: true, queued: false, confirmed: true, lane }
+      : { ok: false, queued: false, lane, error: detail.error };
+  };
+  const ownerId = lane.cancellation?.ownerSessionId || lane.ownerSessionId || '';
+  if (!ownerId) {
+    // The lane is ready and startActivation/ensureRootAgent is still in flight.
+    // It has no child id yet, so neither "stopped" nor "nothing was started"
+    // is known. Keep cancelling pending; startLane settles this the moment the
+    // host either returns a real child or confirms that no child was accepted.
+    if (laneStartFlight(ctx, workspace, lane.id)) {
+      if (continuity) {
+        try { continuity.touchProject(workspace, store.load(workspace), journal.load(workspace), { latest: `正在取消 ${lane.id}：宿主仍在启动员工，已请求在获得真实句柄后立即停止` }); }
+        catch { /* poll refresh heals the snapshot */ }
+      }
+      return { ok: true, queued: true, waitingForStart: true, lane };
+    }
+    return finish(true, { confirmedBy: 'no_worker' });
+  }
+  if (hasPendingLaneDelivery(ctx, workspace, lane.id)) {
+    // A done employee may still be idle while update/reuse is awaiting host
+    // acceptance. An already-running employee, however, must receive the stop
+    // request immediately; waiting for the send would leave it working during
+    // cancellation. In BOTH cases remain cancelling while the send is pending:
+    // acceptance can wake the child again after the old turn has ended.
+    let interrupted = false;
+    const live = liveAgent(ctx, ownerId);
+    if (live && live.status !== 'idle') {
+      const runtime = service(ctx, 'subagents');
+      if (typeof runtime?.interrupt !== 'function') {
+        return finish(false, { error: '派发请求仍等待宿主接受，且宿主子 Agent 运行时没有可用的 interrupt 原语，未发送停止请求；可重试取消' });
+      }
+      try {
+        runtime.interrupt(ownerId, { kind: 'user' });
+        interrupted = true;
+      } catch (error) {
+        return finish(false, { error: `派发请求仍在途中，宿主拒绝停止运行中的员工：${errText(error)}；可重试取消` });
+      }
+    }
+    if (continuity) {
+      try {
+        continuity.touchProject(workspace, store.load(workspace), journal.load(workspace), {
+          latest: interrupted
+            ? `正在取消 ${lane.id}：已立即向运行中的员工发出停止请求，但派发仍等待宿主接受，继续等待最终确认`
+            : `正在取消 ${lane.id}：派发请求仍等待宿主接受，尚未确认员工已停止`,
+        });
+      } catch { /* best effort */ }
+    }
+    return { ok: true, queued: true, waitingForDelivery: true, interrupted, lane: store.load(workspace).lanes.find((l) => l.id === laneId) || lane };
+  }
+  const agent = liveAgent(ctx, ownerId);
+  if (!agent) return finish(true, { confirmedBy: 'no_live_worker' });
+  if (agent.status === 'idle') return finish(true, { confirmedBy: 'host_idle' });
+  const runtime = service(ctx, 'subagents');
+  if (typeof runtime?.interrupt !== 'function') return finish(false, { error: '宿主子 Agent 运行时没有可用的 interrupt 原语，未发送停止请求' });
+  try {
+    runtime.interrupt(ownerId, { kind: 'user' });
+  } catch (error) {
+    return finish(false, { error: `宿主拒绝停止员工：${errText(error)}` });
+  }
+  const after = liveAgent(ctx, ownerId);
+  if (!after) return finish(true, { confirmedBy: 'host_unregistered_after_interrupt' });
+  if (after.status === 'idle') return finish(true, { confirmedBy: 'host_idle' });
+  if (continuity) {
+    try { continuity.touchProject(workspace, store.load(workspace), journal.load(workspace), { latest: `正在取消 ${lane.id}：已向员工 ${lane.ownerName || ownerId} 发出停止请求，等待宿主确认` }); }
+    catch { /* best effort */ }
+  }
+  const deadline = Date.now() + CANCEL_SETTLE_TIMEOUT_MS;
+  const attempt = lane.cancellation?.attempts;
+  const watch = () => {
+    const timer = setTimeout(() => {
+      try {
+        const current = store.load(workspace).lanes.find((l) => l.id === lane.id);
+        if (!current || current.status !== 'cancelling' || current.cancellation?.attempts !== attempt) return;
+        const live = liveAgent(ctx, ownerId);
+        if (!live) { finish(true, { confirmedBy: 'host_unregistered' }); return; }
+        if (live.status === 'idle') { finish(true, { confirmedBy: 'host_idle' }); return; }
+        if (Date.now() >= deadline) { finish(false, { error: `宿主在 ${CANCEL_SETTLE_TIMEOUT_MS / 1000} 秒内未确认员工停止，可重试取消` }); return; }
+        watch();
+      } catch (error) {
+        try { finish(false, { error: `确认取消时出错：${errText(error)}` }); } catch { /* state may already be terminal */ }
+      }
+    }, CANCEL_SETTLE_POLL_MS);
+    timer.unref?.();
+  };
+  watch();
+  return { ok: true, queued: true, lane };
+}
+
+/**
+ * Finish a cancellation that was requested while the host was still accepting
+ * its child. `attempt` fences stale timers from an earlier retry.
+ */
+function finishLateCancel(ctx, store, continuity, workspace, laneId, attempt, { confirmed, confirmedBy, stopReason = null, error = '' }) {
+  let current = store.load(workspace).lanes.find((l) => l.id === laneId) || null;
+  if (!current || current.status !== 'cancelling' || current.cancellation?.attempts !== attempt) {
+    return { ok: current?.status === 'cancelled', queued: current?.status === 'cancelling', lane: current, stale: true };
+  }
+  if (confirmed && hasPendingLaneDelivery(ctx, workspace, laneId)) {
+    return { ok: true, queued: true, waitingForDelivery: true, lane: current };
+  }
+  let result;
+  if (confirmed) result = store.confirmLaneCancel(workspace, laneId, { confirmedBy, stopReason }, HUMAN);
+  else result = store.failLaneCancel(workspace, laneId, error, HUMAN);
+  const lane = result.lane;
+  if (continuity) {
+    try {
+      continuity.touchProject(workspace, store.load(workspace), journal?.load(workspace) || null, {
+        latest: confirmed
+          ? `已取消 ${lane.id}：${lane.title}；员工 ${lane.ownerName || lane.cancellation?.ownerSessionId || '执行者'} 已停止`
+          : `取消 ${lane.id} 尚未确认：${lane.lastError}`,
+      });
+    } catch { /* the next persisted state poll refreshes projects */ }
+  }
+  return confirmed
+    ? { ok: true, queued: false, confirmed: true, lane }
+    : { ok: false, queued: false, lane, error: detailError(error) };
+}
+function detailError(error) { return String(error || '宿主未确认员工停止'); }
+
+/**
+ * The host returned a real child handle after the user already requested
+ * cancellation. Never mark that child running: interrupt it through the host
+ * runtime and confirm only from an observable idle/unregistered/end fact.
+ */
+async function stopLateAcceptedWorker(ctx, store, continuity, workspace, laneId, attempt) {
+  let lane = store.load(workspace).lanes.find((l) => l.id === laneId) || null;
+  // A pending earlier delivery can settle during a newer retry attempt. Help
+  // the current stop request rather than dropping its real interrupt because
+  // the original attempt number is stale.
+  if (lane?.status === 'cancelling' && lane.cancellation?.attempts !== attempt) attempt = lane.cancellation?.attempts;
+  if (!lane || lane.status !== 'cancelling' || lane.cancellation?.attempts !== attempt) {
+    return { ok: lane?.status === 'cancelled', queued: lane?.status === 'cancelling', lane, stale: true };
+  }
+  const ownerId = lane.cancellation?.ownerSessionId || lane.ownerSessionId || '';
+  if (!ownerId) return { ok: false, queued: false, lane, error: '取消请求未绑定真实员工句柄' };
+  const runtime = service(ctx, 'subagents');
+  if (typeof runtime?.interrupt !== 'function') {
+    return finishLateCancel(ctx, store, continuity, workspace, laneId, attempt, { confirmed: false, error: '宿主子 Agent 运行时没有可用的 interrupt 原语，未发送停止请求；可重试取消' });
+  }
+  try {
+    runtime.interrupt(ownerId, { kind: 'user' });
+  } catch (error) {
+    return finishLateCancel(ctx, store, continuity, workspace, laneId, attempt, { confirmed: false, error: `宿主拒绝停止迟到的员工：${errText(error)}；可重试取消` });
+  }
+  const after = liveAgent(ctx, ownerId);
+  if (!after || after.status === 'idle') {
+    return finishLateCancel(ctx, store, continuity, workspace, laneId, attempt, { confirmed: true, confirmedBy: after ? 'late_start_host_idle' : 'late_start_host_unregistered' });
+  }
+  if (continuity) {
+    try { continuity.touchProject(workspace, store.load(workspace), journal?.load(workspace) || null, { latest: `正在取消 ${lane.id}：已立即停止迟到的员工 ${lane.ownerName || ownerId}，等待宿主确认` }); }
+    catch { /* best effort */ }
+  }
+  const deadline = Date.now() + CANCEL_SETTLE_TIMEOUT_MS;
+  const watch = () => {
+    const timer = setTimeout(() => {
+      try {
+        const current = store.load(workspace).lanes.find((l) => l.id === laneId);
+        if (!current || current.status !== 'cancelling' || current.cancellation?.attempts !== attempt) return;
+        const live = liveAgent(ctx, ownerId);
+        if (!live) { finishLateCancel(ctx, store, continuity, workspace, laneId, attempt, { confirmed: true, confirmedBy: 'late_start_host_unregistered' }); return; }
+        if (live.status === 'idle') { finishLateCancel(ctx, store, continuity, workspace, laneId, attempt, { confirmed: true, confirmedBy: 'late_start_host_idle' }); return; }
+        if (Date.now() >= deadline) { finishLateCancel(ctx, store, continuity, workspace, laneId, attempt, { confirmed: false, error: `已向迟到员工发出停止请求，但宿主在 ${CANCEL_SETTLE_TIMEOUT_MS / 1000} 秒内未确认停止，可重试取消` }); return; }
+        watch();
+      } catch (error) {
+        try { finishLateCancel(ctx, store, continuity, workspace, laneId, attempt, { confirmed: false, error: `确认迟到员工停止时出错：${errText(error)}，可重试取消` }); } catch { /* terminal state may already be settled */ }
+      }
+    }, CANCEL_SETTLE_POLL_MS);
+    timer.unref?.();
+  };
+  watch();
+  return { ok: true, queued: true, lane };
+}
+
+/**
+ * Defensive stop for a host acceptance that arrives after some other writer
+ * already persisted the cancelled terminal. The lane must stay cancelled, but
+ * we still await an observable host fact instead of firing an interrupt and
+ * returning while the re-woken employee is running.
+ */
+async function stopAlreadyCancelledAcceptedWorker(ctx, ownerSessionId) {
+  const runtime = service(ctx, 'subagents');
+  if (typeof runtime?.interrupt !== 'function') {
+    return { ok: false, error: '已取消任务收到迟到唤醒，但宿主没有可用的 interrupt 原语' };
+  }
+  try {
+    runtime.interrupt(ownerSessionId, { kind: 'user' });
+  } catch (error) {
+    return { ok: false, error: `已取消任务收到迟到唤醒，但宿主拒绝停止员工：${errText(error)}；可重试取消` };
+  }
+  const stopped = () => {
+    const live = liveAgent(ctx, ownerSessionId);
+    return !live || live.status === 'idle';
+  };
+  if (stopped()) return { ok: true, confirmedBy: 'already_cancelled_host_stopped' };
+  const deadline = Date.now() + CANCEL_SETTLE_TIMEOUT_MS;
+  while (Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, CANCEL_SETTLE_POLL_MS));
+    if (stopped()) return { ok: true, confirmedBy: 'already_cancelled_host_stopped' };
+  }
+  return { ok: false, error: `已取消任务收到迟到唤醒，已再次中断员工，但宿主在 ${CANCEL_SETTLE_TIMEOUT_MS / 1000} 秒内未确认停止` };
+}
+
+/**
+ * A tracked update/reuse send has just settled while its lane is cancelling.
+ * If accepted, or if an already-running worker still needs stopping, invoke
+ * the real runtime interrupt and confirm only from host-observable idle/end.
+ * A rejected send with an idle owner proves this delivery cannot wake it.
+ */
+async function settleCancelledLaneDelivery(ctx, store, continuity, workspace, laneId, ownerSessionId, { accepted = false, error = '' } = {}) {
+  let lane = store.load(workspace).lanes.find((l) => l.id === laneId) || null;
+  if (!lane) return { ok: false, queued: false, lane: null, error: '找不到正在取消的任务' };
+  if (lane.status === 'cancelled') {
+    // Defensive only: a tracked cancellation cannot confirm early. If a host
+    // accepted after some other terminal writer, still try to stop that work.
+    if (accepted) {
+      const live = liveAgent(ctx, ownerSessionId);
+      if (live && live.status !== 'idle') {
+        const stopped = await stopAlreadyCancelledAcceptedWorker(ctx, ownerSessionId);
+        if (!stopped.ok) logWarn(ctx, `[codrive] 迟到接受后停止员工未确认 ${ownerSessionId}:`, stopped.error);
+        return { ok: stopped.ok, queued: false, confirmed: stopped.ok, already: true, lane, ...(stopped.error ? { error: stopped.error } : {}) };
+      }
+    }
+    return { ok: true, queued: false, confirmed: true, already: true, lane };
+  }
+  if (lane.status !== 'cancelling') return { ok: false, queued: false, lane, error: '任务不在取消态，无法按取消结算这次派发' };
+  const attempt = lane.cancellation?.attempts;
+  if (lane.cancellation?.ownerSessionId !== ownerSessionId) {
+    try { lane = store.bindLaneCancelOwner(workspace, laneId, { ownerSessionId, ownerName: lane.ownerName || ownerSessionId }).lane; }
+    catch (e) { logWarn(ctx, '[codrive] 绑定在途派发员工失败:', errText(e)); }
+  }
+  const live = liveAgent(ctx, ownerSessionId);
+  if (accepted || (live && live.status !== 'idle')) {
+    return stopLateAcceptedWorker(ctx, store, continuity, workspace, laneId, attempt);
+  }
+  return finishLateCancel(ctx, store, continuity, workspace, laneId, attempt, {
+    confirmed: true,
+    confirmedBy: 'delivery_not_accepted',
+    stopReason: error ? `派发未被宿主接受：${error}`.slice(0, 100) : null,
+  });
+}
+
+/**
+ * Automatic path for explicit human endings such as “安装包已损坏的问题已解决”
+ * or “这个不用做了”. Only a unique matching employee can be stopped. Primary
+ * sessions, completed lanes, ambiguous references and unrelated workers are
+ * never cancellation targets; ambiguous/recognized-but-unmatched requests
+ * leave a visible event explaining why nothing was stopped.
+ */
+async function applyCancelIntent(ctx, store, journal, continuity, workspace, raw) {
+  const intent = detectCancelIntent(raw);
+  if (!intent) return null;
+  const lanes = store.load(workspace).lanes || [];
+  const match = matchCancelTarget(intent, lanes);
+  if (intent.kind === 'uncertain') {
+    if (matchCancelTarget({ ...intent, kind: 'cancel', generic: true }, lanes).action !== 'none') {
+      store.noteCancelNotice(workspace, 'cancel_intent_uncertain', `未取消任何员工：“${intent.reason}”是否定案还不明确，请明确说“问题已解决，停止相关任务”或点任务卡取消`, HUMAN);
+    }
+    return { action: 'uncertain', reason: intent.reason };
+  }
+  if (match.action !== 'cancel') {
+    store.noteCancelNotice(workspace, `cancel_intent_${match.action}`, `未取消任何员工：${match.reason}`, HUMAN);
+    return match;
+  }
+  const result = await cancelLaneNow(ctx, store, journal, continuity, workspace, match.lane.id, {
+    reason: String(intent.reason || raw).slice(0, 800),
+    source: intent.explicit ? 'human-intent-stop' : 'human-intent-resolved',
+  });
+  logWarn(ctx, `[codrive] 已识别用户结束意图，目标 ${match.lane.id}：${result.ok ? (result.queued ? '已请求宿主停止，等待确认' : '已取消') : `取消失败：${result.error}`}`);
+  return { ...match, result };
+}
+
 /** Send one raw human update to its owner, deferring it while that lane is intentionally parked. */
-async function deliverLaneUpdate(ctx, store, workspace, laneId, updateId) {
+async function deliverLaneUpdate(ctx, store, workspace, laneId, updateId, continuity = null) {
   let state = store.load(workspace);
   let lane = state.lanes.find((l) => l.id === laneId);
   const update = lane?.updates?.find((u) => u.id === updateId);
   if (!lane || !update || update.delivered) return { delivered: Boolean(update?.delivered), deferred: false };
+  if (['cancelled', 'cancelling'].includes(lane.status)) return { delivered: false, deferred: false, cancelled: true };
   if (lane.status === 'ready' || lane.status === 'parked') return { delivered: false, deferred: true };
   if (!lane.ownerSessionId) {
     // A previous start failed before an owner existed: a new instruction gives it a fresh attempt.
@@ -701,17 +1207,32 @@ async function deliverLaneUpdate(ctx, store, workspace, laneId, updateId) {
     store.patchLane(workspace, laneId, { status: 'failed', lastError: reason, endedAt: new Date().toISOString() });
     return { delivered: false, deferred: false, error: reason };
   }
+  // A cancellation may have won while the root was being restored. Never
+  // deliver new work into a lane that the user has already asked to stop.
+  lane = store.load(workspace).lanes.find((l) => l.id === laneId);
+  if (!lane || ['cancelled', 'cancelling'].includes(lane.status)) return { delivered: false, deferred: false, cancelled: true };
   const wasIdle = lane.status !== 'running';
   if (wasIdle) {
-    store.patchLane(workspace, laneId, { status: 'running', parkReason: null, endedAt: null, lastError: '', runCount: (lane.runCount || 0) + 1, startedAt: lane.startedAt || new Date().toISOString() }, `${laneId} 收到用户更新，继续推进`);
+    const woken = store.patchLane(workspace, laneId, { status: 'running', parkReason: null, endedAt: null, lastError: '', runCount: (lane.runCount || 0) + 1, startedAt: lane.startedAt || new Date().toISOString() }, `${laneId} 收到用户更新，继续推进`);
+    if (woken.lane.status === 'running') noteRuntimeSession(ctx, lane.ownerSessionId, { runCount: woken.lane.runCount, trigger: 'update-wake', laneId });
   }
   try {
-    await runtime.sendMessage(root, lane.ownerSessionId, [{ type: 'text', text: updateMessage(lane, update.text) }], { signal: AbortSignal.timeout(45_000) });
+    await sendTrackedLaneMessage(ctx, workspace, laneId, root, lane.ownerSessionId, [{ type: 'text', text: updateMessage(lane, update.text) }]);
+    const afterSend = store.load(workspace).lanes.find((l) => l.id === laneId);
+    if (!afterSend || ['cancelled', 'cancelling'].includes(afterSend.status)) {
+      const stop = await settleCancelledLaneDelivery(ctx, store, continuity, workspace, laneId, lane.ownerSessionId, { accepted: true });
+      return { delivered: false, deferred: false, cancelled: true, accepted: true, stop, lane: stop.lane, ...(stop.ok ? {} : { error: stop.error }) };
+    }
     store.markLaneUpdateDelivered(workspace, laneId, update.id);
     return { delivered: true, deferred: false };
   } catch (error) {
     const message = errText(error);
     logWarn(ctx, `[codrive] 更新未能送达 ${laneId}:`, message);
+    const afterFailure = store.load(workspace).lanes.find((l) => l.id === laneId);
+    if (!afterFailure || ['cancelled', 'cancelling'].includes(afterFailure.status)) {
+      const stop = await settleCancelledLaneDelivery(ctx, store, continuity, workspace, laneId, lane.ownerSessionId, { accepted: false, error: message });
+      return { delivered: false, deferred: false, cancelled: true, accepted: false, stop, lane: stop.lane, ...(stop.ok ? {} : { error: stop.error }) };
+    }
     store.patchLane(workspace, laneId, { status: 'failed', lastError: `更新未送达：${message}`, endedAt: new Date().toISOString() });
     return { delivered: false, deferred: false, error: message };
   }
@@ -722,7 +1243,7 @@ async function pauseLane(ctx, store, workspace, laneId, reason = 'manual') {
   const state = store.load(workspace);
   const lane = state.lanes.find((l) => l.id === laneId);
   if (!lane) throw new CoDriveError('NOT_FOUND', `找不到任务 ${laneId}`);
-  if (['done', 'cancelled', 'parked'].includes(lane.status)) return lane;
+  if (['done', 'cancelled', 'cancelling', 'parked'].includes(lane.status)) return lane;
   store.addLanePark(workspace, laneId, reason, reason === 'manual' ? '用户要求暂停' : '');
   interruptChild(ctx, lane.ownerSessionId);
   return store.load(workspace).lanes.find((l) => l.id === laneId);
@@ -744,17 +1265,34 @@ async function resumeLaneWork(ctx, store, workspace, laneId) {
     const wake = await ensureRootAgent(ctx, lane.rootSessionId);
     root = wake.agent;
   }
+  // Cancellation may have won while the root was being restored. A stop is
+  // never permission to wake or resume the old employee.
+  let current = store.load(workspace).lanes.find((l) => l.id === laneId);
+  if (!current || ['cancelled', 'cancelling'].includes(current.status)) {
+    return { state: store.load(workspace), lane: current, started: false, cancelled: true };
+  }
   if (!runtime || typeof runtime.sendMessage !== 'function' || !root) {
     store.patchLane(workspace, laneId, { status: 'failed', lastError: '原会话或子 Agent 运行时不在线，无法恢复', endedAt: new Date().toISOString() });
     return { state: store.load(workspace), lane: store.load(workspace).lanes.find((l) => l.id === laneId), started: false };
   }
-  store.patchLane(workspace, laneId, { status: 'running', parkReason: null, endedAt: null, lastError: '', runCount: (lane.runCount || 0) + 1 }, `${laneId} 继续推进：${lane.title}`);
+  const resumed = store.patchLane(workspace, laneId, { status: 'running', parkReason: null, endedAt: null, lastError: '', runCount: (lane.runCount || 0) + 1 }, `${laneId} 继续推进：${lane.title}`);
+  if (resumed.lane.status === 'running') noteRuntimeSession(ctx, lane.ownerSessionId, { runCount: resumed.lane.runCount, trigger: 'resume', laneId });
   try {
-    await runtime.sendMessage(root, lane.ownerSessionId, [{ type: 'text', text: resumeMessage(lane, pending) }], { signal: AbortSignal.timeout(45_000) });
+    await sendTrackedLaneMessage(ctx, workspace, laneId, root, lane.ownerSessionId, [{ type: 'text', text: resumeMessage(lane, pending) }]);
+    current = store.load(workspace).lanes.find((l) => l.id === laneId);
+    if (!current || ['cancelled', 'cancelling'].includes(current.status)) {
+      const stop = await settleCancelledLaneDelivery(ctx, store, null, workspace, laneId, lane.ownerSessionId, { accepted: true });
+      return { state: store.load(workspace), lane: store.load(workspace).lanes.find((l) => l.id === laneId) || current, started: false, cancelled: true, stop };
+    }
     for (const item of pending) store.markLaneUpdateDelivered(workspace, laneId, item.id);
   } catch (error) {
     const message = errText(error);
     logWarn(ctx, `[codrive] 无法恢复 ${laneId}:`, message);
+    current = store.load(workspace).lanes.find((l) => l.id === laneId);
+    if (!current || ['cancelled', 'cancelling'].includes(current.status)) {
+      const stop = await settleCancelledLaneDelivery(ctx, store, null, workspace, laneId, lane.ownerSessionId, { accepted: false, error: message });
+      return { state: store.load(workspace), lane: store.load(workspace).lanes.find((l) => l.id === laneId) || current, started: false, cancelled: true, stop };
+    }
     store.patchLane(workspace, laneId, { status: 'failed', lastError: `恢复失败：${message}`, endedAt: new Date().toISOString() });
   }
   return { state: store.load(workspace), lane: store.load(workspace).lanes.find((l) => l.id === laneId), started: true };
@@ -763,6 +1301,11 @@ async function resumeLaneWork(ctx, store, workspace, laneId) {
 function newLaneInput(workspace, agent, utterance, extra = {}) {
   const source = utterance.text;
   const scoped = typeof extra.brief === 'string' && extra.brief.trim() ? extra.brief.trim() : '';
+  const kind = extra.kind === 'integration' ? 'integration' : 'work';
+  const role = extra.role === undefined ? (kind === 'integration' ? 'integrator' : 'generalist') : normalizeRole(extra.role);
+  const contextMode = extra.contextMode === undefined ? 'auto' : extra.contextMode;
+  if (!['auto', 'warm', 'fresh'].includes(contextMode)) { const error = new Error('contextMode 只能是 auto、warm 或 fresh'); error.code = 'ROUTE_INVALID'; throw error; }
+  const route = extra.route === undefined ? null : resolveRoute(extra.route, {});
   return {
     // In the main-session protocol the raw words stay in the journal and the
     // worker receives only the scoped assignment written for its slice.
@@ -777,7 +1320,7 @@ function newLaneInput(workspace, agent, utterance, extra = {}) {
     requirementIds: Array.isArray(extra.requirementIds) ? extra.requirementIds : [],
     acceptance: extra.acceptance || '',
     acceptanceItems: Array.isArray(extra.acceptanceItems) ? extra.acceptanceItems : [],
-    kind: extra.kind === 'integration' ? 'integration' : 'work',
+    kind, role, route, contextMode,
   };
 }
 
@@ -797,10 +1340,11 @@ async function fallbackRoute(ctx, store, workspace, utteranceId, why) {
       return;
     }
     if (choice.action === 'veto') {
-      store.vetoLane(workspace, choice.targetLaneId, utterance.text, HUMAN);
-      const lane = store.load(workspace).lanes.find((l) => l.id === choice.targetLaneId);
-      interruptChild(ctx, lane?.ownerSessionId);
-      store.recordDispatch(workspace, utterance.id, 'veto', choice.targetLaneId, choice.reason);
+      const result = await cancelLaneNow(ctx, store, null, null, workspace, choice.targetLaneId, { reason: utterance.text, source: 'intent' });
+      const detail = result.ok
+        ? (result.queued ? `已请求取消并通知宿主停止员工：${choice.reason}` : `已确认取消：${choice.reason}`)
+        : `取消失败：${result.error}`;
+      store.recordDispatch(workspace, utterance.id, 'veto', choice.targetLaneId, detail);
       store.finishUtterance(workspace, utterance.id, 'fallback', `${why}；${choice.reason}`);
       return;
     }
@@ -828,20 +1372,29 @@ async function startRouter(ctx, store, workspace, utteranceId) {
   }
   store.setUtteranceRouting(workspace, utteranceId, { status: 'routing', note: '正在理解并分派给你的 Agent…' });
   let activation;
+  let routerReservation = null;
   try {
+    const routerText = routerPrompt(utterance, workspace, store.load(workspace));
+    const cost = costOf(ctx);
+    if (cost) routerReservation = cost.reserveAux(workspace, { kind: 'route', input: routerText, maxTokens: 0 });
     activation = await runtime.startActivation({
       provider: 'spawn',
       name: `cd-router-${utteranceId.replace(/[^a-z0-9-]/gi, '')}-${randomUUID().slice(0, 6)}`,
       label: `共驾台 · 分派 ${utteranceId}`,
       parent: root,
-      prompt: [{ type: 'text', text: routerPrompt(utterance, workspace, store.load(workspace)) }],
+      prompt: [{ type: 'text', text: routerText }],
       signal: AbortSignal.timeout(120_000),
       delivery: 'caller',
     });
   } catch (error) {
+    if (routerReservation) costOf(ctx)?.releaseAux(workspace, routerReservation);
     logWarn(ctx, '[codrive] 无法启动路由协调器:', errText(error));
     await fallbackRoute(ctx, store, workspace, utteranceId, '协调器启动失败');
     return;
+  }
+  if (activation?.childId) {
+    COST_RUNTIME.get(ctx)?.routerReservations?.set(activation.childId, { reservationId: routerReservation, workspace });
+    noteRuntimeSession(ctx, activation.childId, { role: 'auxiliary', trigger: 'route', workspace });
   }
   store.setUtteranceRouting(workspace, utteranceId, { status: 'routing', routerSessionId: activation.childId, note: '正在理解并分派给你的 Agent…' });
   const timer = setTimeout(() => {
@@ -858,11 +1411,16 @@ async function startRouter(ctx, store, workspace, utteranceId) {
 }
 
 /** Receives official runtime facts; updates durable lanes and unlocks dependents. */
-async function onSubagentFinished(ctx, store, info) {
+async function onSubagentFinished(ctx, store, info, continuity = null, journal = null) {
   const parent = liveAgent(ctx, info.parentSessionId);
   const workspace = parent ? workspaceForAgent(ctx, parent) : null;
   if (!workspace) return;
   const state = store.load(workspace);
+  const heldRoute = COST_RUNTIME.get(ctx)?.routerReservations?.get(info.id);
+  if (heldRoute) {
+    COST_RUNTIME.get(ctx).routerReservations.delete(info.id);
+    costOf(ctx)?.releaseAux(heldRoute.workspace, heldRoute.reservationId);
+  }
   const routerUtterance = state.utterances.find((u) => u.routerSessionId === info.id);
   if (routerUtterance) {
     if (routerUtterance.status === 'routing') {
@@ -880,8 +1438,29 @@ async function onSubagentFinished(ctx, store, info) {
   }
   const lane = state.lanes.find((l) => l.ownerSessionId === info.id);
   if (!lane) return;
+  if (lane.status === 'cancelling') {
+    if (hasPendingLaneDelivery(ctx, store, workspace, lane.id)) {
+      // This is the OLD turn ending after an early interrupt. The tracked
+      // update/reuse may still be accepted and wake the child into a NEW turn,
+      // so neither this event nor an idle poll can settle the cancellation.
+      await pumpWorkspace(ctx, store, workspace);
+      return;
+    }
+    // The user's cancellation wins even when the stopping turn happened to
+    // finish with `completed` before abort was observed. Keep it cancelled,
+    // never convert a late result into a successful delivery.
+    store.confirmLaneCancel(workspace, lane.id, { confirmedBy: 'subagent_end', stopReason: info.stopReason || null }, HUMAN);
+    if (continuity && journal) {
+      try {
+        const fresh = store.load(workspace);
+        continuity.touchProject(workspace, fresh, journal.load(workspace), { latest: `已取消 ${lane.id}：${lane.title}；员工 ${lane.ownerName || info.id} 已停止` });
+      } catch { /* the next persisted state poll refreshes projects */ }
+    }
+    await pumpWorkspace(ctx, store, workspace);
+    return;
+  }
   if (lane.status !== 'running') {
-    // A veto/cancel wins over the late aborted event, but releasing its slot
+    // A confirmed cancellation wins over the late event, but releasing its slot
     // must still admit the next queued sibling.
     await pumpWorkspace(ctx, store, workspace);
     return;
@@ -974,7 +1553,19 @@ function settingsPayload(ctx, prefs, store, sessionId) {
   };
 }
 
-async function modelReviewFor(ctx, raw, sessionId, dictionary = []) {
+function auxiliaryHooks(ctx, workspace) {
+  const cost = costOf(ctx);
+  if (!cost || !workspace) return {};
+  return {
+    beforeCall: async ({ kind, maxTokens, input }) => cost.reserveAux(workspace, { kind, maxTokens, input }),
+    afterCall: async ({ reservationId, ok, usage, error }) => {
+      try { cost.settleAux(workspace, { reservationId, ok, usage, error }); }
+      catch (settleError) { logWarn(ctx, '[codrive] 辅助调用记账失败:', errText(settleError)); }
+    },
+  };
+}
+
+async function modelReviewFor(ctx, raw, sessionId, dictionary = [], workspace = null) {
   try {
     const review = await requestInputReview({
       llm: service(ctx, 'llm'),
@@ -982,6 +1573,7 @@ async function modelReviewFor(ctx, raw, sessionId, dictionary = []) {
       raw,
       sessionId: sessionId || 'codrive-input-review',
       dictionary,
+      ...auxiliaryHooks(ctx, workspace),
     });
     return { review };
   } catch (error) {
@@ -1118,6 +1710,16 @@ function onInboxInserted(ctx, prefs, store, journal, continuity, { agent, messag
     try { captureNativeHuman(ctx, store, journal, workspace, agent, message, raw); }
     catch (error) { logWarn(ctx, '[codrive] 自动记录用户原话失败（宿主消息未被改动）:', errText(error)); }
     if (isSessionPaused(ctx, agent.id)) return;
+    // Human ending instructions are interpreted only after the host accepted
+    // the original message. The same observer also calls the host's real
+    // subagent interrupt for a unique matching employee; no primary message
+    // is removed, steered, cancelled or rewritten by this feature.
+    try {
+      const pendingIntent = applyCancelIntent(ctx, store, journal, continuity, workspace, raw);
+      if (pendingIntent && typeof pendingIntent.catch === 'function') pendingIntent.catch((error) => logWarn(ctx, '[codrive] 识别结束意图失败（宿主消息未被改动）:', errText(error)));
+    } catch (error) {
+      logWarn(ctx, '[codrive] 识别结束意图失败（宿主消息未被改动）:', errText(error));
+    }
     // v0.34.0: never remove, steer, followup, cancel, reorder or rewrite a
     // human message — whether the main session is running, awaiting a report
     // or idle. DSH owns normal delivery. This observer only schedules the
@@ -1147,14 +1749,25 @@ function onInboxInserted(ctx, prefs, store, journal, continuity, { agent, messag
           watchdog.unref?.();
         });
         // Promise.race also covers a stream that ignores its abort signal.
-        review = await Promise.race([
+        const selection = service(ctx, 'agentDefaultModel')?.currentSelection?.();
+        const cost = costOf(ctx);
+        const runReview = () => Promise.race([
           requestPlanReview({
-            llm: service(ctx, 'llm'),
-            selection: service(ctx, 'agentDefaultModel')?.currentSelection?.(),
+            llm: service(ctx, 'llm'), selection,
             context, sessionId: agent.id, signal: controller.signal, timeoutMs: POST_REVIEW_TIMEOUT_MS,
+            ...auxiliaryHooks(ctx, workspace),
           }),
           limit,
         ]);
+        if (cost) {
+          // One review per identical human words + design context + model +
+          // prompt version. Concurrent repeats share a single in-flight call;
+          // a cached result wakes no model. Failures are never cached.
+          const key = cost.auxKey({ kind: 'plan_review', raw, context, selection, promptVersion: REVIEW_PROMPT_VERSION, maxTokens: 1200 });
+          review = (await cost.once(workspace, key, runReview)).value;
+        } else {
+          review = await runReview();
+        }
       } catch (error) {
         review = reviewFailure(error, { code: 'REVIEW_FAILED', message: '后台计划审校失败' });
         logWarn(ctx, review.status === 'interrupted' ? '[codrive] 发送后计划审校被中断:' : '[codrive] 发送后计划审校不可用:', `${review.errorCode} · ${errText(error)}`);
@@ -1194,7 +1807,7 @@ function ensureIntegrationLane(ctx, store, journal, continuity, workspace) {
   const primaryId = journal.load(workspace).primary?.sessionId;
   const agent = primaryId ? liveAgent(ctx, primaryId) : null;
   if (!agent) return null;
-  const work = state.lanes.filter((lane) => lane.kind !== 'integration' && lane.status !== 'cancelled');
+  const work = state.lanes.filter((lane) => lane.kind !== 'integration' && !['cancelled', 'cancelling'].includes(lane.status));
   const c = journal.load(workspace);
   const spec = currentSpec(c);
   const brief = `你是接受主会话委派的真实集成员工，负责最终集成与端到端验证，主会话不会亲自接手实现或跑长测试。所有工作子任务已通过各自验收，但自报不等于可交付：请读取并实际检查 ${work.map((lane) => `${lane.id} ${lane.title}`).join('、')} 的产物是否相互兼容、合并后是否覆盖原始目标与活设计，运行必要的端到端命令/测试并保存可核对证据。发现集成缺陷时由你修复、补回归并重新运行受影响检查；无法在本切片内修复或确实需要用户拍板的，如实向主会话汇报阻塞、事实与推荐，不伪造通过。完成后向主会话正式汇报：做了什么、逐项验收结果、实测数字/命令/流程证据、遗留风险与未验证项；先标记待验收，只有主会话能验收，你不能给自己通过。`;
@@ -1272,7 +1885,10 @@ async function rpc(ctx, prefs, store, journal, method, body, onUpdateIntervalCha
     return {
       state: {
         ...state,
-        lanes: (state.lanes || []).map((lane) => ({ ...lane, live: live ? live.snapshot(lane.ownerSessionId) : null })),
+        // Activity belongs to a running task only. A cancellation request
+        // makes the lane `cancelling` immediately; never let a stale live
+        // snapshot keep its spinner/progress alive in the client poll.
+        lanes: (state.lanes || []).map((lane) => ({ ...lane, live: lane.status === 'running' && live ? live.snapshot(lane.ownerSessionId) : null })),
         laneQueue: laneQueueFor(ctx, state),
         eventLimit: prefs.eventLimit,
         userDictionary: prefs.userDictionary.slice(),
@@ -1292,6 +1908,7 @@ async function rpc(ctx, prefs, store, journal, method, body, onUpdateIntervalCha
         identity: { role: fresh.role, isPrimary: fresh.role === 'main' },
         enabled: prefs.enabled === true,
         paused: isSessionPaused(ctx, body.sessionId),
+        costGovernance: costOf(ctx)?.summary(workspace, state.lanes) || null,
         journal: { version: c.version, rawCount: c.raw.length, specVersions: c.specs.length, ...(c.warning ? { warning: c.warning } : {}) },
       },
     };
@@ -1310,6 +1927,57 @@ async function rpc(ctx, prefs, store, journal, method, body, onUpdateIntervalCha
       return persisted();
     case 'cost_summary':
       return { cost: costSummary(body.sessionId) };
+    case 'cost_trace': {
+      const governance = costOf(ctx);
+      if (!governance) throw new CoDriveError('COST_UNAVAILABLE', '本地费用观测尚未初始化');
+      // body.sessionId selects the authenticated main-session workspace. It is
+      // NOT the employee session id: filter traces by optional agentSessionId.
+      const rows = governance.load(workspace).rows.filter((row) => (!body.laneId || row.laneId === body.laneId) && (!body.role || row.role === body.role) && (!body.agentSessionId || row.sessionId === body.agentSessionId));
+      return { trace: { source: 'local-observed-usage-not-vendor-invoice', rows: rows.slice(-500), total: rows.length, truncated: rows.length > 500 } };
+    }
+    case 'set_cost_policy': {
+      const governance = costOf(ctx);
+      if (!governance) throw new CoDriveError('COST_UNAVAILABLE', '本地费用策略尚未初始化');
+      if (!body.patch || typeof body.patch !== 'object' || Array.isArray(body.patch) || !Object.keys(body.patch).length) throw new CoDriveError('INVALID_FIELD', 'patch 必须是非空对象');
+      try { governance.setPolicy(workspace, body.patch); } catch (error) { throw new CoDriveError('COST_POLICY_INVALID', error.message); }
+      return persisted();
+    }
+    case 'set_route_preset': {
+      const governance = costOf(ctx);
+      if (!governance) throw new CoDriveError('COST_UNAVAILABLE', '本地路由预设尚未初始化');
+      try { governance.setPreset(workspace, body.name, body.route); } catch (error) { throw new CoDriveError(error.code || 'ROUTE_INVALID', error.message); }
+      return persisted();
+    }
+    case 'delete_route_preset': {
+      const governance = costOf(ctx);
+      if (!governance) throw new CoDriveError('COST_UNAVAILABLE', '本地路由预设尚未初始化');
+      try { governance.deletePreset(workspace, body.name); } catch (error) { throw new CoDriveError(error.code || 'ROUTE_INVALID', error.message); }
+      return persisted();
+    }
+    case 'lane_budget': {
+      const governance = costOf(ctx);
+      const id = typeof body.id === 'string' ? body.id.trim() : '';
+      const lane = store.load(workspace).lanes.find((item) => item.id === id);
+      if (!governance || !lane) throw new CoDriveError('NOT_FOUND', '找不到要追加预算的任务');
+      if (lane.status !== 'parked' || lane.parkReason !== 'budget' || !lane.budgetStop) throw new CoDriveError('BUDGET_NOT_STOPPED', '该任务没有因本地预算熔断而停车，不能用追加预算绕过恢复逻辑');
+      if (lane.budgetStop.kind === 'identicalTools') {
+        // Explicit acknowledgement only raises this one guard to the next
+        // bounded tier; observed call counts are never reset or hidden.
+        governance.setPolicy(workspace, { maxIdenticalTools: Math.max((lane.budgetStop.limit || 4) + 1, Math.min(200, (lane.budgetStop.limit || 4) * 2)) });
+      } else {
+        const grant = body.grant === undefined
+          ? lane.budgetStop.kind === 'toolCalls' ? { addToolCalls: Math.max(100, lane.budgetStop.limit) }
+            : lane.budgetStop.kind === 'steps' ? { addSteps: Math.max(50, lane.budgetStop.limit) }
+              : lane.budgetStop.kind.endsWith('WallMs') ? { addWallMs: Math.max(15 * 60_000, lane.budgetStop.limit) }
+                : { addTokens: 2_000_000 }
+          : body.grant;
+        try { governance.grantBudget(workspace, id, grant); } catch (error) { throw new CoDriveError('COST_GRANT_INVALID', error.message); }
+      }
+      // Explicit human budget acknowledgement unlocks the stopped lane once.
+      store.patchLane(workspace, id, { parkReason: 'manual', budgetStop: null }, `${id} 用户显式追加预算或提高上限，允许恢复`);
+      const result = await resumeLaneWork(ctx, store, workspace, id);
+      return { ...persisted(), ...(result.blockedBy?.length ? { blockedBy: result.blockedBy } : {}) };
+    }
     case 'progress_review': {
       const result = store.reviewProgress(workspace, { stepId: body.stepId, verdict: body.verdict, note: body.note }, HUMAN);
       return { ...persisted(), progressResult: { changed: result.changed, message: result.message } };
@@ -1442,7 +2110,7 @@ async function rpc(ctx, prefs, store, journal, method, body, onUpdateIntervalCha
       if (typeof body.text !== 'string' || !body.text.trim() || body.text.length > LIMITS.utterance) throw new CoDriveError('INVALID_FIELD', '原话不能为空且不能超过输入上限');
       if (body.useModel === true) {
         const original = body.text.trim();
-        const { review } = await modelReviewFor(ctx, original, body.sessionId, prefs.userDictionary);
+        const { review } = await modelReviewFor(ctx, original, body.sessionId, prefs.userDictionary, workspace);
         const parsed = analyzeRequest(review.corrected);
         return {
           intake: {
@@ -1469,7 +2137,7 @@ async function rpc(ctx, prefs, store, journal, method, body, onUpdateIntervalCha
     case 'intake_prepare': {
       if (typeof body.raw !== 'string' || !body.raw.trim() || body.raw.length > LIMITS.utterance) throw new CoDriveError('INVALID_FIELD', '原话不能为空且不能超过输入上限');
       const original = body.raw.trim();
-      const { review } = await modelReviewFor(ctx, original, body.sessionId, prefs.userDictionary);
+        const { review } = await modelReviewFor(ctx, original, body.sessionId, prefs.userDictionary, workspace);
       const parsed = analyzeRequest(review.corrected);
       const stored = reviews
         ? reviews.add(workspace, { ...review, sessionId: body.sessionId, quotes: parsed.quotes })
@@ -1670,11 +2338,20 @@ async function rpc(ctx, prefs, store, journal, method, body, onUpdateIntervalCha
       const result = await resumeLaneWork(ctx, store, workspace, id);
       return { ...persisted(), ...(result.blockedBy?.length ? { blockedBy: result.blockedBy } : {}) };
     }
+    case 'lane_cancel':
     case 'lane_veto': {
       const id = typeof body.id === 'string' ? body.id.trim() : '';
-      const { lane } = store.vetoLane(workspace, id, '用户叫停', HUMAN);
-      interruptChild(ctx, lane.ownerSessionId);
-      return persisted();
+      const reason = typeof body.reason === 'string' && body.reason.trim() ? body.reason.trim().slice(0, 800) : '用户要求取消';
+      const result = await cancelLaneNow(ctx, store, journal, continuity, workspace, id, { reason, source: method === 'lane_veto' ? 'veto' : 'manual' });
+      return {
+        ...persisted(),
+        cancel: {
+          ok: result.ok, queued: Boolean(result.queued), already: Boolean(result.already), laneId: id,
+          ...(result.waitingForDelivery ? { waitingForDelivery: true } : {}),
+          ...(result.waitingForStart ? { waitingForStart: true } : {}),
+          ...(result.error ? { error: result.error } : {}),
+        },
+      };
     }
     case 'post_review_dismiss': {
       if (!continuity) throw new CoDriveError('CONTINUITY_UNAVAILABLE', '审校记录暂不可用');
@@ -1873,22 +2550,20 @@ const textOutput = {
 };
 
 const BRIEF_DESCRIPTION =
-  '共驾台共享简报：同工作区人与 Agent 共读，自动隔离。开工或接手前先 action=read 读取目标、约束、决策、契约、产物、问题与任务（include_retired=true 含已移除；include_drafts=true 才显示未经确认的草稿，草稿不是执行指令）。' +
-  'set_goal 只用于用户明确要求设定/更新工作区长期目标（text，可选scope：turn本次/session本会话/shared共享库；不要从普通任务、问题或临时请求自动提取并覆盖目标）。add 新增（kind：constraint 硬约束不可绕过 / decision 已定决策避免重复讨论 / contract 接口字段约定 / artifact 关键产物 / note 备注；text 正文、rationale 理由、scope可选）；update 修订（id+text/rationale/scope/decision）；retire 移除 id（可恢复，不物理删除）；supersede 挂失效链（id 旧决策+replacementId 新决策+reason）。decision 仅已定决策可填背景 background、备选方案 alternatives、代价 cost、适用边界 boundary；来源、确认态与编辑态由系统留痕，agent 新写的条目只是未确认稿。' +
-  '影响协作的变化及时记入并立即同步界面；写具体、可核对、简洁，勿写密码令牌。不得绕过硬约束或代替用户推翻已定决策，需变动用 codrive_ask；用户手写目标/条目受保护，agent 改写会被拒绝，应保留原文并提问。';
+  '共驾台共享简报：同工作区人机共读、自动隔离。开工/接手前 action=read 读目标、约束、决策、契约、产物、问题与任务（include_retired=true含已移除；include_drafts=true才显示未确认草稿，草稿不是执行指令）。' +
+  'set_goal仅用于用户明确要求的长期目标（text，scope:turn本次/session本会话/shared共享库；不自动提取或覆盖目标）。add（kind:constraint硬约束/decision已定决策/contract接口字段/artifact关键产物/note；text、rationale、scope）；update（id+text/rationale/scope/decision）；retire id可恢复；supersede（id+replacementId+reason）。decision可填background、alternatives、cost、boundary；来源、确认态系统留痕，agent新写只是未确认稿。' +
+  '影响协作及时记入并同步界面；具体可核对，勿写密钥。不绕硬约束或代用户推翻决策，变动用codrive_ask；用户手写受保护，保留原文并提问。';
 
 const ASK_DESCRIPTION =
-  '共驾台决策收件箱：把确需用户拍板的事转成结构化请求，异步不阻塞；限当前工作区。' +
-  'action=ask：question（一句话说清决定）；options（2–8 个互斥 {label, description}，后者写取舍/代价）；recommended（推荐 label/id，建议给）；rationale（推荐理由）；risk（low/medium/high，默认 medium）；reversible（可低成本回退）；impact（0–50，默认0，阻塞下游数，仅透明排序）；context（可选背景）。list 查看请求与答复；cancel+id 撤回未决。' +
-  '仅在偏好/价值取舍/授权或权限阻塞确需用户决定时问；代码、文档或测试可查证的不问。一次一问，说明影响与代价。' +
-  '遵循工作区决策策略：auto 时带 recommended 立即采用并继续（autoResolved=true，记为按用户授权自动放行），无推荐仍等待；ask 时等待。不得替用户改策略或主观风险代替授权事项。' +
-  '答复回写简报并尝试送入本队列；accepted 仅表示入队非已读。不替用户回答、选择或轮询。';
+  '共驾台决策收件箱：确需用户拍板的事转结构化请求，异步不阻塞，限本工作区。' +
+  'action=ask：question一句话说明决定；options 2–8个互斥{label,description}，后者写取舍/代价；recommended推荐label/id；rationale理由；risk low/medium/high默认medium；reversible可低成本回退；impact 0–50默认0，为阻塞下游数；context背景。list查看；cancel+id撤回未决。' +
+  '偏好/价值取舍/授权或权限阻塞确需用户决定时问；代码、文档、测试可查证的不问。一次一问并说明代价。策略：auto带recommended立即采用继续(autoResolved=true，按用户授权放行)，无推荐等待；ask等待。不代改策略或把主观风险当授权。accepted仅入队非已读；答复回写简报并尝试送入本队列。不替用户回答、选择或轮询。';
 
 const DISPATCH_DESCRIPTION =
-  '主会话专属协调工具；执行子会话禁调。先 codrive_spec 保存活设计再分派受影响切片。' +
-  'create：新建员工；填 title、brief（忠于原话）、最新 specVersion、requirementIds、可检查 acceptance；多条验收用 acceptanceItems（稳定 id、text、requirementId；codrive_verify 逐项 checks）。可选 dependsOn、priority（1–9，1最高）；独立交付分开。' +
-  'reuse：相关新切片先复用同工作区已完成空闲原员工：targetLaneId + 同 create 字段，不新建。仅 kind=work、status=done 且有 ownerSessionId，不跨工作区。旧上下文、交接点、验收归档；本次验收重置 pending、重新取证。仅无合适员工、需并行、不适配/不可用或用户要新员工才 create；同步占用不并发，失败不自动新建。' +
-  'update：修订/追加（targetLaneId，text 可省，默认最新原话）；运行中仅补充，保持 running、不重启不记复用；已完成才归档复用。勿对推进中员工用 reuse：先按真实状态拒绝并指引 update。veto 取消目标任务（仅改方案用 update）；priority 调待启动顺序；clarify 记录 detail。省略 utteranceId 绑定最新待分派原话。';
+  '主会话专属协调工具；执行子会话禁调。先用 codrive_spec 保存活设计再派受影响切片。' +
+  'create：title、brief(忠于原话)、最新specVersion、requirementIds、可检查acceptance；多条用acceptanceItems(稳定id/text/requirementId；verify逐项checks)。可选dependsOn、priority(1–9，1最高)、role、route(provider/model/reasoningEffort/maxTokens或已存preset；省略继承，不静默降档)、contextMode(auto/warm/fresh)；独立交付分开。' +
+  'reuse：优先复用同工作区已完成空闲work员工，targetLaneId+同create字段，不新建；须kind=work、status=done且有ownerSessionId。旧上下文、交接点、验收归档，重置pending重新取证。auto在长会话/换角色或路由时用fresh新上下文(不唤醒旧员工)；warm续原会话，不能改职责或路由。不适配/需并行/不可用/用户要新员工才create；不并发，失败不自动新建。' +
+  'update：修订/追加(targetLaneId，text可省默认最新原话)；运行中只补充，保持running、不重启不计复用，不可reuse只可update；已完成才归档复用。veto取消目标(仅改方案用update)；priority调序；clarify记detail。省略utteranceId绑定最新原话。';
 const dispatchParameters = {
   type: 'object',
   properties: {
@@ -1912,6 +2587,10 @@ const dispatchParameters = {
     },
     text: { type: 'string' },
     detail: { type: 'string' },
+    // 路由对象由 task-routing 严格校验；不在热路径 schema 重复长枚举/字段表，省常驻 tokens。
+    role: { type: 'string' },
+    contextMode: { type: 'string' },
+    route: { type: 'object', additionalProperties: false },
   },
   required: ['utteranceId', 'action'],
   additionalProperties: false,
@@ -1983,6 +2662,7 @@ const verifyParameters = {
   type: 'object',
   properties: {
     laneId: { type: 'string' },
+    command: { type: 'string' }, cwd: { type: 'string' }, force: { type: 'boolean' },
     verdict: { type: 'string', enum: ['accepted', 'rejected'] },
     summary: { type: 'string' },
     evidence: { type: 'string' },
@@ -2040,6 +2720,10 @@ export function apply(ctx, config = {}) {
   const continuity = createContinuity(configRoot ? { root: configRoot } : {});
   const live = createLiveActivity();
   PREFS.set(ctx, prefs);
+  const cost = createCostControl({ root: configRoot || defaultStateRoot() });
+  COST_CONTROLS.set(ctx, cost);
+  const costRuntime = { control: cost, store, sessions: new Map(), routerReservations: new Map(), verify: createVerifyGate({ cacheRoot: join(configRoot || defaultStateRoot(), 'cost-control', 'verify') }) };
+  COST_RUNTIME.set(ctx, costRuntime);
   ledgerConfig.set(ctx, { ...(typeof config.transcriptFile === 'string' ? { transcriptFile: config.transcriptFile } : {}), ...(typeof config.sessionsRoot === 'string' ? { sessionsRoot: config.sessionsRoot } : {}) });
   // Enforced by the host before dispatch for the bound main session only.
   // The model-direct outer PTC run_code bridge is the deliberate prompt-only
@@ -2048,6 +2732,7 @@ export function apply(ctx, config = {}) {
   // never claim the guard was installed there.
   const primaryGuardAttached = attachPrimaryToolGuard(ctx, {
     prefs,
+    protectPromptCache: config.protectPromptCache !== false,
     paused: (sessionId) => isSessionPaused(ctx, sessionId),
     locate: (agent) => {
       const workspace = workspaceForAgent(ctx, agent);
@@ -2220,7 +2905,20 @@ export function apply(ctx, config = {}) {
           if (lane.status !== 'done') return `codrive_verify：${lane.id} 当前${LANE_STATUSES[lane.status] || lane.status}，只能验收已完成自报的任务。`;
           if (lane.verificationStatus === 'accepted' && summarizeAcceptance(lane).status === 'accepted') return `codrive_verify：${lane.id} 已经验收通过，没有重复记账。`;
         }
-        if (args.verdict === 'rejected' && ['cancelled'].includes(lane.status)) return `codrive_verify：${lane.id} 已被取消，无需验收。`;
+        if (args.verdict === 'rejected' && ['cancelled', 'cancelling'].includes(lane.status)) return `codrive_verify：${lane.id} ${LANE_STATUSES[lane.status]}，无需验收。`;
+        let gate = null;
+        if (args.command !== undefined && typeof args.command !== 'string') return 'codrive_verify 失败：command 必须是字符串。';
+        if (args.cwd !== undefined && (typeof args.cwd !== 'string' || isAbsolute(args.cwd))) return 'codrive_verify 失败：cwd 必须是工作区内的相对路径。';
+        const gateCommand = args.command === undefined ? '' : args.command.trim();
+        if (gateCommand) {
+          const gateCwd = resolve(workspace.path, args.cwd || '.');
+          const rel = relative(workspace.path, gateCwd);
+          if (rel === '..' || rel.startsWith('..' + sep) || isAbsolute(rel)) return 'codrive_verify 失败：cwd 不能离开当前工作区。';
+          try {
+            gate = costRuntime.verify.run({ workspacePath: workspace.path, cwd: gateCwd, command: gateCommand, force: args.force === true });
+          } catch (error) { return `codrive_verify 失败：确定性检查无法运行（${errText(error)}）。未写入验收。`; }
+          if (!gate.ok) return `确定性检查门未通过，未写入验收、未记为成功。不要把自报或失败输出当作通过证据。\n${formatGateResult(gate)}`;
+        }
         const c = journal.load(workspace);
         const spec = currentSpec(c);
         const by = actorOf(exec);
@@ -2235,7 +2933,8 @@ export function apply(ctx, config = {}) {
           }
           if (args.verdict === 'rejected' && tally.status === 'accepted') return 'codrive_verify 未记录：所有逐项验收都已通过，不能用 rejected 整体退回；如确需重验请指出具体未满足项的证据。';
         }
-        const verification = { laneId: lane.id, verdict: args.verdict, specVersion: spec?.id || lane.specVersion || c.currentSpecId || null, summary: args.summary, evidence: args.evidence || '', by, ...(structured ? { checks } : {}) };
+        const evidence = [args.evidence || '', gate ? '[确定性检查门]\n' + formatGateResult(gate) : ''].filter(Boolean).join('\n\n');
+        const verification = { laneId: lane.id, verdict: args.verdict, specVersion: spec?.id || lane.specVersion || c.currentSpecId || null, summary: args.summary, evidence, by, ...(structured ? { checks } : {}) };
         journal.addVerification(workspace, verification, actorOf(exec));
         if (args.verdict === 'accepted') {
           store.patchLane(workspace, lane.id, {
@@ -2244,10 +2943,10 @@ export function apply(ctx, config = {}) {
           let integration = null;
           try { integration = ensureIntegrationLane(ctx, store, journal, continuity, workspace); }
           catch (error) { logWarn(ctx, '[codrive] 自动创建集成任务失败:', errText(error)); }
-          return `已记录 ${lane.id} 验收通过，并保存实际检查依据。${structured ? `${renderChecks(verification, { detailed: false })}\n` : ''}只有当结果确实满足对应基线的需求与验收条件时才算有效；若之后某项需求或验收口径改变，只有相关验收项会失效，未变化项的证据保留。${integration ? `\n所有工作子任务已通过验收，已自动创建 ${integration.id}「${integration.title}」交给独立的集成员工排队执行；主会话不要接手实现或等待，收到其汇报后再验收。` : ''}`;
+          return `已记录 ${lane.id} 验收通过，并保存实际检查依据。${structured ? `${renderChecks(verification, { detailed: false })}\n` : ''}${gate ? formatGateResult(gate) + '\n' : ''}只有当结果确实满足对应基线的需求与验收条件时才算有效；若之后某项需求或验收口径改变，只有相关验收项会失效，未变化项的证据保留。${integration ? `\n所有工作子任务已通过验收，已自动创建 ${integration.id}「${integration.title}」交给独立的集成员工排队执行；主会话不要接手实现或等待，收到其汇报后再验收。` : ''}`;
         }
         store.patchLane(workspace, lane.id, { status: 'failed', verificationStatus: 'rejected', resultStatus: 'rejected', verification: { ...verification, at }, lastError: `验收退回：${String(args.summary).slice(0, 500)}`, endedAt: at }, `${lane.id} 验收退回：${String(args.summary).slice(0, 120)}`);
-        return `已记录 ${lane.id} 验收退回。${structured ? `${renderChecks(verification, { detailed: false })}\n` : ''}可用 codrive_dispatch update 将具体缺陷发给原执行者返工，或在修正后通过原名话要求主会话重新分派；被退回的交付不能算完成。`;
+        return `已记录 ${lane.id} 验收退回。${structured ? `${renderChecks(verification, { detailed: false })}\n` : ''}${gate ? formatGateResult(gate) + '\n' : ''}可用 codrive_dispatch update 将具体缺陷发给原执行者返工，或在修正后通过原名话要求主会话重新分派；被退回的交付不能算完成。`;
       } catch (error) {
         return `codrive_verify 失败：${error instanceof CoDriveError ? error.message : '内部错误'}`;
       }
@@ -2508,7 +3207,10 @@ export function apply(ctx, config = {}) {
           let acceptanceItems;
           try { acceptanceItems = normalizeAcceptanceItems(args.acceptanceItems, requirementIds); }
           catch (error) { if (error instanceof AcceptanceError) return `codrive_dispatch 失败：${error.message}`; throw error; }
-          const laneInput = newLaneInput(workspace, liveAgent(ctx, utterance.rootSessionId), utterance, { title: args.title, brief: args.brief, priority: args.priority, dependsOn: args.dependsOn, acceptance: args.acceptance, acceptanceItems, requirementIds, specVersion });
+          // Validate explicit route/role before creating state. No guessed
+          // provider, effort or downgrade: undefined keeps host inheritance.
+          const chosenRoute = resolveRoute(args.route, costOf(ctx)?.getPresets(workspace) || {});
+          const laneInput = newLaneInput(workspace, liveAgent(ctx, utterance.rootSessionId), utterance, { title: args.title, brief: args.brief, priority: args.priority, dependsOn: args.dependsOn, acceptance: args.acceptance, acceptanceItems, requirementIds, specVersion, role: args.role, route: chosenRoute, contextMode: args.contextMode });
           const { lane } = store.addLane(workspace, laneInput, actor);
           const detail = `P${lane.priority}${lane.dependsOn.length ? `，依赖 ${lane.dependsOn.join('、')}` : ''}`;
           store.recordDispatch(workspace, utterance.id, 'create', lane.id, detail);
@@ -2551,14 +3253,39 @@ export function apply(ctx, config = {}) {
           catch (error) { if (error instanceof AcceptanceError) return `codrive_dispatch 失败：${error.message}`; throw error; }
           const brief = typeof args.brief === 'string' && args.brief.trim() ? args.brief.trim() : typeof args.text === 'string' && args.text.trim() ? args.text.trim() : '';
           if (!brief) return 'codrive_dispatch 失败：reuse 需要本次新切片的 brief（写清要原员工继续做什么、交付边界与验收；不要只写“继续”让旧验收冒充新任务）。';
+          const governance = costOf(ctx);
+          const routedRole = args.role === undefined ? defaultRoleForLane(existing) : normalizeRole(args.role);
+          // An omitted route keeps the lane's configured route, including an
+          // earlier explicit one. inherit resets only when explicitly asked.
+          const routedModel = args.route === undefined ? (existing.route || null) : resolveRoute(args.route, governance?.getPresets(workspace) || {});
+          const mode = chooseContextMode({ mode: args.contextMode ?? 'auto', lane: existing, runTokens: governance?.runStats(workspace, target, existing.runCount || 1).tokens || 0, policy: governance?.getPolicy(workspace), requestedRole: routedRole, requestedRoute: routedModel });
           const claimed = store.claimLaneReuse(workspace, target, {
             title: args.title, brief, priority: args.priority, acceptance: args.acceptance,
             acceptanceItems, requirementIds, specVersion, rootSessionId: utterance.rootSessionId, originUtteranceId: utterance.id,
+            role: routedRole, route: routedModel, contextMode: mode,
           }, actor);
           const lane = claimed.lane;
           const previous = claimed.previous;
+          if (mode === 'fresh') {
+            // Archive and reset the logical task, but do not wake its old long
+            // child. The normal ready→startLane path creates a new child with
+            // the selected role/route; runCount increments only on acceptance.
+            const relaunched = store.patchLane(workspace, lane.id, { status: 'ready', ownerSessionId: null, ownerName: null, startedAt: null, endedAt: null, lastError: '' }, `${lane.id} 归档旧上下文，下一轮使用新员工上下文`);
+            if (relaunched.lane.status !== 'ready') return `codrive_dispatch：${lane.id} 状态已变为 ${relaunched.lane.status}，未启动新上下文；请先核对真实状态。`;
+            const detail = `新上下文承接（不唤醒旧长会话）：${routedRole}，${describeRoute(routedModel)}，第 ${lane.reuseCount} 次复用，${specVersion} ${requirementIds.join('、')}；切片：${brief.slice(0, 180)}`;
+            store.recordDispatch(workspace, utterance.id, 'reuse', lane.id, detail);
+            markRouted(lane.id, '新上下文');
+            receipt('reuse', lane.id, detail);
+            schedulePump(ctx, store, workspace);
+            return `已为 ${lane.id}「${lane.title}」创建新的执行上下文（角色 ${routedRole}，路由 ${describeRoute(routedModel)}）：原任务 ${previous.title} 的交接归档保留，旧长会话不会收到本次派发，新上下文已入队等待宿主启动。本次验收重新 pending，不沿用旧成功；尚未确认 running，更不代表完成。原话 ${utterance.id}。下一步：告诉用户已续派同一任务、为何换新上下文，然后结束本轮保持空闲。`;
+          }
+          // claimLaneReuse already advanced the persisted warm round while the
+          // same child stays alive. Attribute its following usage to this new
+          // round; leaving the old number would re-trip an exhausted budget.
+          noteRuntimeSession(ctx, lane.ownerSessionId, { runCount: lane.runCount, trigger: 'reuse', laneId: lane.id });
           const runtime = service(ctx, 'subagents');
           let failure = '';
+          let accepted = false;
           let root = liveAgent(ctx, lane.rootSessionId);
           if (runtime && typeof runtime.sendMessage === 'function' && !root) {
             const wake = await ensureRootAgent(ctx, lane.rootSessionId);
@@ -2568,16 +3295,57 @@ export function apply(ctx, config = {}) {
           if (!runtime || typeof runtime.sendMessage !== 'function') failure = '当前宿主没有可用的子 Agent 消息运行时';
           else if (root) {
             try {
-              await runtime.sendMessage(root, lane.ownerSessionId, [{ type: 'text', text: reuseMessage(lane, previous, workspace.path) }], { signal: AbortSignal.timeout(45_000) });
+              await sendTrackedLaneMessage(ctx, workspace, lane.id, root, lane.ownerSessionId, [{ type: 'text', text: reuseMessage(lane, previous, workspace.path) }]);
+              accepted = true;
             } catch (error) { failure = errText(error); }
           }
           if (failure) {
             logWarn(ctx, `[codrive] 复用原员工未送达 ${lane.id}:`, failure);
+            const afterReject = store.load(workspace).lanes.find((l) => l.id === lane.id);
+            if (afterReject && ['cancelling', 'cancelled'].includes(afterReject.status)) {
+              const stop = await settleCancelledLaneDelivery(ctx, store, continuity, workspace, lane.id, lane.ownerSessionId, { accepted: false, error: failure });
+              const finalLane = store.load(workspace).lanes.find((l) => l.id === lane.id) || afterReject;
+              const detail = finalLane.status === 'cancelled'
+                ? `取消优先：宿主未接受本次复用续派（${failure}），员工保持空闲；任务已取消，没有新建员工`
+                : finalLane.status === 'cancelling'
+                  ? `取消中：宿主未接受本次复用续派（${failure}），仍在确认员工停止；不再声称本次切片已开工`
+                  : `取消失败待重试：派发未被接受（${failure}）；${stop.error || finalLane.lastError || '尚未确认员工停止'}`;
+              store.recordDispatch(workspace, utterance.id, 'reuse', lane.id, detail);
+              markRouted(lane.id, '取消优先');
+              receipt('reuse', lane.id, detail);
+              if (finalLane.status === 'cancelled') {
+                return `已取消 ${lane.id}「${lane.title}」：取消早于本次复用派发，宿主未接受续派且没有新建员工，因此本次切片没有驱动员工，不算已开工或已完成。${stop.stopReason ? `原因：${stop.stopReason}。` : ''}下一步：用一句话告诉用户任务已按取消处理并说明原因，然后结束本轮保持空闲。`;
+              }
+              if (finalLane.status === 'cancelling') {
+                return `正在取消 ${lane.id}「${lane.title}」：取消早于本次复用派发，宿主未接受续派；但仍在等待确认员工停止，不能对用户说已经停止。${stop.error ? `当前情况：${stop.error}。` : ''}下一步：如实告诉用户仍在取消中，可稍后重试取消；不要声称本次切片已开工或已完成。`;
+              }
+              return `codrive_dispatch：取消 ${lane.id} 尚未确认且本次复用未送达（${failure}）：${stop.error || finalLane.lastError || '宿主尚未确认停止'}。没有新建员工，也没有假报已开工或已停止；请如实告诉用户，任务仍为取消中/取消失败，可重试取消。`;
+            }
             store.patchLane(workspace, lane.id, { status: 'failed', lastError: `复用续派未送达：${failure}`, endedAt: new Date().toISOString() }, `${lane.id} 复用原员工续派失败，未新建员工`);
             const detail = `复用原员工 ${lane.ownerName}（${lane.ownerSessionId}）未送达：${failure}`;
             store.recordDispatch(workspace, utterance.id, 'reuse', lane.id, detail);
             receipt('reuse', lane.id, detail);
             return `codrive_dispatch 失败：${lane.id} 未能唤醒原员工 ${lane.ownerName}（${lane.ownerSessionId}）承接新切片：${failure}。没有新建员工，也没有并发重派；本次切片标为失败，旧任务验收仍归档保留。不要当作已开工或已完成；请先向用户如实说明受阻，随后由你明确用 update 恢复同一员工或 create 新建员工重派。`;
+          }
+          const afterAccept = store.load(workspace).lanes.find((l) => l.id === lane.id);
+          if (afterAccept && ['cancelling', 'cancelled'].includes(afterAccept.status)) {
+            const stop = await settleCancelledLaneDelivery(ctx, store, continuity, workspace, lane.id, lane.ownerSessionId, { accepted: true });
+            const finalLane = store.load(workspace).lanes.find((l) => l.id === lane.id) || afterAccept;
+            const detail = finalLane.status === 'cancelled'
+              ? `取消优先：宿主接受了本次复用续派，但任务已在派发途中取消；已${stop.confirmedBy === 'late_start_host_idle' ? '调用宿主 interrupt 并经确认' : '按宿主确认'}停止员工，没有运行残留，不当作新切片开工或完成`
+              : finalLane.status === 'cancelling'
+                ? `取消中：宿主接受了本次复用续派且已尝试停止员工，但仍在等待宿主确认；${stop.error || '尚未确认停止'}`
+                : `取消失败待重试：宿主接受了本次复用续派，但取消未获确认；${stop.error || finalLane.lastError || '员工可能仍在运行'}`;
+            store.recordDispatch(workspace, utterance.id, 'reuse', lane.id, detail);
+            markRouted(lane.id, '取消优先');
+            receipt('reuse', lane.id, detail);
+            if (finalLane.status === 'cancelled') {
+              return `已取消 ${lane.id}「${lane.title}」：取消与本次复用派发重叠，宿主虽已接受续派，但插件已正式中断刚被唤醒的员工 ${finalLane.ownerName}（${finalLane.ownerSessionId}）并等到宿主确认停止。任务不会继续执行本次新切片，不当作已开工或已完成；没有新建员工。下一步：用一句话告诉用户任务已取消、员工已停止及原因，然后结束本轮保持空闲。`;
+            }
+            if (finalLane.status === 'cancelling') {
+              return `正在取消 ${lane.id}「${lane.title}」：取消与本次复用派发重叠，宿主已接受续派且插件已尝试中断员工 ${finalLane.ownerName}（${finalLane.ownerSessionId}），但尚未得到宿主停止确认。${stop.error ? `当前情况：${stop.error}。` : ''}不要声称员工已停止或新切片已完成；请如实告诉用户取消中，并稍后重试取消。`;
+            }
+            return `codrive_dispatch：${lane.id} 的取消尚未获宿主确认（${stop.error || finalLane.lastError || '员工可能仍在运行'}）；本次复用派发不当作正常开工或完成。请如实向用户说明仍处于取消中/取消失败，可重试取消。`;
           }
           const detail = `复用原员工 ${lane.ownerName}（${lane.ownerSessionId}），第 ${lane.runCount} 轮 / 第 ${lane.reuseCount} 次复用，不新建员工；${specVersion} ${requirementIds.join('、')}；切片：${brief.slice(0, 180)}`;
           store.recordDispatch(workspace, utterance.id, 'reuse', lane.id, detail);
@@ -2590,7 +3358,26 @@ export function apply(ctx, config = {}) {
           const directive = typeof args.text === 'string' && args.text.trim() ? args.text.trim() : utterance.text;
           const wasRunning = store.load(workspace).lanes.find((l) => l.id === target)?.status === 'running';
           const { lane, update } = store.addLaneUpdate(workspace, target, directive, human);
-          const delivery = await deliverLaneUpdate(ctx, store, workspace, lane.id, update.id);
+          const delivery = await deliverLaneUpdate(ctx, store, workspace, lane.id, update.id, continuity);
+          const fresh = store.load(workspace).lanes.find((l) => l.id === lane.id);
+          if (delivery.cancelled) {
+            const stop = delivery.stop || {};
+            const detail = fresh.status === 'cancelled'
+              ? `取消优先：更新已保存但未送达，任务已取消；${delivery.accepted ? '宿主虽已接受本次投递，插件已正式中断刚被唤醒的员工并等到宿主确认停止' : '宿主未接受本次投递，员工保持空闲'}；没有运行残留，不当作继续推进或完成`
+              : fresh.status === 'cancelling'
+                ? `取消中：更新已保存但任务正在取消；${delivery.accepted ? '宿主已接受本次投递，插件已尝试中断员工，但仍在等待宿主确认停止' : '宿主未接受本次投递，仍在等待宿主确认员工停止'}；${stop.error || '尚未确认停止'}`
+                : `取消失败待重试：更新未正常送达且取消未获确认；${stop.error || delivery.error || fresh.lastError || '员工可能仍在运行'}`;
+            store.recordDispatch(workspace, utterance.id, 'update', lane.id, detail);
+            markRouted(lane.id, '取消优先');
+            receipt('update', lane.id, `${detail}${directive !== utterance.text ? `；主会话下发切片：${directive.slice(0, 240)}` : ''}`);
+            if (fresh.status === 'cancelled') {
+              return `已取消 ${lane.id}「${lane.title}」：取消与本次 update 投递重叠。${delivery.accepted ? `宿主虽已接受更新，但插件已正式中断刚被唤醒的员工 ${fresh.ownerName}（${fresh.ownerSessionId}）并等到宿主确认停止。` : '宿主未接受本次更新投递，原员工保持空闲，没有运行残留。'}原话已保留，不代表继续推进或完成；不会让员工再唤醒你验收本次已取消的更新。下一步：用一句话告诉用户哪个任务已取消、员工已停止及原因，然后结束本轮保持空闲。`;
+            }
+            if (fresh.status === 'cancelling') {
+              return `正在取消 ${lane.id}「${lane.title}」：取消与本次 update 投递重叠。${delivery.accepted ? '宿主已接受更新，但插件已尝试中断员工，尚未得到停止确认。' : '宿主未接受本次更新，插件仍在等待员工停止确认。'}${stop.error ? `当前情况：${stop.error}。` : ''}原话已保留；不要声称更新已生效、任务继续或员工已停止。请如实告诉用户仍在取消中，可稍后重试取消。`;
+            }
+            return `codrive_dispatch：${lane.id} 的 update 未正常送达且取消尚未确认（${stop.error || delivery.error || fresh.lastError || '员工可能仍在运行'}）。请不要把本次更新当作已生效或已取消，如实告诉用户可按原话重试 update，同时重试取消直到宿主确认。`;
+          }
           let detail = '已保存，等待任务启动后送达';
           if (delivery.delivered && wasRunning) detail = '宿主消息运行时已接受更新，任务保持 running（推进中，尚未完成）';
           else if (delivery.delivered) detail = '用户原话已由宿主消息运行时接受投递，原员工进入 running（尚未完成）';
@@ -2599,7 +3386,6 @@ export function apply(ctx, config = {}) {
           store.recordDispatch(workspace, utterance.id, 'update', lane.id, detail);
           if (!delivery.error) markRouted(lane.id, '更新已送达');
           receipt('update', lane.id, `${detail}${directive !== utterance.text ? `；主会话下发切片：${directive.slice(0, 240)}` : ''}`);
-          const fresh = store.load(workspace).lanes.find((l) => l.id === lane.id);
           const continued = delivery.delivered && wasRunning
             ? `已送达正在推进的原员工 ${fresh.ownerName || '（未记录姓名）'}（${fresh.ownerSessionId || '无会话标识'}）；没有新建员工、没有再次启动，任务保持 running（推进中），不代表已完成。`
             : '';
@@ -2609,12 +3395,20 @@ export function apply(ctx, config = {}) {
           return `已把用户原话完整记到 ${lane.id}（${LANE_STATUSES[fresh.status] ?? fresh.status}）：${detail}。${continued}${reused}${wakeFailed}没有改写原话。下一步：${retryHint}`;
         }
         if (args.action === 'veto') {
-          const { lane } = store.vetoLane(workspace, target, utterance.text, human);
-          const interrupted = interruptChild(ctx, lane.ownerSessionId);
-          store.recordDispatch(workspace, utterance.id, 'veto', lane.id, interrupted ? '已否决并通知运行时中断' : '已否决；当前没有运行中的子 Agent 需要中断');
-          markRouted(lane.id, '已否决');
-          receipt('veto', lane.id, interrupted ? '已否决并通知运行时中断' : '已否决；当前无需中断');
-          return `已否决并取消 ${lane.id}「${lane.title}」。${interrupted ? '已向运行时发出中断，正在停止其当前工作。' : '它当前没有在运行的子 Agent；不会再被自动启动。'}下一步：用一句话向用户说明已停止哪个方向并结束本轮；不要追等被中断员工，不要把它说成完成。`;
+          const result = await cancelLaneNow(ctx, store, journal, continuity, workspace, target, { reason: utterance.text, source: 'veto' });
+          if (!result.ok) {
+            return `codrive_dispatch 失败：${result.error}。任务保持「${result.lane?.status === 'done' ? '已完成' : '正在取消／取消失败'}」等真实状态，没有假报取消；请如实告诉用户原因。若员工仍在运行，可重试 veto 或让用户在任务卡点「取消任务」。`;
+          }
+          const lane = result.lane;
+          const detail = result.queued
+            ? `已请求取消并调用宿主停止员工 ${lane.ownerName || '执行者'}（${lane.ownerSessionId || '无会话'}），等待宿主确认`
+            : `已取消；员工 ${lane.ownerName || '执行者'}${lane.ownerSessionId ? `（${lane.ownerSessionId}）` : ''}已停止`;
+          store.recordDispatch(workspace, utterance.id, 'veto', lane.id, detail);
+          markRouted(lane.id, '已取消');
+          receipt('veto', lane.id, detail);
+          return result.queued
+            ? `已请求取消 ${lane.id}「${lane.title}」：${lane.cancelReason}。宿主消息运行时已接受停止 ${lane.ownerName || '原员工'}（${lane.ownerSessionId || '无会话'}）的请求；任务当前为「正在取消」，要等宿主确认员工结束后才会显示「已取消」。下一步：用一句话告诉用户正在取消哪个任务及原因，然后结束本轮保持空闲，不要追等员工或假称已停止。`
+            : `已取消并停止 ${lane.id}「${lane.title}」：${lane.cancelReason}。${lane.cancellation?.confirmedBy === 'no_live_worker' || lane.cancellation?.confirmedBy === 'no_worker' ? '该任务没有在线运行中的员工，不会再被启动。' : `员工 ${lane.ownerName || '执行者'}（${lane.ownerSessionId || '无会话'}）已停止。`}这是取消，不是完成。下一步：用一句话告诉用户哪个任务已取消及原因，然后结束本轮保持空闲。`;
         }
         if (args.action === 'priority') {
           const { lane } = store.setLanePriority(workspace, target, args.priority, human);
@@ -2626,6 +3420,7 @@ export function apply(ctx, config = {}) {
         return 'codrive_dispatch 失败：action 必须是 create / reuse / update / veto / priority / clarify。';
       } catch (error) {
         if (error instanceof CoDriveError) return `codrive_dispatch 失败：${error.message}`;
+        if (error?.code && /^(ROUTE_|ROLE_|COST_GUARD_|BUDGET_)/.test(error.code)) return `codrive_dispatch 失败：${error.message}`;
         logWarn(ctx, '[codrive] codrive_dispatch 内部错误:', errText(error));
         return 'codrive_dispatch 失败：共驾台内部错误。';
       }
@@ -2659,7 +3454,7 @@ export function apply(ctx, config = {}) {
         if (args.action === 'park') {
           const lane = state.lanes.find((l) => l.ownerSessionId === exec?.agent?.id);
           if (!lane) return 'codrive_lane 失败：只有由共驾台启动且正在负责某个任务的 Agent 才能挂起自己的任务。';
-          if (['done', 'cancelled', 'parked'].includes(lane.status)) return `codrive_lane：${lane.id} 已经${LANE_STATUSES[lane.status] ?? lane.status}，无需重复挂起。`;
+          if (['done', 'cancelled', 'cancelling', 'parked'].includes(lane.status)) return `codrive_lane：${lane.id} 已经${LANE_STATUSES[lane.status] ?? lane.status}，无需重复挂起。`;
           const reason = typeof args.reason === 'string' && args.reason.trim() ? args.reason.trim().slice(0, 1000) : 'Agent 请求用户处理后继续';
           store.addLanePark(workspace, lane.id, 'agent', reason);
           interruptChild(ctx, lane.ownerSessionId);
@@ -2713,11 +3508,15 @@ export function apply(ctx, config = {}) {
 
   if (typeof ctx.on === 'function') {
     const detachLive = attachLiveActivity(ctx, live, { enabled: () => prefs.enabled });
+    ctx.on('session/event', (session, event) => {
+      try { observeSessionEvent(ctx, session, event); }
+      catch (error) { logWarn(ctx, '[codrive] 观测用量失败（不中断宿主）:', errText(error)); }
+    });
     ctx.on('agent/inbox/inserted', (payload) => onInboxInserted(ctx, prefs, store, journal, continuity, payload));
     ctx.on('subagent/end', (info) => {
       live.finish(info);
       if (!prefs.enabled) return;
-      void onSubagentFinished(ctx, store, info).catch((error) => logWarn(ctx, '[codrive] 处理 subagent/end 失败:', errText(error)));
+      void onSubagentFinished(ctx, store, info, continuity, journal).catch((error) => logWarn(ctx, '[codrive] 处理 subagent/end 失败:', errText(error)));
     });
     if (typeof detachLive === 'function' && typeof ctx.effect === 'function') ctx.effect(() => detachLive);
   }

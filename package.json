@@ -1,8 +1,8 @@
 {
   "name": "dsh-codrive",
-  "version": "0.34.3",
+  "version": "0.35.0",
   "private": true,
-  "description": "共驾台：嵌入 DeepSeek Harness 原生右侧栏与设置页的人机共驾层。v0.34.3 修复原话账本漏收与分派后员工不启动：真实用户的普通消息由宿主 inbox 事件即时幂等写入持久账本，并按绑定主会话的宿主转录只读补回历史遗漏；codrive_dispatch 在解析前核对原话，成功分派标记已路由，失败保留可重试，冷主会话由宿主 sessionController 自动恢复并经真实子 Agent 运行时启动，暂时失败保留 queued 诊断、定时自恢复且不重复启动。v0.34.2 的员工复用与归档、v0.34.1 跨项目任务中心默认折叠、v0.34.0 主会话只做项目经理与彻底取消消息抬升、优先回执和自动取消均保留；原话由宿主正常送达，员工执行与汇报，保留发送后计划复核、实时进度、任务台与更新安装。",
+  "description": "共驾台：嵌入 DeepSeek Harness 原生右侧栏与设置页的人机共驾层。v0.35.0 完善子任务取消：绑定主会话中明确的已解决、无需继续或停止指令会匹配相关活跃员工并调用宿主原生中断原语，任务经历取消中、宿主确认的已取消与失败可重试三态；取消后保留原因和已停止员工，任务卡、进度和跨项目视图一致显示终态并停止动画，迟到汇报不能复活任务。过期或歧义的取消指令不会误伤其他任务或主会话。保留 v0.34.3 的原话自动入账与可靠启动、v0.34.2 的员工复用与归档、v0.34.1 跨项目任务中心默认折叠、v0.34.0 的主会话项目经理制、不抬升消息、不自动取消主会话和真实员工汇报。",
   "type": "module",
   "license": "MIT",
   "engines": {
@@ -27,7 +27,7 @@
   ],
   "scripts": {
     "test": "node --test test/*.test.mjs",
-    "check": "node --check index.js && node --check lib/core.js && node --check lib/progress.js && node --check lib/acceptance.js && node --check lib/coordinator.js && node --check lib/queue.js && node --check lib/prefs.js && node --check lib/journal.js && node --check lib/human-ledger.js && node --check lib/translate.js && node --check lib/intake.js && node --check lib/update.js && node --check lib/update-install.js && node --check lib/input-review.js && node --check lib/attention.js && node --check lib/continuity.js && node --check lib/live-activity.js && node --check lib/primary-policy.js && node --check client.js && node --check scripts/ui-smoke.mjs && node --check scripts/ui-boot.js",
+    "check": "node --check index.js && node --check lib/core.js && node --check lib/progress.js && node --check lib/acceptance.js && node --check lib/coordinator.js && node --check lib/context-policy.js && node --check lib/queue.js && node --check lib/prefs.js && node --check lib/journal.js && node --check lib/human-ledger.js && node --check lib/cancel-intent.js && node --check lib/translate.js && node --check lib/intake.js && node --check lib/update.js && node --check lib/update-install.js && node --check lib/input-review.js && node --check lib/attention.js && node --check lib/continuity.js && node --check lib/live-activity.js && node --check lib/primary-policy.js && node --check client.js && node --check scripts/ui-smoke.mjs && node --check scripts/ui-boot.js && node --check lib/cost-control.js && node --check lib/task-routing.js && node --check lib/worker-roles.js && node --check lib/verify-gate.js",
     "ui-smoke": "node scripts/ui-smoke.mjs"
   },
   "dsh": {

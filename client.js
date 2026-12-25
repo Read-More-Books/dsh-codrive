@@ -568,6 +568,20 @@ window.__ModuleLoader__.load({
 .cdv-lane-status[data-status="parked"]{background:rgba(217,119,6,.15);color:#b45309;}
 .cdv-lane-status[data-status="done"]{background:rgba(22,163,74,.13);color:#15803d;}
 .cdv-lane-status[data-status="failed"]{background:rgba(220,38,38,.12);color:#dc2626;}
+.cdv-lane[data-status="cancelling"]{border-left-color:#d97706;background:linear-gradient(100deg,rgba(245,158,11,.075),transparent 58%),var(--dsw-alias-bg-base,#fafafa);}
+.cdv-lane[data-status="cancelling"] .cdv-lane-status{background:rgba(217,119,6,.15);color:#b45309;}
+.cdv-lane[data-status="cancelling"] .cdv-live,.cdv-lane[data-status="cancelled"] .cdv-live{display:none;}
+.cdv-lane[data-status="cancelling"] *, .cdv-lane[data-status="cancelled"] *{animation:none!important;transform:none!important;}
+.cdv-cancel-state{display:flex;flex-direction:column;gap:3px;padding:8px 10px;border-radius:8px;border:1px solid rgba(148,163,184,.38);background:rgba(148,163,184,.09);font-size:12px;line-height:1.6;color:var(--dsw-alias-label-secondary,#5b6472);}
+.cdv-cancel-state b{font-weight:650;color:#475569;}
+.cdv-cancel-state[data-cancel-state="pending"]{border-color:rgba(217,119,6,.38);background:rgba(245,158,11,.08);}
+.cdv-cancel-state[data-cancel-state="pending"] b{color:#b45309;}
+.cdv-cancel-state[data-cancel-state="failed"]{border-color:rgba(220,38,38,.40);background:rgba(220,38,38,.075);}
+.cdv-cancel-state[data-cancel-state="failed"] b{color:#dc2626;}
+.cdv-cancel-reason,.cdv-cancel-owner{overflow-wrap:anywhere;}
+.cdv-cancel-input{flex:1 1 220px;min-width:160px;min-height:52px;resize:vertical;border:1px solid rgba(148,163,184,.45);border-radius:8px;padding:6px 9px;font:inherit;font-size:12px;line-height:1.5;color:inherit;background:var(--dsw-alias-bg-base,transparent);}
+.cdv-project-task-cancel{flex-basis:100%;font-size:11.5px;line-height:1.55;color:var(--dsw-alias-label-tertiary,#7b8492);overflow-wrap:anywhere;}
+.cdv-project-task[data-status="cancelled"],.cdv-project-task[data-status="cancelling"]{flex-wrap:wrap;}
 .cdv-lane-text{font-size:12.5px;line-height:1.65;color:var(--dsw-alias-label-secondary,#5b6472);white-space:pre-wrap;word-break:break-word;}
 .cdv-live{display:flex;flex-wrap:wrap;align-items:center;gap:5px 7px;padding:7px 9px;border-radius:8px;background:rgba(77,107,254,.075);border:1px solid rgba(77,107,254,.18);font-size:12px;line-height:1.55;color:var(--dsw-alias-label-secondary,#5b6472);}
 .cdv-live-dot{width:7px;height:7px;flex:none;border-radius:50%;background:#4d6bfe;box-shadow:0 0 0 3px rgba(77,107,254,.13);}
@@ -671,6 +685,10 @@ window.__ModuleLoader__.load({
 .cdv-lane-status[data-status="parked"]{color:#fcd34d;background:rgba(245,158,11,.18);}
 .cdv-lane-status[data-status="done"]{color:#86efac;background:rgba(34,197,94,.16);}
 .cdv-lane-status[data-status="failed"]{color:#fca5a5;background:rgba(239,68,68,.18);}
+.cdv-lane[data-status="cancelling"] .cdv-lane-status{color:#fcd34d;background:rgba(245,158,11,.18);}
+.cdv-cancel-state b{color:#cbd5e1;}
+.cdv-cancel-state[data-cancel-state="pending"] b{color:#fcd34d;}
+.cdv-cancel-state[data-cancel-state="failed"] b{color:#fca5a5;}
 .cdv-lane-status[data-status="cancelled"]{color:#cbd5e1;background:rgba(148,163,184,.18);}
 .cdv-queue-guide{border-color:rgba(245,158,11,.32);background:rgba(245,158,11,.055);}
 .cdv-queue-reason{background:rgba(59,130,246,.07);border-left:2px solid rgba(96,165,250,.42);}
@@ -1939,9 +1957,9 @@ window.__ModuleLoader__.load({
 
     // ───────────────────────────── Collaboration tab ─────────────────────────────
     // The human types only their own words. The host-side router decides whether
-    // an existing lane needs a steer, a veto, a priority change, or a new child
+    // an existing lane needs a supplement, cancellation, a priority change, or a new child
     // Agent. The UI never asks the human to pre-classify a sentence.
-    const DISPATCH_LABELS = { create: '新建任务', reuse: '复用原员工', update: '补充 / 修正', veto: '叫停', priority: '调整优先级', clarify: '需要向用户确认', note: '主会话已记录' };
+    const DISPATCH_LABELS = { create: '新建任务', reuse: '复用原员工', update: '补充 / 修正', veto: '取消任务', priority: '调整优先级', clarify: '需要向用户确认', note: '主会话已记录' };
     const UTTERANCE_STATUS = {
       received: '已收到原文',
       routing: '正在理解并分派…',
@@ -2081,13 +2099,21 @@ window.__ModuleLoader__.load({
       const parts = path.replace(/[\\/]+$/, '').split(/[\\/]/).filter((part) => part && part !== '.' && part !== '..');
       return cleanProjectName(parts.at(-1)) || '工作区';
     }
-    const PROJECT_TASK_STATUS = { ready: '待启动', running: '推进中', parked: '已挂起', done: '已完成', failed: '遇到错误', cancelled: '已否决' };
+    const PROJECT_TASK_STATUS = { ready: '待启动', running: '推进中', parked: '已挂起', done: '已完成', failed: '遇到错误', cancelled: '已取消' };
     function projectTaskLabel(lane) {
       if (lane?.status === 'done') {
         if (lane.verificationStatus === 'accepted') return '已完成 · 已验收';
         if (lane.verificationStatus === 'rejected') return '已完成 · 验收退回';
         if (lane.verificationStatus === 'stale') return '已完成 · 待复验';
         return '已完成 · 待验收';
+      }
+      if (lane?.status === 'cancelling') {
+        if (lane.cancellation?.state === 'failed') return '取消失败 · 可重试';
+        return '正在取消 · 等待停止确认';
+      }
+      if (lane?.status === 'cancelled') {
+        if (lane.cancellation?.ownerSessionId || lane.cancellation?.ownerName) return '已取消 · 已停止';
+        return '已取消 · 无需停止员工';
       }
       return PROJECT_TASK_STATUS[lane?.status] || '未知状态';
     }
@@ -2101,14 +2127,26 @@ window.__ModuleLoader__.load({
       const total = Number.isFinite(Number(counts.total)) ? Number(counts.total) : lanes.length;
       const done = Number.isFinite(Number(counts.done)) ? Number(counts.done) : lanes.filter((lane) => lane.status === 'done').length;
       const running = Number.isFinite(Number(counts.running)) ? Number(counts.running) : lanes.filter((lane) => lane.status === 'running').length;
-      const statusLine = `${current ? '当前项目 · ' : ''}${done}/${total} 个子任务完成 · ${running} 个运行中`;
+      const cancelled = Number.isFinite(Number(counts.cancelled)) ? Number(counts.cancelled) : lanes.filter((lane) => lane.status === 'cancelled').length;
+      const statusLine = `${current ? '当前项目 · ' : ''}${done}/${total} 个子任务完成 · ${running} 个运行中${cancelled ? ` · ${cancelled} 个已取消` : ''}`;
       const body = expanded ? [
         lanes.length === 0
           ? h('div', { key: 'empty', className: 'cdv-hint', 'data-testid': `project-empty-${key}` }, '这个工作区还没有任务。')
-          : lanes.map((lane) => h('div', { key: lane.id || lane.title, className: 'cdv-project-task', 'data-testid': `project-task-${key}-${lane.id || ''}`, 'data-status': lane.status || '' },
-            h('span', { className: 'cdv-project-task-title' }, lane.title || lane.id || '未命名任务'),
-            h('span', { className: 'cdv-project-task-status' }, projectTaskLabel(lane)),
-          )),
+          : lanes.map((lane) => {
+            const cancellation = lane.cancellation && typeof lane.cancellation === 'object' ? lane.cancellation : null;
+            const cancelling = lane.status === 'cancelling' || lane.status === 'cancelled';
+            const cancelState = lane.status === 'cancelled' ? 'confirmed' : cancellation?.state === 'failed' ? 'failed' : 'pending';
+            const owner = cancellation?.ownerName || cancellation?.ownerSessionId || '';
+            return h('div', { key: lane.id || lane.title, className: 'cdv-project-task', 'data-testid': `project-task-${key}-${lane.id || ''}`, 'data-status': lane.status || '', 'data-cancel-state': cancelling ? cancelState : undefined },
+              h('span', { className: 'cdv-project-task-title' }, lane.title || lane.id || '未命名任务'),
+              h('span', { className: 'cdv-project-task-status' }, projectTaskLabel(lane)),
+              cancelling && h('div', { className: 'cdv-project-task-cancel', 'data-testid': `project-cancel-${key}-${lane.id || ''}`, role: cancelState === 'failed' ? 'alert' : 'status' },
+                cancelState === 'confirmed'
+                  ? (owner ? `已停止：${owner}${cancellation?.ownerSessionId && cancellation?.ownerName ? `（${cancellation.ownerSessionId}）` : ''}` : '没有需要停止的员工')
+                  : cancelState === 'failed' ? `取消失败，尚未确认停止：${cancellation?.error || '宿主未确认'}；可重试` : `正在请求宿主停止${owner ? `员工 ${owner}` : '相关员工'}，等待确认`,
+                ` · 原因：${cancellation?.reason || lane.cancelReason || '用户要求取消'}`),
+            );
+          }),
         p.latest && h('div', { key: 'latest', className: 'cdv-hint' }, `最近动态：${p.latest}`),
         !current && p.primarySessionId && typeof openSession === 'function' && h('button', { key: 'open', type: 'button', className: 'cdv-actionbtn', style: { alignSelf: 'flex-start' }, 'data-testid': `project-open-${key}`, onClick: () => openSession(p.primarySessionId) }, '打开这个项目 →'),
       ] : null;
@@ -2162,7 +2200,7 @@ window.__ModuleLoader__.load({
           await mutate('post_review_dismiss', { id }, `post-review:${id}`);
           setFlash(kind === 'unfinished'
             ? { tone: 'info', text: '已收起提示；原话已正常送达，后台复审未完成不会影响任务执行。' }
-            : { tone: 'info', text: '已关闭提醒；原话与任务记录都保留。如方向不对，请追加说明或叫停任务。' });
+            : { tone: 'info', text: '已关闭提醒；原话与任务记录都保留。如需改方向可追加说明，如需停止可取消任务。' });
         } finally { setAcking(''); }
       };
       const submitArtifact = async (event) => {
@@ -2239,6 +2277,7 @@ window.__ModuleLoader__.load({
     function FlowTab({ view, sessionId, busy, mutate, flash, setFlash, draft, setDraft, refresh, compact, onCompact, openSession }) {
       const [confirmPolicy, setConfirmPolicy] = useState(false);
       const [stopId, setStopId] = useState('');
+      const [cancelReason, setCancelReason] = useState('');
       const [intake, setIntakeState] = useState(() => getDraft(sessionId).intake || null);
       const setIntake = (next) => { setIntakeState(next); saveDraft(sessionId, { intake: next }); };
       const [intakeBusy, setIntakeBusy] = useState(false);
@@ -2470,11 +2509,34 @@ window.__ModuleLoader__.load({
         if (data) setFlash({ tone: 'ok', text: '已由你在本页显式指定新的主会话；之前的原话、设计版本与任务记录全部保留。' });
       };
 
-      const actOnLane = async (method, lane, busyKey, okText) => {
-        const data = await mutate(method, { id: lane.id }, busyKey);
+      const actOnLane = async (method, lane, busyKey, okText, extra = {}) => {
+        const data = await mutate(method, { id: lane.id, ...extra }, busyKey);
         if (!data) return;
         if (data.blockedBy && data.blockedBy.length) {
           setFlash({ tone: 'warn', text: `${lane.id} 还依赖 ${data.blockedBy.join('、')} 完成，暂时不能启动。其他任务不受影响。` });
+          return;
+        }
+        if (method === 'lane_cancel') {
+          const result = data.cancel;
+          setStopId('');
+          if (!result || typeof result !== 'object') {
+            setFlash({ tone: 'bad', text: `${lane.id} 的取消请求没有收到宿主结果，不能当作已取消；请查看任务状态后重试。` });
+            return;
+          }
+          if (!result.ok) {
+            setFlash({ tone: 'bad', text: `${lane.id} 取消失败：${result.error || '宿主未确认停止'}。员工尚未确认停止，任务没有标为已取消；可点击「重试取消」。` });
+            return;
+          }
+          setCancelReason('');
+          if (result.queued) {
+            setFlash({ tone: 'info', text: result.already
+              ? `${lane.id} 已在取消中，等待宿主确认；重复操作没有再次中断员工。`
+              : `${lane.id} 已发出停止请求，正在等待宿主确认；确认后卡片会直接变为已取消，不需要你再次点击。` });
+            return;
+          }
+          setFlash({ tone: 'ok', text: result.already
+            ? `${lane.id} 已经取消，重复操作没有再次中断员工，也没有把任务改成完成。`
+            : `${lane.id} 已取消并停止，任务不会算完成；其他任务和主会话不受影响。` });
           return;
         }
         setStopId('');
@@ -2487,6 +2549,9 @@ window.__ModuleLoader__.load({
         const session = c.sessionCost == null ? '未匹配到本会话记录' : money(c.sessionCost);
         return `费用（真实账本，非估算）｜本会话 ${session} · 今日 ${money(c.todayCost)} · 今日调用 ${c.todayCalls || 0} 次`;
       };
+      const gov = view.costGovernance && typeof view.costGovernance === 'object' && view.costGovernance.totals ? view.costGovernance : null;
+      const compactTokens = (n) => { const v = Number(n) || 0; return v >= 1e6 ? `${(v / 1e6).toFixed(2)}M` : v >= 1e3 ? `${(v / 1e3).toFixed(1)}K` : String(v); };
+      const budgetKindName = (kind) => ({ runTokens: '本轮 Token', taskTokens: '任务累计 Token', steps: '模型步骤', toolCalls: '工具调用', wallMs: '本轮时长', taskWallMs: '任务累计时长', identicalTools: '重复相同工具调用' }[kind] || kind || '预算');
 
       const renderInputReview = (review) => {
         const corrections = Array.isArray(review.corrections) ? review.corrections : [];
@@ -2622,6 +2687,8 @@ window.__ModuleLoader__.load({
         ),
         !compact && h('div', { className: 'cdv-card cdv-cost', 'data-testid': 'cost-card', 'data-folded': folds.cost === true ? 'true' : undefined, style: { display: folds.cost ? 'none' : undefined, padding: '8px 11px', fontSize: '12px', lineHeight: 1.65 } },
           budgetLabel(cost) && h('div', null, budgetLabel(cost)),
+          gov && h('div', { 'data-testid': 'cost-governance', title: gov.note || '本机观测 usage，不是供应商账单' },
+            `本机观测（非发票）｜今日 ${gov.totals.calls || 0} 次 · ${compactTokens(gov.totals.tokens)} tokens · 缓存读 ${((Number(gov.cacheReadShare) || 0) * 100).toFixed(1)}% · 未缓存+写出 ${((Number(gov.nonCachedShare) || 0) * 100).toFixed(1)}% · 辅助 ${compactTokens(gov.auxiliary?.spent)}/${compactTokens(gov.auxiliary?.limit)}（去重省 ${gov.auxiliary?.saved || 0} 次调用）`),
         ),
         !compact && h(
           'div',
@@ -2698,7 +2765,7 @@ window.__ModuleLoader__.load({
             onChange: (e) => setDraft(e.target.value),
             onKeyDown: (e) => { if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); submit(); } },
           }),
-          h('div', { className: 'cdv-hint' }, '不用先分类。是补充、改方向、否决还是新想法都直接说：对应的会补充给原 Agent 或叫停它；新想法会新建 Agent。原文始终保留。'),
+          h('div', { className: 'cdv-hint' }, '不用先分类。是补充、改方向、取消还是新想法都直接说：对应的会补充给原 Agent 或停止它；新想法会新建 Agent。原文始终保留。'),
           h(
             'div',
             { className: 'cdv-compose-foot' },
@@ -2759,7 +2826,12 @@ window.__ModuleLoader__.load({
               !compact && laneQueue.policy && h('div', { className: 'cdv-queue-guide', 'data-testid': 'lane-queue-policy' }, h('b', null, laneQueue.policy.title), h('span', null, laneQueue.policy.detail)),
               h('div', { className: 'cdv-lane-list', 'data-testid': 'lane-list' }, sortedLanes.map((lane) => {
                 const status = lane.status || 'ready';
-                const statusLabel = statuses[status] || status;
+                const cancellation = lane.cancellation && typeof lane.cancellation === 'object' ? lane.cancellation : null;
+                const cancelState = status === 'cancelled' ? 'confirmed' : status === 'cancelling' ? (cancellation?.state === 'failed' ? 'failed' : 'pending') : '';
+                const cancelOwnerName = cancellation?.ownerName || lane.ownerName || '';
+                const cancelOwnerId = cancellation?.ownerSessionId || lane.ownerSessionId || '';
+                const cancelReasonText = lane.cancelReason || cancellation?.reason || '用户要求取消';
+                const statusLabel = cancelState === 'failed' ? '取消失败' : status === 'cancelled' ? (cancelOwnerName || cancelOwnerId ? '已取消 · 已停止' : '已取消') : statuses[status] || status;
                 const queueInfo = laneQueue.items?.[lane.id];
                 const isNext = lane.id === laneQueue.nextReadyId;
                 const working = typeof busy === 'string' && busy.startsWith('lane_');
@@ -2768,12 +2840,14 @@ window.__ModuleLoader__.load({
                 const updates = Array.isArray(lane.updates) ? lane.updates : [];
                 const assignmentHistory = Array.isArray(lane.assignmentHistory) ? lane.assignmentHistory : [];
                 const lastReuse = lane.lastReuse && typeof lane.lastReuse === 'object' ? lane.lastReuse : null;
+                const budgetStop = lane.budgetStop && typeof lane.budgetStop === 'object' ? lane.budgetStop : null;
+                const routeText = lane.route ? [lane.route.provider, lane.route.model, lane.route.reasoningEffort].filter(Boolean).join(' / ') : '继承宿主';
                 const live = lane.live && status === 'running' ? lane.live : null;
                 const livePhase = { starting: '正在启动', thinking: '正在思考', writing: '正在撰写进展', tool: '正在操作', 'tool-result': '正在整理结果', finishing: '正在收尾' }[live?.phase] || '正在处理';
                 const liveSeconds = live ? Math.max(0, Math.floor((live.elapsedMs || 0) / 1000)) : 0;
                 return h(
                   'article',
-                  { key: lane.id, className: 'cdv-lane', 'data-status': status, 'data-next': isNext ? 'true' : undefined, 'data-verified': lane.verificationStatus === 'accepted' ? 'true' : undefined, 'data-testid': `lane-${lane.id}` },
+                  { key: lane.id, className: 'cdv-lane', 'data-status': status, 'data-cancel-state': cancelState || undefined, 'data-next': isNext ? 'true' : undefined, 'data-verified': lane.verificationStatus === 'accepted' ? 'true' : undefined, 'data-testid': `lane-${lane.id}` },
                   h(
                     'div',
                     { className: 'cdv-lane-head' },
@@ -2795,6 +2869,26 @@ window.__ModuleLoader__.load({
                     live.tool && h('span', { className: 'cdv-live-tool' }, live.tool),
                     h('span', { className: 'cdv-live-elapsed' }, liveSeconds < 60 ? `${liveSeconds}s` : `${Math.floor(liveSeconds / 60)}m ${liveSeconds % 60}s`),
                     live.text && h('span', { className: 'cdv-live-text' }, live.text),
+                  ),
+                  cancelState && h('div', {
+                    className: 'cdv-cancel-state', 'data-testid': `lane-cancel-${lane.id}`, 'data-cancel-state': cancelState,
+                    role: cancelState === 'failed' ? 'alert' : 'status',
+                  },
+                    h('b', null, cancelState === 'confirmed'
+                      ? `已取消 · ${cancelOwnerName || cancelOwnerId ? '已停止' : '无需停止员工'}`
+                      : cancelState === 'failed' ? '取消失败 · 尚未确认停止' : '正在取消 · 等待宿主确认停止'),
+                    h('span', { className: 'cdv-cancel-reason', 'data-testid': `lane-cancel-reason-${lane.id}` }, `取消原因：${cancelReasonText}`),
+                    cancelState === 'confirmed' && h('span', { className: 'cdv-cancel-owner', 'data-testid': `lane-cancel-owner-${lane.id}` },
+                      cancelOwnerName || cancelOwnerId
+                        ? `已停止员工：${cancelOwnerName || '执行者'}${cancelOwnerId ? `（${cancelOwnerId}）` : ''}`
+                        : '该任务没有已启动的员工，没有执行者需要停止。'),
+                    cancelState === 'confirmed' && cancellation?.confirmedAt && h('span', { className: 'cdv-hint' },
+                      `宿主已确认停止 · ${cancellation.confirmedBy === 'host_idle' ? '员工已回到空闲' : cancellation.confirmedBy || '已结算'} · ${fullTime(cancellation.confirmedAt)}`),
+                    cancelState === 'failed' && h('span', { className: 'cdv-cancel-owner' }, `宿主未确认停止：${cancellation?.error || '原因未知'}。任务仍在取消中，没有标为已取消。`),
+                    cancelState === 'pending' && h('span', { className: 'cdv-cancel-owner' },
+                      cancelOwnerName || cancelOwnerId
+                        ? `已向员工 ${cancelOwnerName || '执行者'}${cancelOwnerId ? `（${cancelOwnerId}）` : ''} 发出停止请求；宿主确认前不会把任务算作已停止。`
+                        : '正在等待宿主确认停止；此处不会显示为任务完成。'),
                   ),
                   lane.acceptance && h('div', { className: 'cdv-hint' }, `验收条件：${lane.acceptance}`),
                   renderAcceptance(lane),
@@ -2823,13 +2917,16 @@ window.__ModuleLoader__.load({
                     lane.updatedAt && h('span', { title: fullTime(lane.updatedAt) }, `更新于 ${fmtTime(lane.updatedAt)}`),
                   ),
                   lane.parkNote && h('div', { className: 'cdv-lane-note' }, `挂起说明：${lane.parkNote}`),
-                  lane.cancelReason && h('div', { className: 'cdv-lane-note' }, `否决原因：${lane.cancelReason}`),
+                  budgetStop && status === 'parked' && h('div', { className: 'cdv-banner cdv-banner-bad', role: 'alert', 'data-testid': `lane-budget-stop-${lane.id}` },
+                    h('span', { className: 'cdv-grow' }, `费用保护已熔断（不是成功，也没有自动重试）：${budgetKindName(budgetStop.kind)}已用 ${budgetStop.used} / 上限 ${budgetStop.limit} · 第 ${budgetStop.runCount || lane.runCount || '?'} 轮。再次开始需显式追加预算；不会重置已用量或自动降低模型/思考强度。`)),
+                  !compact && h('div', { className: 'cdv-hint', 'data-testid': `lane-governance-${lane.id}` }, `职责：${lane.role || (lane.kind === 'integration' ? 'integrator' : 'generalist')} · 显式路由：${routeText} · 上下文：${lane.contextMode === 'fresh' ? '新上下文（按切片交接）' : lane.contextMode === 'warm' ? '延续原上下文' : '自动决定'}`),
+                  lane.cancelReason && !cancelState && h('div', { className: 'cdv-lane-note' }, `取消记录：${lane.cancelReason}`),
                   lane.lastError && h('div', { className: 'cdv-banner cdv-banner-bad', role: 'alert' }, h(Icon, { name: 'alert', size: 13 }), h('span', { className: 'cdv-grow' }, lane.lastError)),
                   lane.lastOutput && h(
                     'div',
                     { className: 'cdv-lane-result' },
-                    h('div', { className: 'cdv-section-title' }, status === 'done' ? (lane.verificationStatus === 'accepted' ? '已验收结果' : '自报结果（待主会话验收）') : '最近输出'),
-                    h('div', { className: 'cdv-lane-output', tabIndex: 0, 'aria-label': `${lane.id} ${status === 'done' ? '结果' : '最近输出'}` }, lane.lastOutput),
+                    h('div', { className: 'cdv-section-title' }, status === 'cancelled' ? '取消前的输出记录（不是完成结果）' : status === 'done' ? (lane.verificationStatus === 'accepted' ? '已验收结果' : '自报结果（待主会话验收）') : '最近输出'),
+                    h('div', { className: 'cdv-lane-output', tabIndex: 0, 'aria-label': `${lane.id} ${status === 'cancelled' ? '取消前输出记录，不是完成结果' : status === 'done' ? '结果' : '最近输出'}` }, lane.lastOutput),
                     h('button', { type: 'button', className: 'cdv-actionbtn cdv-translate-btn', 'data-testid': `translate-${lane.id}`, disabled: translatingId === lane.id, onClick: () => translateLane(lane) }, translatingId === lane.id ? '正在翻译…' : translations[lane.id] ? '隐藏翻译' : '翻译成中文（机器翻译）'),
                     translations[lane.id] && h('div', { className: 'cdv-translation', 'data-testid': `translation-${lane.id}` },
                       h('div', { className: 'cdv-translation-note' }, '机器翻译 · 可能不准确，仅供参考；原文完整保留在上方。'),
@@ -2861,15 +2958,23 @@ window.__ModuleLoader__.load({
                     'div',
                     { className: 'cdv-lane-actions' },
                     status === 'running' && h('button', { type: 'button', className: 'cdv-actionbtn', disabled: working, 'data-testid': `pause-${lane.id}`, onClick: () => actOnLane('lane_pause', lane, `lane_pause:${lane.id}`, `${lane.id} 已暂停。这个 Agent 的当前轮已取消，其他任务继续运行；需要时点「继续」从原上下文恢复。`) }, laneBusy('lane_pause') ? '正在暂停…' : '暂停'),
-                    status === 'parked' && lane.parkReason !== 'dependency' && h('button', { type: 'button', className: 'cdv-actionbtn', disabled: working, 'data-testid': `resume-${lane.id}`, onClick: () => actOnLane('lane_resume', lane, `lane_resume:${lane.id}`, `${lane.id} 已继续，正在唤醒原来的 Agent。`) }, laneBusy('lane_resume') ? '正在恢复…' : '继续'),
+                    status === 'parked' && lane.parkReason !== 'dependency' && budgetStop && h('button', { type: 'button', className: 'cdv-actionbtn', disabled: working, 'data-testid': `budget-resume-${lane.id}`, onClick: () => actOnLane('lane_budget', lane, `lane_budget:${lane.id}`, `${lane.id} 已显式追加预算并入队；沿用已观测用量，不是自动重试，也不代表任务成功。`) }, laneBusy('lane_budget') ? '正在追加预算…' : '追加预算并继续'),
+                    status === 'parked' && lane.parkReason !== 'dependency' && !budgetStop && h('button', { type: 'button', className: 'cdv-actionbtn', disabled: working, 'data-testid': `resume-${lane.id}`, onClick: () => actOnLane('lane_resume', lane, `lane_resume:${lane.id}`, `${lane.id} 已继续，正在唤醒原来的 Agent。`) }, laneBusy('lane_resume') ? '正在恢复…' : '继续'),
                     status === 'failed' && h('button', { type: 'button', className: 'cdv-actionbtn', disabled: working, 'data-testid': `resume-${lane.id}`, onClick: () => actOnLane('lane_resume', lane, `lane_resume:${lane.id}`, `${lane.id} 正在重试，原来的 Agent 会被唤醒。`) }, laneBusy('lane_resume') ? '正在重试…' : '重试'),
-                    ['running', 'ready', 'parked'].includes(status) && stopId !== lane.id && h('button', { type: 'button', className: 'cdv-actionbtn', disabled: working, 'data-danger': 'true', 'data-testid': `veto-${lane.id}`, onClick: () => setStopId(lane.id) }, '叫停'),
-                    stopId === lane.id && h(
+                    status === 'cancelling' && cancelState === 'pending' && h('span', { className: 'cdv-hint', 'data-testid': `cancelling-${lane.id}`, role: 'status' }, '正在取消：已请求宿主停止员工，尚未收到停止确认。'),
+                    status === 'cancelling' && cancelState === 'failed' && h('button', { type: 'button', className: 'cdv-actionbtn', disabled: working, 'data-danger': 'true', 'data-testid': `retry-cancel-${lane.id}`, onClick: () => actOnLane('lane_cancel', lane, `lane_cancel:${lane.id}`, '', { reason: lane.cancelReason || cancellation?.reason || '' }) }, laneBusy('lane_cancel') ? '正在重试取消…' : '重试取消'),
+                    ['running', 'ready', 'parked'].includes(status) && stopId !== lane.id && h('button', { type: 'button', className: 'cdv-actionbtn', disabled: working, 'data-danger': 'true', 'data-testid': `cancel-${lane.id}`, onClick: () => { setStopId(lane.id); setCancelReason(''); } }, '取消任务'),
+                    stopId === lane.id && ['running', 'ready', 'parked'].includes(status) && h(
                       React.Fragment,
                       null,
-                      h('span', { className: 'cdv-hint' }, `叫停会中断 ${lane.id} 的 Agent 并把任务标为已否决，其他任务不受影响。`),
-                      h('button', { type: 'button', className: 'cdv-btn cdv-btn-danger-soft', disabled: working, 'data-testid': `confirm-veto-${lane.id}`, onClick: () => actOnLane('lane_veto', lane, `lane_veto:${lane.id}`, `已叫停 ${lane.id}，正在中断它的 Agent；其他任务继续。`) }, laneBusy('lane_veto') ? '正在叫停…' : '确认叫停'),
-                      h('button', { type: 'button', className: 'cdv-linkbtn', onClick: () => setStopId('') }, '不叫停'),
+                      h('span', { className: 'cdv-hint' }, `取消会请求宿主实际停止 ${cancelOwnerName || '该任务的员工'}，并把任务标为已取消；不会算作完成，也不会影响其他任务或主会话。`),
+                      h('textarea', {
+                        className: 'cdv-cancel-input', 'data-testid': `cancel-reason-${lane.id}`, rows: 2, maxLength: 800,
+                        placeholder: '取消原因（可选，默认：用户要求取消）', 'aria-label': `取消 ${lane.id} 的原因`,
+                        value: cancelReason, disabled: working, onChange: (event) => setCancelReason(event.target.value),
+                      }),
+                      h('button', { type: 'button', className: 'cdv-btn cdv-btn-danger-soft', disabled: working, 'data-testid': `confirm-cancel-${lane.id}`, onClick: () => actOnLane('lane_cancel', lane, `lane_cancel:${lane.id}`, '', { reason: cancelReason.trim() }) }, laneBusy('lane_cancel') ? '正在请求取消…' : '确认取消任务'),
+                      h('button', { type: 'button', className: 'cdv-linkbtn', disabled: working, onClick: () => { setStopId(''); setCancelReason(''); } }, '不取消'),
                     ),
                   ),
                 );

@@ -21,7 +21,7 @@ import { archiveResponse, makeUpdateArchive } from '../test/update-fixture.mjs';
 const here = dirname(fileURLToPath(import.meta.url));
 const project = dirname(here);
 const pkg = JSON.parse(readFileSync(join(project, 'package.json'), 'utf8'));
-const SMOKE_LATEST = '0.34.4'; // 模拟的远端新版必须严格新于本地 package.version
+const SMOKE_LATEST = '0.35.1'; // 模拟的远端新版必须严格新于本地 package.version
 const SMOKE_CURRENT = pkg.version;
 const edge = process.env.EDGE_PATH || 'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe';
 const reactDir = process.env.DSH_REACT_LIB || 'D:/DeepSeek Harness/resources/app/dsh/node_modules/@deepseek-ai/dsh-client-ui-react/lib';
@@ -86,7 +86,11 @@ const subagentRuntime = {
     };
     subagentEvents.push({ type: 'start', id: childId, label: entry.label });
     subagentRuntime.activations.set(childId, entry);
-    sessions.set(childId, { id: childId, session: { header: { cwd: options.parent.session.header.cwd, agentPreset: 'orch-executor', title: entry.label } } });
+    // DSH's session registry exposes the live agent's status (`running` or
+    // `idle`); interrupt/end changes that status. Keep the double faithful so
+    // the real cancellation code can verify settlement instead of guessing.
+    entry.agent = { id: childId, status: 'running', session: { header: { cwd: options.parent.session.header.cwd, agentPreset: 'orch-executor', title: entry.label } } };
+    sessions.set(childId, entry.agent);
     return { childId, name: entry.name };
   },
   activations: new Map(),
@@ -95,6 +99,7 @@ const subagentRuntime = {
     if (!entry) throw new Error(`unknown child ${targetId}`);
     options?.signal?.throwIfAborted();
     entry.status = 'running';
+    entry.agent.status = 'running';
     entry.messages.push(content?.[0]?.text || '');
     subagentEvents.push({ type: 'message', id: targetId, parentId: root?.id, text: content?.[0]?.text || '' });
     return { accepted: true };
@@ -104,6 +109,7 @@ const subagentRuntime = {
     subagentEvents.push({ type: 'interrupt', id: targetId, kind: options?.kind });
     if (entry) {
       if (entry.status === 'running') entry.status = 'stopped';
+      entry.agent.status = 'idle';
       entry.interrupts = [...(entry.interrupts || []), options?.kind];
     }
     return true;
@@ -112,6 +118,7 @@ const subagentRuntime = {
     const entry = this.activations.get(targetId);
     if (!entry) throw new Error(`unknown child ${targetId}`);
     entry.status = 'done';
+    entry.agent.status = 'idle';
     entry.stopReason = stopReason;
     const info = { id: targetId, parentSessionId: entry.parentId, stopReason, lastAssistantMessage: [{ type: 'text', text }] };
     for (const listener of listeners.get('subagent/end') || []) listener(info);
@@ -1894,7 +1901,154 @@ try {
   assert.equal(await evaluate(`window.getComputedStyle(document.querySelector('[data-testid="lane-reuse-history-l-1"]')).display !== 'none'`), true, 'archived rounds are visible when expanded on the detailed desk');
   assert.equal(afterReuse.lanes.find((lane) => lane.id === 'l-1').lastOutput, '', 'no stale current-round output is shown after reuse');
 
-  console.log('UI smoke OK v0.34.3: the real React/Edge no-steer, direct send, plan recheck, reuse/archived rounds, task desk, cross-project and update regressions still pass.');
+  // v0.35.0: a live reused employee is cancelled from the real React task
+  // card. The request reaches the host runtime's interrupt primitive; the
+  // status block, spinner removal, idempotency, late-report safety, refresh
+  // durability and other-project view are all checked against real DOM/state.
+  const promptsBeforeCancel = prompts.length;
+  const cancelledReason = '安装包已损坏的问题已解决';
+  await waitFor('the active employee card offers a clear cancel action', () => evaluate(`!!document.querySelector('[data-testid="cancel-l-1"]') && !document.querySelector('[data-testid="lane-cancel-l-1"]')`));
+  await evaluate(`document.querySelector('[data-testid="cancel-l-1"]').click()`);
+  await waitFor('opening cancel asks for an optional reason without immediately stopping anything', () => evaluate(`!!document.querySelector('[data-testid="cancel-reason-l-1"]') && !!document.querySelector('[data-testid="confirm-cancel-l-1"]')`));
+  await evaluate(`(() => {
+    const el = document.querySelector('[data-testid="cancel-reason-l-1"]');
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(el, ${JSON.stringify(cancelledReason)});
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+  })()`);
+  await waitFor('the typed cancellation reason is held in the controlled field', () => evaluate(`document.querySelector('[data-testid="cancel-reason-l-1"]')?.value === ${JSON.stringify(cancelledReason)}`));
+  await evaluate(`document.querySelector('[data-testid="confirm-cancel-l-1"]').click()`);
+  await waitFor('cancel reaches the host primitive and the real card becomes cancelled', async () => {
+    const s = await apiState();
+    const lane = s.lanes.find((item) => item.id === 'l-1');
+    return lane?.status === 'cancelled' && lane.cancellation?.state === 'confirmed' && lane.cancelReason === cancelledReason
+      && await evaluate(`(() => { const card = document.querySelector('[data-testid="lane-l-1"]'); return card?.dataset.status === 'cancelled' && card.dataset.cancelState === 'confirmed' && card.querySelector('[data-testid="lane-cancel-l-1"]')?.dataset.cancelState === 'confirmed'; })()`);
+  });
+  const cancelledView = JSON.parse(await evaluate(`JSON.stringify((() => {
+    const card = document.querySelector('[data-testid="lane-l-1"]');
+    const state = card.querySelector('[data-testid="lane-cancel-l-1"]');
+    const people = [card, ...card.querySelectorAll('*')];
+    return {
+      status: card.dataset.status, cancelState: card.dataset.cancelState,
+      chip: card.querySelector('.cdv-lane-status')?.textContent,
+      stateHeading: state?.querySelector('b')?.textContent,
+      stateText: state?.textContent, reason: card.querySelector('[data-testid="lane-cancel-reason-l-1"]')?.textContent,
+      owner: card.querySelector('[data-testid="lane-cancel-owner-l-1"]')?.textContent,
+      hasLive: !!card.querySelector('.cdv-live, .cdv-live-dot, [data-testid^="lane-live-"]'),
+      animated: people.filter((el) => getComputedStyle(el).animationName !== 'none').map((el) => el.className || el.tagName),
+      transformed: people.filter((el) => getComputedStyle(el).transform !== 'none').map((el) => el.className || el.tagName),
+      controls: [...card.querySelectorAll('button')].map((el) => el.dataset.testid).filter(Boolean),
+      text: card.textContent,
+    };
+  })())`));
+  assert.equal(cancelledView.status, 'cancelled');
+  assert.equal(cancelledView.cancelState, 'confirmed');
+  assert.equal(cancelledView.chip, '已取消 · 已停止');
+  assert.equal(cancelledView.stateHeading, '已取消 · 已停止');
+  assert.match(cancelledView.stateText, /已取消 · 已停止/);
+  assert.equal(cancelledView.reason, `取消原因：${cancelledReason}`);
+  assert.ok(cancelledView.owner.includes('已停止员工：') && cancelledView.owner.includes(originalRound.ownerName) && cancelledView.owner.includes(originalRound.ownerSessionId), 'the confirmed card names the stopped worker');
+  assert.equal(cancelledView.hasLive, false, 'no running/live/spinner element remains after confirmed cancellation');
+  assert.deepEqual(cancelledView.animated, [], 'no descendant keeps a CSS animation after cancellation');
+  assert.deepEqual(cancelledView.transformed, [], 'no descendant keeps a spinning transform after cancellation');
+  for (const absent of ['cancel-l-1', 'confirm-cancel-l-1', 'retry-cancel-l-1', 'pause-l-1', 'resume-l-1', 'veto-l-1']) assert.equal(cancelledView.controls.includes(absent), false, `terminal cancelled card has no ${absent} action`);
+  assert.ok(!cancelledView.text.includes('推进中') && !cancelledView.text.includes('已完成 · 已验收'), 'terminal card is not shown as running or completed');
+  assert.equal(await evaluate(`document.body.innerText.includes('已取消并停止') && document.body.innerText.includes('任务不会算完成')`), true, 'the user sees a final cancellation result, not merely a queued intent');
+  const afterUiCancel = await apiState();
+  const cancelledLane = afterUiCancel.lanes.find((item) => item.id === 'l-1');
+  assert.equal(cancelledLane.status, 'cancelled');
+  assert.equal(cancelledLane.resultStatus, 'cancelled');
+  assert.equal(cancelledLane.lastOutput, '', 'no output is fabricated for the cancelled round');
+  assert.equal(cancelledLane.cancelReason, cancelledReason);
+  assert.equal(cancelledLane.cancellation.state, 'confirmed');
+  assert.equal(cancelledLane.cancellation.confirmedBy, 'host_idle');
+  assert.equal(cancelledLane.cancellation.ownerSessionId, originalRound.ownerSessionId);
+  assert.equal(cancelledLane.cancellation.ownerName, originalRound.ownerName);
+  const targetInterrupts = subagentEvents.filter((item) => item.type === 'interrupt' && item.id === originalRound.ownerSessionId);
+  assert.equal(targetInterrupts.length, 1, 'exactly one real host interrupt reached the selected worker');
+  assert.equal(targetInterrupts[0].kind, 'user');
+  assert.equal(subagentRuntime.activations.get(originalRound.ownerSessionId).status, 'stopped');
+  assert.equal(sessions.get(originalRound.ownerSessionId).status, 'idle');
+  assert.equal(sessions.get('sess-ui').status, undefined, 'the primary session was not interrupted or changed by cancellation');
+  assert.equal(prompts.length, promptsBeforeCancel, 'cancelling queued no message to the primary model');
+
+  // A repeated cancellation is an idempotent read: no second interrupt, no
+  // rewritten reason, no resurrection as completed.
+  const repeatCancel = await rpc('lane_cancel', { sessionId: 'sess-ui', id: 'l-1', reason: '重复点击不应覆盖首次原因' });
+  assert.deepEqual({ ok: repeatCancel.json.cancel.ok, queued: repeatCancel.json.cancel.queued, already: repeatCancel.json.cancel.already }, { ok: true, queued: false, already: true });
+  const repeatedLane = repeatCancel.json.state.lanes.find((item) => item.id === 'l-1');
+  assert.equal(repeatedLane.status, 'cancelled');
+  assert.equal(repeatedLane.cancelReason, cancelledReason);
+  assert.equal(subagentEvents.filter((item) => item.type === 'interrupt' && item.id === originalRound.ownerSessionId).length, 1, 'an idempotent repeat does not interrupt the employee again');
+
+  // A late host end event with a completed-looking message is ignored as a
+  // result. It can release scheduling capacity, but cannot revive the lane.
+  subagentRuntime.finish(originalRound.ownerSessionId, 'completed', '迟到结果：已经完成所有修改，请验收。');
+  await sleep(180);
+  const afterLate = await apiState();
+  const lateLane = afterLate.lanes.find((item) => item.id === 'l-1');
+  assert.equal(lateLane.status, 'cancelled', 'late completed report cannot revive a cancelled lane');
+  assert.equal(lateLane.resultStatus, 'cancelled');
+  assert.equal(lateLane.lastOutput, '', 'late text is not stored as this round output');
+  assert.equal(lateLane.verificationStatus, 'pending');
+  assert.equal(lateLane.cancellation.state, 'confirmed');
+  assert.equal(prompts.length, promptsBeforeCancel, 'confirmed cancellation prevents a late report from prompting the primary');
+  assert.equal(await evaluate(`(() => { const card = document.querySelector('[data-testid="lane-l-1"]'); return card?.dataset.status === 'cancelled' && !card.textContent.includes('迟到结果') && !card.textContent.includes('自报结果'); })()`), true, 'late report does not appear in the cancelled card');
+
+  // Real browser refresh: the terminal status, reason and stopped employee
+  // are rebuilt from persisted state, and no spinner has restarted.
+  await cdp('Page.reload', { ignoreCache: true });
+  await waitFor('client remounts after the cancellation refresh', () => evaluate(`window.__uiReady === true || !!window.__bootError`));
+  assert.equal(await evaluate(`window.__bootError || ''`), '', 'no boot errors after cancellation refresh');
+  await evaluate(`window.__ui.showTab('sess-ui')`);
+  if (!(await readCenter())) await evaluate(`document.querySelector('[data-testid="tab-flow"]')?.click()`);
+  await waitFor('cancelled card reloads from durable state with reason, owner and no running indicator', () => evaluate(`(() => {
+    const card = document.querySelector('[data-testid="lane-l-1"]');
+    const state = card?.querySelector('[data-testid="lane-cancel-l-1"]');
+    if (!card || card.dataset.status !== 'cancelled' || card.dataset.cancelState !== 'confirmed') return false;
+    return state?.querySelector('b')?.textContent === '已取消 · 已停止'
+      && card.textContent.includes(${JSON.stringify(cancelledReason)})
+      && card.textContent.includes(${JSON.stringify(originalRound.ownerName)})
+      && card.textContent.includes(${JSON.stringify(originalRound.ownerSessionId)})
+      && !card.querySelector('.cdv-live, .cdv-live-dot, [data-testid^="lane-live-"]')
+      && !card.querySelector('[data-testid^="cancel-"], [data-testid^="retry-cancel-"], [data-testid^="confirm-cancel-"]')
+      && [...card.querySelectorAll('*')].every((el) => getComputedStyle(el).animationName === 'none' && getComputedStyle(el).transform === 'none');
+  })()`));
+  assert.equal((await apiState()).lanes.find((item) => item.id === 'l-1').status, 'cancelled', 'durable state stays cancelled after refresh');
+
+  // Cross-project view: from another bound project, Alpha's row is terminal,
+  // names the stopped employee and explains why. It is not merely a grey chip.
+  const projectsAfterCancel = (await apiStateFor('sess-b')).projects || [];
+  const alphaProjection = projectsAfterCancel.find((item) => realpathSync.native(item.path) === realpathSync.native(dirA));
+  assert.ok(alphaProjection, `another workspace receives Alpha in its cross-project projection: ${projectsAfterCancel.map((item) => JSON.stringify({ key: item.key, path: item.path })).join(', ')}; expected ${JSON.stringify(realpathSync.native(dirA))}`);
+  const projectedLane = alphaProjection.lanes.find((item) => item.id === 'l-1');
+  assert.equal(projectedLane.status, 'cancelled');
+  assert.equal(projectedLane.cancelReason, cancelledReason);
+  assert.equal(projectedLane.cancellation.state, 'confirmed');
+  assert.equal(projectedLane.cancellation.ownerName, originalRound.ownerName);
+  assert.equal(projectedLane.cancellation.ownerSessionId, originalRound.ownerSessionId);
+  assert.ok(alphaProjection.counts.cancelled >= 1);
+  await evaluate(`window.__ui.showTab('sess-b')`);
+  if (!(await readCenter())) await evaluate(`document.querySelector('[data-testid="tab-flow"]')?.click()`);
+  await waitFor('the cross-project center is mounted while another bound session is viewed', async () => (await readCenter()) !== null);
+  if (!(await readCenter()).open) await evaluate(`document.querySelector('[data-testid="projects-center-title"]').click()`);
+  await waitFor('cross-project center opens with Alpha listed as another, folded project', async () => (await readCenter())?.open === true && await evaluate(`(() => { const row = ${projectCard('Alpha')}; return !!row?.querySelector('.cdv-project-summary') && row.open === false; })()`));
+  await evaluate(`(() => { const row = ${projectCard('Alpha')}; if (row && !row.open) row.querySelector('.cdv-project-summary').click(); })()`);
+  const crossProjectCancel = await waitFor('Alpha project row shows the persisted cancellation, reason and stopped employee', async () => await evaluate(`(() => {
+    const row = ${projectCard('Alpha')};
+    const task = row?.querySelector('.cdv-project-task[data-status="cancelled"]');
+    const cancel = task?.querySelector('.cdv-project-task-cancel');
+    if (!row?.open || !task || task.dataset.cancelState !== 'confirmed' || !cancel) return null;
+    const text = task.textContent;
+    if (!text.includes('已取消 · 已停止') || !text.includes(${JSON.stringify(cancelledReason)}) || !text.includes(${JSON.stringify(originalRound.ownerName)}) || !text.includes(${JSON.stringify(originalRound.ownerSessionId)}) || !text.includes('已停止：')) return null;
+    return { text, counts: row.querySelector('.cdv-project-status')?.textContent, cancelText: cancel.textContent, status: task.dataset.status };
+  })()`));
+  assert.match(crossProjectCancel.counts, /已取消/);
+  assert.match(crossProjectCancel.cancelText, /已停止：/);
+  assert.match(crossProjectCancel.cancelText, /原因：安装包已损坏的问题已解决/);
+  assert.equal(await evaluate(`window.__bootError || ''`), '', 'cross-project cancellation view has no boot error');
+  await evaluate(`window.__ui.showTab('sess-ui')`);
+
+  console.log('UI smoke OK v0.35.0: real React/Edge cancellation and no-steer, direct send, plan recheck, reuse/archived rounds, task desk, cross-project and update regressions pass.');
   console.log(`Final fixture v${st.version}: raw words=${(await apiState()).journal.rawCount}, design versions=${st.design.versions.length}, lanes=${st.lanes.length}, policy=${st.policy.mode}; ${prompts.length} prompts queued to main only.`);
 } catch (error) {
   console.error('UI smoke FAILED:', error.stack || error);

@@ -77,20 +77,20 @@ test('syncProjects discovers every registered workspace read-only and reflects l
     const rowC = first.find((p) => p.key === wsC.key);
     assert.equal(rowA.displayName, 'Alpha');
     assert.equal(rowA.path, f.dirs.alpha);
-    assert.deepEqual(rowA.counts, { total: 1, running: 1, done: 0, attention: 0 });
+    assert.deepEqual(rowA.counts, { total: 1, running: 1, done: 0, cancelled: 0, attention: 0 });
     assert.equal(rowB.displayName, '后端平台');
     assert.equal(rowB.name, '后端平台');
     assert.equal(rowB.displayName.includes(f.dirs.beta), false);
     assert.equal(rowB.path, f.dirs.beta);
     assert.equal(rowB.goal, '乙的交付目标');
     assert.equal(rowB.primarySessionId, 'sess-b');
-    assert.deepEqual(rowB.counts, { total: 2, running: 1, done: 1, attention: 0 });
+    assert.deepEqual(rowB.counts, { total: 2, running: 1, done: 1, cancelled: 0, attention: 0 });
     assert.deepEqual(rowB.lanes.map((l) => [l.id, l.status]), [[b1.id, 'running'], [b2.id, 'done']]);
     assert.equal(rowB.lanes[1].verificationStatus, 'accepted');
     assert.equal(rowB.artifacts[0].title, '乙的报告');
     assert.equal(rowC.displayName, 'gamma', 'path-like registry title falls back to basename');
     assert.equal(rowC.path, f.dirs.gamma);
-    assert.deepEqual(rowC.counts, { total: 0, running: 0, done: 0, attention: 0 });
+    assert.deepEqual(rowC.counts, { total: 0, running: 0, done: 0, cancelled: 0, attention: 0 });
     assert.deepEqual(rowC.lanes, []);
     assert.equal(continuity.readProjects().length, 3, 'the persisted directory now contains all discovered workspaces');
 
@@ -110,7 +110,7 @@ test('syncProjects discovers every registered workspace read-only and reflects l
     assert.equal(freshB.displayName, '后端平台新名');
     assert.equal(freshB.goal, '乙的新交付目标');
     assert.deepEqual(freshB.lanes.map((l) => l.id), [b1.id, b2.id, b3.id], 'expanded view gets every task, not only the last 12');
-    assert.deepEqual(freshB.counts, { total: 3, running: 1, done: 1, attention: 1 });
+    assert.deepEqual(freshB.counts, { total: 3, running: 1, done: 1, cancelled: 0, attention: 1 });
     assert.equal(freshB.lanes.find((l) => l.id === b2.id).verificationStatus, 'rejected');
 
     // The registry is the access boundary: an unregistered workspace vanishes
@@ -191,7 +191,7 @@ test('host state RPC automatically discovers other workspace tasks and returns u
     const projectB = projects.find((p) => p.key === wsB.key);
     assert.equal(projectB.displayName, 'Beta');
     assert.equal(projectB.path, f.dirs.beta);
-    assert.deepEqual(projectB.counts, { total: 1, running: 1, done: 0, attention: 0 });
+    assert.deepEqual(projectB.counts, { total: 1, running: 1, done: 0, cancelled: 0, attention: 0 });
     assert.equal(projectB.lanes[0].title, '乙后台自动读取的任务');
     assert.equal(projectB.primarySessionId, 'sess-b');
     assert.equal(readFileSync(bFile, 'utf8'), beforeB, 'state RPC reads B without modifying B');
@@ -203,7 +203,7 @@ test('host state RPC automatically discovers other workspace tasks and returns u
     assert.equal(second.status, 200);
     projects = second.json.state.projects;
     const freshB = projects.find((p) => p.key === wsB.key);
-    assert.deepEqual(freshB.counts, { total: 2, running: 0, done: 1, attention: 1 });
+    assert.deepEqual(freshB.counts, { total: 2, running: 0, done: 1, cancelled: 0, attention: 1 });
     assert.deepEqual(freshB.lanes.map((l) => l.id), [b1.id, b2.id]);
 
     // A newly registered workspace is picked up by the very next poll.

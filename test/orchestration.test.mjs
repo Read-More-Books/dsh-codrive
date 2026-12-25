@@ -38,7 +38,8 @@ function harness(options = {}) {
   const initiatorCleared = [];
   let seq = 0;
   let settlementSeq = 0;
-  const emit = (event, ...args) => listeners.get(event)?.(...args);
+  // The real host ctx.on is multi-subscriber; live activity and cost observation coexist.
+  const emit = (event, ...args) => { for (const fn of listeners.get(event) || []) fn(...args); };
   if (options.liveInbox || options.humanInbox) {
     for (const id of ['sess-a', 'sess-b']) {
       const root = sessions.get(id);
@@ -99,7 +100,7 @@ function harness(options = {}) {
     }
   }
   const subagents = {
-    getProvider(kind) { return kind === 'spawn' ? { kind: 'spawn', local: true } : undefined; },
+    getProvider(kind) { return kind === 'spawn' ? { kind: 'spawn', local: true, ...(options.agentOptionsSupported === false ? {} : { capabilities: { agentOptions: true } }) } : undefined; },
     capacityOf(root) {
       if (capacityLimit === null) return undefined;
       return { running: activeByRoot.get(root.id) || 0, limit: capacityLimit };
@@ -119,8 +120,10 @@ function harness(options = {}) {
       }
       const childId = `child-${++seq}`;
       sessions.set(childId, { id: childId, parentId: req.parent.id, session: { header: { cwd: req.parent.session.header.cwd, title: req.label, agentPreset: 'subagent' } } });
+      if (options.nativeStatus) sessions.get(childId).status = 'running';
       activations.push({ childId, name: req.name, label: req.label, parentId: req.parent.id, text: req.prompt[0].text });
       activations.at(-1).delivery = req.delivery;
+      if (req.agentOptions !== undefined) activations.at(-1).agentOptions = req.agentOptions;
       return { childId, name: req.name };
     },
     async sendMessage(sender, targetId, content, opts) {
@@ -147,13 +150,14 @@ function harness(options = {}) {
       ...(options.sessionController || {}),
     },
     subagents,
+    ...(options.services || {}),
   };
   const ctx = {
     logger: { warn: (...args) => warnings.push(args.join(' ')) },
     tools: { register(def) { tools.set(def.name, def); return () => tools.delete(def.name); } },
     systemPrompt: { context(def) { prompts.push(def); return () => {}; } },
     webServer: { register(route) { routes.push(route); return () => {}; } },
-    on(event, cb) { listeners.set(event, cb); return () => listeners.delete(event); },
+    on(event, cb) { const set = listeners.get(event) || new Set(); set.add(cb); listeners.set(event, set); return () => { set.delete(cb); if (!set.size) listeners.delete(event); }; },
     effect(fn) { return fn(); },
     get(key) { return services[key]; },
   };
@@ -165,6 +169,7 @@ function harness(options = {}) {
   }
   apply(ctx, {
     stateDir: join(base, 'state'),
+    ...(options.protectPromptCache === false ? { protectPromptCache: false } : {}),
     ...(options.enableTranscript ? { transcriptFile: join(base, 'host-transcript.jsonl'), sessionsRoot: join(base, 'host-sessions') } : {}),
   });
   const route = routes[0];
@@ -183,6 +188,7 @@ function harness(options = {}) {
   // plugin resumed it with subagents.sendMessage; a first turn still settles once.
   const end = (childId, stopReason = 'completed', text = '', again = false) => {
     const child = sessions.get(childId);
+    if (child?.status === 'running') child.status = 'idle';
     const activation = activations.find((item) => item.childId === childId);
     const parent = child?.parentId ? sessions.get(child.parentId) : undefined;
     // Event-layer host model: dsh-subagent notifySettlement delivers the final
@@ -216,7 +222,7 @@ function harness(options = {}) {
       if (parentId) activeByRoot.set(parentId, Math.max(0, (activeByRoot.get(parentId) || 0) - 1));
     }
     const info = { id: childId, parentSessionId: child?.parentId, stopReason, lastAssistantMessage: text ? [{ type: 'text', text }] : [] };
-    listeners.get('subagent/end')?.(info);
+    for (const fn of listeners.get('subagent/end') || []) fn(info);
   };
   // Link each fake child to its activation parent without leaking runtime details into production.
   const start = subagents.startActivation.bind(subagents);
@@ -413,7 +419,7 @@ test('worker gets only its slice, cannot read global brief/spec or make decision
 });
 
 test('main-only update, design revision invalidation, restore-as-new-version and real veto', async () => {
-  const h = harness();
+  const h = harness({ nativeStatus: true });
   await h.post('state', { sessionId: 'sess-a' });
   await h.post('utterance', { sessionId: 'sess-a', text: '实现按钮改蓝' });
   const v1 = { title: '改色', goals: ['按钮改蓝'], requirements: [{ id: 'r-1', text: '按钮蓝', acceptance: '截图为蓝', kind: 'requirement', sources: ['u-1'] }] };
@@ -475,10 +481,15 @@ test('main-only update, design revision invalidation, restore-as-new-version and
   const docsLane = st.lanes.find((l) => l.title === '更新文档');
   assert.ok(docsLane, 'the new work lane is created independently of the main-session integration record');
   const vetoed = await h.tools.get('codrive_dispatch').execute({ utteranceId: 'u-3', action: 'veto', targetLaneId: docsLane.id }, h.execFor('sess-a'));
-  assert.match(vetoed, /已否决并取消/);
+  assert.match(vetoed, /已请求取消/);
   assert.ok(h.interrupts.some((x) => x.id === docsActivation.childId && x.opts.kind === 'user'));
   st = await h.stateOf();
-  assert.equal(st.lanes.find((l) => l.id === docsLane.id).status, 'cancelled');
+  assert.equal(st.lanes.find((l) => l.id === docsLane.id).status, 'cancelling', 'accepted interrupt is not yet proof the employee stopped');
+  assert.notEqual(st.lanes.find((l) => l.id === 'l-1').status, 'cancelled');
+  h.end(docsActivation.childId, 'cancelled', '');
+  await h.waitFor(async () => (await h.stateOf()).lanes.find((l) => l.id === docsLane.id).status === 'cancelled');
+  st = await h.stateOf();
+  assert.equal(st.lanes.find((l) => l.id === docsLane.id).cancellation.confirmedBy, 'subagent_end');
   assert.notEqual(st.lanes.find((l) => l.id === 'l-1').status, 'cancelled');
 });
 
@@ -1554,4 +1565,923 @@ test('v0.34.3 unavailable host: dispatch stays truthfully queued with a diagnost
   state = await h.stateOf();
   assert.equal(state.lanes.length, 1);
   assert.equal(h.activations.length, 1);
+});
+
+async function dualRepairLanes(h) {
+  h.sessions.get('sess-a').status = 'idle';
+  h.sessions.get('sess-a').inbox.nextTurn.length = 0;
+  await h.post('state', { sessionId: 'sess-a' });
+  await h.post('utterance', { sessionId: 'sess-a', text: '请修复安装包损坏的问题。' });
+  await saveDesign(h, { title: '修复安装包', goals: ['修复安装包'], requirements: [
+    { id: 'r-1', text: '诊断安装包损坏并修复', acceptance: '回归通过', kind: 'requirement', sources: ['u-1'] },
+  ] }, { parentVersion: null, changeKind: 'initial', sourceUtteranceIds: ['u-1'] });
+  const dispatch = h.tools.get('codrive_dispatch');
+  assert.match(await dispatch.execute({ utteranceId: 'u-1', action: 'create', title: '修复安装包损坏', brief: '诊断安装包已损坏的问题并修复', requirementIds: ['r-1'], acceptance: '回归通过' }, h.execFor('sess-a')), /已创建 l-1/);
+  await h.post('utterance', { sessionId: 'sess-a', text: '另外请调整设置页的按钮颜色。' });
+  await saveDesign(h, { title: '安装包与按钮', goals: ['修复安装包', '调整按钮颜色'], requirements: [
+    { id: 'r-1', text: '诊断安装包损坏并修复', acceptance: '回归通过', kind: 'requirement', sources: ['u-1'] },
+    { id: 'r-2', text: '调整设置页按钮颜色', acceptance: '界面检查通过', kind: 'requirement', sources: ['u-2'] },
+  ] }, { parentVersion: 'spec-v1', changeKind: 'amend', changeSummary: '新增独立按钮颜色任务', sourceUtteranceIds: ['u-2'] });
+  assert.match(await dispatch.execute({ utteranceId: 'u-2', action: 'create', title: '调整按钮颜色', brief: '调整设置页的按钮颜色', requirementIds: ['r-2'], acceptance: '界面检查通过' }, h.execFor('sess-a')), /已创建 l-2/);
+  await h.waitFor(() => h.activations.length === 2, 'both employees activated');
+  await h.waitFor(async () => (await h.stateOf()).lanes.every((lane) => lane.status === 'running'), 'both lanes running');
+  return h.stateOf();
+}
+
+async function nativeMatchingLanes(h, specs) {
+  h.sessions.get('sess-a').status = 'idle';
+  h.sessions.get('sess-a').inbox.nextTurn.length = 0;
+  await h.post('state', { sessionId: 'sess-a' });
+  const requirements = [];
+  for (const [index, spec] of specs.entries()) {
+    const number = index + 1;
+    assert.equal((await h.post('utterance', { sessionId: 'sess-a', text: spec.source })).status, 200);
+    requirements.push({ id: `r-${number}`, text: spec.source, kind: 'requirement', acceptance: '汇报证据', sources: [`u-${number}`] });
+    await saveDesign(h, { title: `任务对照 ${number}`, goals: specs.map((item) => item.title), requirements }, {
+      parentVersion: number === 1 ? null : `spec-v${index}`,
+      changeKind: number === 1 ? 'initial' : 'amend',
+      changeSummary: number === 1 ? '初始化任务' : `增加独立任务 ${spec.title}`,
+      sourceUtteranceIds: [`u-${number}`],
+    });
+    const receipt = await h.tools.get('codrive_dispatch').execute({
+      utteranceId: `u-${number}`, action: 'create', title: spec.title, brief: spec.brief,
+      requirementIds: [`r-${number}`], acceptance: '汇报证据',
+    }, h.execFor('sess-a'));
+    assert.match(receipt, new RegExp(`已创建 l-${number}`), `native fixture created ${spec.title}`);
+  }
+  await h.waitFor(() => h.activations.length === specs.length, 'all native fixture employees activated');
+  await h.waitFor(async () => (await h.stateOf()).lanes.every((lane) => lane.status === 'running'), 'all native fixture lanes running');
+}
+
+test('v0.35.0 rework native matching: a shared installer noun interrupts only the real repair employee, never docs or signing', async () => {
+  const h = harness({ nativeStatus: true, humanInbox: true });
+  await nativeMatchingLanes(h, [
+    { title: '制作安装包发布文档', brief: '整理安装指引，处理发布说明排版', source: '制作安装包发布文档并整理发布说明排版。' },
+    { title: '排查安装包签名校验失败', brief: '核对安装包的签名构建与校验结果', source: '排查安装包签名校验失败。' },
+    { title: '修复安装包损坏', brief: '诊断安装包损坏的问题并修复', source: '修复安装包损坏的问题。' },
+  ]);
+  const main = h.sessions.get('sess-a');
+  const message = nativeHumanMessage('m-rework-generic-match', '安装包问题已经解决了');
+  nativeReceive(h, message);
+  await h.waitFor(() => h.interrupts.length === 1, 'only the explicit repair title receives a host interrupt');
+  assert.deepEqual(h.interrupts[0], { id: 'child-3', opts: { kind: 'user' } });
+  assert.equal(main.inbox.nextTurn.at(-1), message);
+  assert.equal(main.inbox.nextStep.length, 0);
+  assert.deepEqual(h.cancels, []);
+  let state = await h.stateOf();
+  assert.deepEqual(state.lanes.map((lane) => lane.status), ['running', 'running', 'cancelling']);
+  assert.match(state.lanes[2].cancellation.reason, /安装包问题已经解决了/);
+  h.end('child-3', 'completed', '安装包已修复，回归通过（迟到结果）。');
+  await h.waitFor(async () => (await h.stateOf()).lanes[2].status === 'cancelled', 'real host end confirms the repair cancellation');
+  state = await h.stateOf();
+  assert.deepEqual(state.lanes.map((lane) => lane.status), ['running', 'running', 'cancelled']);
+  assert.equal(h.interrupts.length, 1, 'document prose and signing validation were never stopped');
+});
+
+test('v0.35.0 auto cancel: a real human “已解决” interrupts only the matching employee, waits for host confirmation, and stays cancelled after a late report', async () => {
+  const h = harness({ nativeStatus: true, humanInbox: true });
+  let state = await dualRepairLanes(h);
+  const main = h.sessions.get('sess-a');
+  const solved = nativeHumanMessage('m-resolved-60', '安装包已损坏的问题已解决了');
+  nativeReceive(h, solved);
+  await h.waitFor(() => h.interrupts.length === 1, 'host interrupt primitive invoked');
+  assert.deepEqual(h.interrupts[0], { id: 'child-1', opts: { kind: 'user' } });
+  assert.equal(main.inbox.nextTurn.at(-1), solved, 'the exact frozen human message remains on the host normal delivery path');
+  assert.equal(main.inbox.nextStep.length, 0, 'no primary message was moved into steering');
+  assert.deepEqual(h.cancels, [], 'the primary session was never cancelled');
+  state = await h.stateOf();
+  let repair = state.lanes.find((lane) => lane.id === 'l-1');
+  assert.equal(repair.status, 'cancelling');
+  assert.equal(repair.cancellation.state, 'pending');
+  assert.equal(repair.cancellation.confirmedAt, null, 'accepted interrupt is not yet displayed as confirmed cancellation');
+  assert.equal(repair.cancellation.source, 'human-intent-resolved');
+  assert.match(repair.cancellation.reason, /安装包已损坏的问题已解决/);
+  assert.equal(repair.cancellation.ownerSessionId, 'child-1');
+  assert.equal(repair.title, '修复安装包损坏');
+  assert.equal(state.lanes.find((lane) => lane.id === 'l-2').status, 'running', 'the unrelated employee keeps running');
+  // The completed report arrives late. It cannot complete the cancelled lane.
+  h.end('child-1', 'completed', '安装包修复完成，所有测试通过。');
+  await h.waitFor(async () => (await h.stateOf()).lanes.find((lane) => lane.id === 'l-1').status === 'cancelled', 'host end confirms cancellation');
+  state = await h.stateOf();
+  repair = state.lanes.find((lane) => lane.id === 'l-1');
+  assert.equal(repair.resultStatus, 'cancelled');
+  assert.equal(repair.cancellation.confirmedBy, 'subagent_end');
+  assert.equal(repair.cancellation.stopReason, 'completed', 'the host stop reason is retained even when it ended as completed');
+  assert.equal(repair.verificationStatus, 'pending', 'no completion verification was fabricated');
+  assert.match(state.events.find((e) => e.type === 'lane_cancelled').text, /已取消 l-1.*修复安装包损坏.*员工 .*child-1.*已停止/);
+  // Another late event cannot reopen the terminal record.
+  h.end('child-1', 'completed', '迟到结果再次上报', true);
+  const rpc = await h.post('lane_cancel', { sessionId: 'sess-a', id: 'l-1', reason: '重复取消' });
+  assert.equal(rpc.status, 200);
+  assert.equal(rpc.json.cancel.already, true);
+  assert.equal(rpc.json.cancel.queued, false);
+  assert.equal(rpc.json.state.lanes.find((lane) => lane.id === 'l-1').status, 'cancelled');
+  assert.equal(h.interrupts.length, 1, 'idempotent repeat never sends another interrupt');
+  assert.equal(state.utterances.find((u) => u.messageId === 'm-resolved-60').text, solved.content[0].text, 'the human words are retained verbatim');
+  assert.equal(h.activations.length, 2, 'cancellation does not spawn a replacement employee');
+});
+
+test('v0.35.0 manual cancel: host failure is visible and retryable, pending repeats are idempotent, and a real settlement confirms only once', async () => {
+  const h = harness({ nativeStatus: true, humanInbox: true });
+  await dualRepairLanes(h);
+  let attempts = 0;
+  h.subagents.interrupt = (id, opts) => {
+    h.interrupts.push({ id, opts });
+    attempts += 1;
+    if (attempts <= 2) throw new Error(`runtime busy-${attempts}`);
+    return true;
+  };
+  const cancel = (reason) => h.post('lane_cancel', { sessionId: 'sess-a', id: 'l-1', reason });
+  let rpc = await cancel('安装问题已处理，不需要继续修复');
+  assert.equal(rpc.status, 200);
+  assert.equal(rpc.json.cancel.ok, false);
+  assert.match(rpc.json.cancel.error, /宿主拒绝停止员工：runtime busy-1/);
+  let lane = rpc.json.state.lanes.find((item) => item.id === 'l-1');
+  assert.equal(lane.status, 'cancelling', 'a rejected stop is never reported as cancelled');
+  assert.equal(lane.cancellation.state, 'failed');
+  assert.match(lane.cancellation.error, /runtime busy-1/);
+  assert.match(lane.lastError, /取消失败：宿主拒绝停止员工/);
+  assert.equal(rpc.json.state.lanes.find((item) => item.id === 'l-2').status, 'running');
+  // A failed retry remains failed and records the new attempt.
+  rpc = await cancel('重试取消');
+  assert.equal(rpc.json.cancel.ok, false);
+  assert.match(rpc.json.cancel.error, /runtime busy-2/);
+  assert.equal(rpc.json.state.lanes.find((item) => item.id === 'l-1').cancellation.attempts, 2);
+  // Next retry reaches the host; queued is not yet confirmed.
+  rpc = await cancel('再次重试取消');
+  assert.equal(rpc.json.cancel.ok, true);
+  assert.equal(rpc.json.cancel.queued, true);
+  lane = rpc.json.state.lanes.find((item) => item.id === 'l-1');
+  assert.equal(lane.status, 'cancelling');
+  assert.equal(lane.cancellation.state, 'pending');
+  assert.equal(lane.cancellation.attempts, 3);
+  assert.equal(attempts, 3);
+  // Clicking again while pending is an idempotent read, not another interrupt.
+  rpc = await cancel('重复点击取消');
+  assert.equal(rpc.json.cancel.ok, true);
+  assert.equal(rpc.json.cancel.queued, true);
+  assert.equal(rpc.json.cancel.already, true);
+  assert.equal(rpc.json.state.lanes.find((item) => item.id === 'l-1').cancellation.attempts, 3);
+  assert.equal(attempts, 3);
+  h.end('child-1', 'cancelled', '');
+  await h.waitFor(async () => (await h.stateOf()).lanes.find((item) => item.id === 'l-1').status === 'cancelled');
+  rpc = await cancel('终态后重复取消');
+  lane = rpc.json.state.lanes.find((item) => item.id === 'l-1');
+  assert.equal(lane.status, 'cancelled');
+  assert.equal(lane.cancellation.confirmedBy, 'subagent_end');
+  assert.equal(lane.cancellation.error, '');
+  assert.equal(lane.lastError, '');
+  assert.equal(rpc.json.cancel.already, true);
+  assert.equal(attempts, 3);
+  assert.equal(rpc.json.state.lanes.find((item) => item.id === 'l-2').status, 'running', 'unrelated employee was never interrupted');
+  assert.equal(h.sessions.get('sess-a').status, 'running', 'a real terminal report still wakes the idle primary for PM review; the primary itself was not cancelled');
+  assert.match(h.sessions.get('sess-a').inbox.nextTurn.at(-1).content[0].text, /Agent .* sent a message/);
+  assert.deepEqual(h.cancels, []);
+});
+
+test('v0.35.0 intent safety: ambiguous, unrelated and primary-target phrases never interrupt an employee or cancel the main session', async () => {
+  const h = harness({ nativeStatus: true, humanInbox: true });
+  await dualRepairLanes(h);
+  const main = h.sessions.get('sess-a');
+  for (const text of ['这个不用做了', '停止所有任务', '停止主会话', '打印机驱动的问题已解决']) nativeReceive(h, nativeHumanMessage(`m-safe-${text}`, text));
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  const state = await h.stateOf();
+  assert.deepEqual(state.lanes.map((lane) => lane.status), ['running', 'running']);
+  assert.deepEqual(h.interrupts, [], 'no guessed target and no primary interrupt');
+  assert.deepEqual(h.cancels, [], 'never auto-cancel the main session');
+  assert.equal(main.inbox.nextStep.length, 0);
+  const remainingHumans = main.inbox.nextTurn.filter((message) => message.source?.kind === 'user');
+  assert.equal(remainingHumans.length, 4, 'all four human messages remain on their original normal-delivery path');
+  assert.deepEqual(remainingHumans.map((m) => m.content[0].text), ['这个不用做了', '停止所有任务', '停止主会话', '打印机驱动的问题已解决']);
+  const notices = state.events.filter((event) => String(event.type).startsWith('cancel_intent_'));
+  assert.ok(notices.length >= 4, 'recognized but unsafe/unmatched endings remain visible as audit events');
+  assert.ok(notices.some((event) => event.type === 'cancel_intent_ambiguous' && /有 2 个活跃任务/.test(event.text)));
+  assert.ok(notices.some((event) => event.type === 'cancel_intent_blocked' && /不能停止或取消主会话/.test(event.text)));
+  assert.ok(notices.some((event) => event.type === 'cancel_intent_no_match' && /未取消任何员工.*没有活跃员工.*匹配/.test(event.text)));
+  assert.equal(h.activations.length, 2);
+});
+
+test('v0.35.0 rework auto entry: native human messages with inability, hypotheticals, keep-going or relay never interrupt', async () => {
+  const h = harness({ nativeStatus: true, humanInbox: true });
+  await dualRepairLanes(h);
+  const main = h.sessions.get('sess-a');
+  const unsafe = [
+    '安装包已损坏的问题无法解决',
+    '安装包损坏的问题不能解决',
+    '问题还不能算解决',
+    '安装包问题难以彻底修复',
+    '安装包问题解决不了',
+    '安装包问题还不能算已经解决',
+    '如果安装包损坏的问题已经解决了，请停止安装包任务',
+    '要是安装包损坏的问题已修复，请取消安装包任务',
+    '安装包已损坏的问题已解决，请继续验证',
+    '安装包已修复，但请先别停止任务',
+    '暂时不要停，安装包已损坏的问题已经解决',
+    '登录问题已修复，请保留员工继续观察',
+    '员工说安装包损坏的问题已经解决了',
+    '经理反馈安装包问题已修复',
+    '客服：问题已经解决了',
+    '刚才提到的问题无法解决',
+    '安装包损坏的问题已解决，但是还没有完全解决',
+    '安装包损坏的问题已解决，但还是有问题',
+    '安装包已解决，但还没验证',
+    '安装包损坏的问题已解决，但不确定是否彻底',
+    '安装包问题已解决，但不知道是否完全修好',
+    '安装包问题已解决，未确认是否稳定',
+    '安装包问题已解决，尚未确认是否已稳定',
+    '我猜安装包损坏的问题已经解决了',
+    '我觉得安装包问题已解决',
+    '日志显示问题已经解决了',
+    '据说安装包问题已解决',
+  ];
+  const original = [];
+  for (const [index, text] of unsafe.entries()) {
+    const message = nativeHumanMessage(`m-rework-safe-${index}`, text);
+    original.push(message);
+    nativeReceive(h, message);
+  }
+  await new Promise((resolve) => setTimeout(resolve, 40));
+  let state = await h.stateOf();
+  assert.deepEqual(state.lanes.map((lane) => lane.status), ['running', 'running'], 'none of the unsafe shapes stops either employee');
+  assert.deepEqual(h.interrupts, [], 'the real message entry never sends a host interrupt for ambiguous/guarded wording');
+  assert.deepEqual(h.cancels, [], 'the primary is never auto-cancelled');
+  assert.equal(state.lanes.every((lane) => lane.status === 'running' && !lane.cancellation), true, 'no cancel request was recorded on either running lane');
+  const remaining = main.inbox.nextTurn.filter((item) => item.source?.kind === 'user');
+  assert.equal(remaining.length, unsafe.length, 'all human words remain on the untouched native delivery path');
+  assert.deepEqual(remaining.map((item) => item.id), original.map((item) => item.id));
+  assert.deepEqual(remaining.map((item) => item.content[0].text), unsafe);
+  assert.ok(state.events.some((event) => event.type === 'cancel_intent_uncertain' && /未取消任何员工.*安装包已损坏的问题已解决/.test(event.text)));
+  // A positive time-deictic reference through the same native inbox entry still
+  // identifies the one matching installer employee.
+  const positive = nativeHumanMessage('m-rework-deictic', '刚才说的安装包问题已解决');
+  nativeReceive(h, positive);
+  await h.waitFor(() => h.interrupts.length === 1, 'deictic positive invokes the real host interrupt');
+  assert.deepEqual(h.interrupts[0], { id: 'child-1', opts: { kind: 'user' } });
+  assert.equal(main.inbox.nextTurn.at(-1), positive);
+  assert.equal(main.inbox.nextStep.length, 0);
+  assert.deepEqual(h.cancels, []);
+  state = await h.stateOf();
+  assert.equal(state.lanes.find((lane) => lane.id === 'l-1').status, 'cancelling');
+  assert.equal(state.lanes.find((lane) => lane.id === 'l-2').status, 'running');
+});
+
+test('v0.35.0 rework race: cancelling a ready lane while startActivation is pending captures the late child, really interrupts it, and never confirms before the host settles', async () => {
+  const h = harness({ nativeStatus: true, humanInbox: true });
+  const main = h.sessions.get('sess-a');
+  main.status = 'idle';
+  main.inbox.nextTurn.length = 0;
+  await h.post('state', { sessionId: 'sess-a' });
+  await h.post('utterance', { sessionId: 'sess-a', text: '请修复安装包损坏的问题。' });
+  await saveDesign(h, { title: '修复安装包', goals: ['修复安装包'], requirements: [
+    { id: 'r-1', text: '诊断安装包损坏并修复', acceptance: '回归通过', kind: 'requirement', sources: ['u-1'] },
+  ] }, { parentVersion: null, changeKind: 'initial', sourceUtteranceIds: ['u-1'] });
+  let releaseStart;
+  let enteredStart;
+  const startGate = new Promise((resolve) => { releaseStart = resolve; });
+  const startEntered = new Promise((resolve) => { enteredStart = resolve; });
+  const originalStart = h.subagents.startActivation;
+  h.subagents.startActivation = async (req) => {
+    enteredStart(req);
+    await startGate;
+    return originalStart(req);
+  };
+  const dispatch = h.tools.get('codrive_dispatch');
+  const receipt = await dispatch.execute({ utteranceId: 'u-1', action: 'create', title: '修复安装包损坏', brief: '诊断安装包损坏并修复', requirementIds: ['r-1'], acceptance: '回归通过' }, h.execFor('sess-a'));
+  assert.match(receipt, /已创建 l-1/);
+  await startEntered;
+  let state = await h.stateOf();
+  assert.equal(state.lanes.find((lane) => lane.id === 'l-1').status, 'ready', 'host has not accepted a child yet');
+  const cancel = await h.post('lane_cancel', { sessionId: 'sess-a', id: 'l-1', reason: '问题已经解决，无需继续修复' });
+  assert.equal(cancel.status, 200);
+  assert.equal(cancel.json.cancel.ok, true);
+  assert.equal(cancel.json.cancel.queued, true, 'pending activation stays cancelling, never immediately claims stopped or no worker');
+  let lane = cancel.json.state.lanes.find((item) => item.id === 'l-1');
+  assert.equal(lane.status, 'cancelling');
+  assert.equal(lane.cancellation.state, 'pending');
+  assert.equal(lane.cancellation.confirmedAt, null);
+  assert.equal(lane.cancellation.confirmedBy, null);
+  assert.deepEqual(h.interrupts, [], 'no child handle exists yet');
+  assert.deepEqual(h.cancels, []);
+  // The host now accepts and returns a real running child after cancellation.
+  releaseStart();
+  await h.waitFor(() => h.interrupts.length === 1, 'late child is immediately interrupted through host runtime');
+  assert.deepEqual(h.interrupts[0], { id: 'child-1', opts: { kind: 'user' } });
+  assert.equal(h.activations.length, 1);
+  assert.equal(h.sessions.get('child-1').status, 'running', 'harness interrupt was accepted; host has not yet reported idle/end');
+  state = await h.stateOf();
+  lane = state.lanes.find((item) => item.id === 'l-1');
+  assert.equal(lane.status, 'cancelling', 'no false cancelled terminal while host still reports child running');
+  assert.equal(lane.cancellation.confirmedAt, null);
+  assert.equal(lane.resultStatus, null);
+  assert.equal(lane.ownerSessionId, 'child-1', 'the late handle was durably captured');
+  assert.equal(lane.cancellation.ownerSessionId, 'child-1');
+  assert.ok(state.events.some((event) => event.type === 'lane_cancel_worker_bound' && /child-1/.test(event.text)));
+  // A pending repeat is an idempotent read, not another host interrupt.
+  const again = await h.post('lane_cancel', { sessionId: 'sess-a', id: 'l-1', reason: '重复点击' });
+  assert.equal(again.json.cancel.queued, true);
+  assert.equal(again.json.cancel.already, true);
+  assert.equal(h.interrupts.length, 1);
+  // Even a late “completed” result cannot resurrect the cancelled lane; the
+  // host's terminal event settles the pending stop truthfully.
+  h.end('child-1', 'completed', '安装包修复完成，测试全通过（迟到结果）');
+  await h.waitFor(async () => (await h.stateOf()).lanes.find((item) => item.id === 'l-1').status === 'cancelled', 'host terminal settles cancellation');
+  state = await h.stateOf();
+  lane = state.lanes.find((item) => item.id === 'l-1');
+  assert.equal(lane.status, 'cancelled');
+  assert.equal(lane.resultStatus, 'cancelled');
+  assert.equal(lane.cancellation.confirmedBy, 'subagent_end');
+  assert.equal(lane.cancellation.stopReason, 'completed');
+  assert.equal(lane.cancellation.ownerSessionId, 'child-1');
+  assert.equal(lane.verificationStatus, 'pending');
+  assert.equal(h.interrupts.length, 1);
+  assert.deepEqual(h.cancels, [], 'only the child was stopped; primary was never cancelled');
+  h.end('child-1', 'completed', '第二条迟到汇报', true);
+  await new Promise((resolve) => setTimeout(resolve, 25));
+  state = await h.stateOf();
+  assert.equal(state.lanes.find((item) => item.id === 'l-1').status, 'cancelled', 'late result never resurrects cancelled work');
+  assert.equal(h.activations.length, 1, 'no replacement employee was spawned for the cancelled lane');
+});
+
+test('v0.35.0 in-flight update: cancellation during a delayed done→update acceptance stays pending, then really interrupts the woken employee and never claims running or completion', async () => {
+  const h = harness({ guard: true, humanInbox: true, nativeStatus: true });
+  await firstLane(h, '先完成第一轮登录修复并验证。');
+  const child = h.activations[0].childId;
+  h.end(child, 'completed', '第一轮完成：登录修复通过。');
+  await h.waitFor(async () => (await h.stateOf()).lanes[0].status === 'done', 'worker done before update');
+  const raw = '把登录提示再改清楚一些，继续补测试。';
+  await h.post('utterance', { sessionId: 'sess-a', text: raw });
+  let releaseSend;
+  let enteredSend;
+  const gate = new Promise((resolve) => { releaseSend = resolve; });
+  const entered = new Promise((resolve) => { enteredSend = resolve; });
+  const nativeSend = h.subagents.sendMessage.bind(h.subagents);
+  h.subagents.sendMessage = async (sender, targetId, content, opts) => {
+    enteredSend({ sender, targetId, text: content[0].text });
+    await gate;
+    const accepted = await nativeSend(sender, targetId, content, opts);
+    // Installed-host contract: accepting a steer/materialized message wakes the
+    // idle child before sendMessage resolves. This is a deterministic edge model.
+    h.sessions.get(targetId).status = 'running';
+    return accepted;
+  };
+  const dispatch = h.tools.get('codrive_dispatch');
+  const pending = dispatch.execute({ utteranceId: 'u-2', action: 'update', targetLaneId: 'l-1', text: raw }, h.execFor('sess-a'));
+  const envelope = await entered;
+  assert.equal(envelope.targetId, child);
+  assert.ok(envelope.text.includes(raw));
+  let state = await h.stateOf();
+  let lane = state.lanes.find((item) => item.id === 'l-1');
+  assert.equal(h.sessions.get(child).status, 'idle', 'host has not accepted or woken the old employee yet');
+  assert.equal(lane.status, 'running', 'update has claimed the new turn and is awaiting host acceptance');
+  assert.equal(h.sent.length, 0);
+  const cancel = await h.post('lane_cancel', { sessionId: 'sess-a', id: 'l-1', reason: '安装包损坏的问题已解决' });
+  assert.equal(cancel.status, 200);
+  assert.equal(cancel.json.cancel.ok, true);
+  assert.equal(cancel.json.cancel.queued, true, 'pending send is not confirmed from the pre-existing idle snapshot');
+  assert.equal(cancel.json.cancel.waitingForDelivery, true);
+  lane = cancel.json.state.lanes.find((item) => item.id === 'l-1');
+  assert.equal(lane.status, 'cancelling');
+  assert.equal(lane.cancellation.state, 'pending');
+  assert.equal(lane.cancellation.confirmedAt, null);
+  assert.equal(lane.cancellation.confirmedBy, null);
+  assert.deepEqual(h.interrupts, [], 'the host has not accepted anything yet; never fake an interrupt');
+  assert.deepEqual(h.cancels, [], 'primary is never cancelled');
+  const repeat = await h.post('lane_cancel', { sessionId: 'sess-a', id: 'l-1', reason: '再次点击取消' });
+  assert.equal(repeat.json.cancel.queued, true);
+  assert.equal(h.interrupts.length, 0, 'repeated cancellation is idempotent while acceptance is pending');
+  releaseSend();
+  const receipt = await pending;
+  await h.waitFor(() => h.interrupts.length === 1, 'accepted update immediately interrupts its real child');
+  assert.deepEqual(h.interrupts[0], { id: child, opts: { kind: 'user' } });
+  assert.equal(h.sent.length, 1, 'the host did accept this update only after cancellation arrived');
+  assert.equal(h.sessions.get(child).status, 'running', 'interrupt was dispatched; the host has not yet settled the child');
+  assert.match(receipt, /正在取消 l-1/);
+  assert.match(receipt, /取消与本次 update 投递重叠/);
+  assert.match(receipt, /宿主已接受更新，但插件已尝试中断员工，尚未得到停止确认/);
+  assert.doesNotMatch(receipt, /已取消 l-1|任务保持 running|已送达正在推进|员工会唤醒你验收|继续推进获得验收/);
+  lane = (await h.stateOf()).lanes.find((item) => item.id === 'l-1');
+  assert.equal(lane.status, 'cancelling', 'not confirmed until the host reports an observable idle/end');
+  assert.equal(lane.cancellation.confirmedAt, null);
+  assert.equal(lane.ownerSessionId, child);
+  const receiptLog = await h.tools.get('codrive_history').execute({ type: 'receipt', limit: 100 }, h.execFor('sess-a'));
+  assert.match(receiptLog, /update → l-1.*取消中：更新已保存但任务正在取消/);
+  assert.doesNotMatch(receiptLog, /update → l-1.*已送达正在推进|员工会唤醒你验收/);
+  // Even a late successful report from that woken child is only a host
+  // settlement fact for the pending cancellation; it never revives the lane.
+  h.end(child, 'completed', '迟到结果：登录提示已继续修改完成（不得复活已取消任务）。', true);
+  await h.waitFor(async () => (await h.stateOf()).lanes.find((item) => item.id === 'l-1').status === 'cancelled', 'host settles pending cancellation');
+  state = await h.stateOf();
+  lane = state.lanes.find((item) => item.id === 'l-1');
+  assert.equal(lane.status, 'cancelled');
+  assert.equal(lane.resultStatus, 'cancelled');
+  assert.equal(lane.cancellation.confirmedBy, 'subagent_end');
+  assert.equal(lane.cancellation.ownerSessionId, child);
+  assert.equal(h.sessions.get(child).status, 'idle', 'no running employee remains');
+  assert.equal(h.interrupts.length, 1);
+  assert.equal(h.activations.length, 1, 'update neither replaced nor duplicated the employee');
+  assert.deepEqual(h.cancels, []);
+});
+
+test('v0.35.0 in-flight reuse: cancellation during delayed done→reuse acceptance stays pending, interrupts the woken same child after release, and late results cannot revive it', async () => {
+  const h = harness({ guard: true, humanInbox: true, nativeStatus: true });
+  await firstLane(h, '先完成第一轮安装包修复并验证。');
+  const child = h.activations[0].childId;
+  const workerName = h.activations[0].name;
+  h.end(child, 'completed', '第一轮完成：安装包修复通过。');
+  await h.waitFor(async () => (await h.stateOf()).lanes[0].status === 'done', 'worker done before reuse');
+  const raw = '沿用原员工修复安装日志乱码并补回归。';
+  await h.post('utterance', { sessionId: 'sess-a', text: raw });
+  await saveDesign(h, { title: '安装包与日志乱码', goals: ['修复安装包', '日志可读'], requirements: [
+    { id: 'r-1', text: '诊断并修复安装包损坏问题', kind: 'requirement', acceptance: '回归通过', sources: ['u-1'] },
+    { id: 'r-2', text: '修复安装日志乱码并补回归', kind: 'requirement', acceptance: '日志测试通过', sources: ['u-2'] },
+  ] }, { parentVersion: 'spec-v1', changeKind: 'amend', changeSummary: '新增日志乱码切片', sourceUtteranceIds: ['u-2'] });
+  let releaseSend;
+  let enteredSend;
+  const gate = new Promise((resolve) => { releaseSend = resolve; });
+  const entered = new Promise((resolve) => { enteredSend = resolve; });
+  const nativeSend = h.subagents.sendMessage.bind(h.subagents);
+  h.subagents.sendMessage = async (sender, targetId, content, opts) => {
+    enteredSend({ sender, targetId, text: content[0].text });
+    await gate;
+    const accepted = await nativeSend(sender, targetId, content, opts);
+    h.sessions.get(targetId).status = 'running';
+    return accepted;
+  };
+  const dispatch = h.tools.get('codrive_dispatch');
+  const pending = dispatch.execute({ utteranceId: 'u-2', action: 'reuse', targetLaneId: 'l-1', title: '日志乱码修复', brief: raw, requirementIds: ['r-2'], specVersion: 'spec-v2', acceptance: '日志回归通过' }, h.execFor('sess-a'));
+  const envelope = await entered;
+  assert.equal(envelope.targetId, child, 'reuse addresses the original employee, never a new activation');
+  assert.ok(envelope.text.includes(raw));
+  let state = await h.stateOf();
+  let lane = state.lanes.find((item) => item.id === 'l-1');
+  assert.equal(h.sessions.get(child).status, 'idle', 'old employee is still idle while host acceptance is delayed');
+  assert.equal(lane.status, 'running');
+  assert.equal(h.activations.length, 1);
+  assert.equal(h.sent.length, 0);
+  const cancel = await h.post('lane_cancel', { sessionId: 'sess-a', id: 'l-1', reason: '安装包损坏的问题已解决' });
+  assert.equal(cancel.status, 200);
+  assert.equal(cancel.json.cancel.queued, true, 'host_idle must never confirm cancellation while reuse send is pending');
+  assert.equal(cancel.json.cancel.waitingForDelivery, true);
+  lane = cancel.json.state.lanes.find((item) => item.id === 'l-1');
+  assert.equal(lane.status, 'cancelling');
+  assert.equal(lane.cancellation.state, 'pending');
+  assert.equal(lane.cancellation.confirmedAt, null);
+  assert.equal(lane.cancellation.confirmedBy, null);
+  assert.deepEqual(h.interrupts, []);
+  assert.deepEqual(h.cancels, [], 'primary stays untouched');
+  releaseSend();
+  const receipt = await pending;
+  await h.waitFor(() => h.interrupts.length === 1, 'accepted reuse immediately interrupts the woken original employee');
+  assert.deepEqual(h.interrupts[0], { id: child, opts: { kind: 'user' } });
+  assert.equal(h.sent.length, 1);
+  assert.equal(h.sent[0].targetId, child);
+  assert.equal(h.sent[0].senderId, 'sess-a');
+  assert.equal(h.activations.length, 1, 'no replacement employee was created');
+  assert.equal(h.sessions.get(child).status, 'running', 'real child was woken by acceptance; interrupt awaits host settlement');
+  assert.match(receipt, /正在取消 l-1/);
+  assert.match(receipt, /取消与本次复用派发重叠/);
+  assert.match(receipt, /宿主已接受续派且插件已尝试中断员工/);
+  assert.match(receipt, /尚未得到宿主停止确认/);
+  assert.doesNotMatch(receipt, /已复用原员工.*承接新任务切片|驱动其进入 running|已取消 l-1|员工会唤醒你验收/);
+  lane = (await h.stateOf()).lanes.find((item) => item.id === 'l-1');
+  assert.equal(lane.status, 'cancelling');
+  assert.equal(lane.cancellation.confirmedAt, null);
+  assert.equal(lane.ownerSessionId, child);
+  assert.equal(lane.ownerName, workerName);
+  const receiptLog = await h.tools.get('codrive_history').execute({ type: 'receipt', limit: 100 }, h.execFor('sess-a'));
+  assert.match(receiptLog, /reuse → l-1.*取消中：宿主接受了本次复用续派且已尝试停止员工/);
+  assert.doesNotMatch(receiptLog, /reuse → l-1.*不新建员工；|复用原员工.*第 2 轮.*\/ 第 1 次复用/);
+  h.end(child, 'completed', '迟到结果：日志乱码已修复完成（不得复活）。', true);
+  await h.waitFor(async () => (await h.stateOf()).lanes.find((item) => item.id === 'l-1').status === 'cancelled', 'host settles pending reuse cancellation');
+  state = await h.stateOf();
+  lane = state.lanes.find((item) => item.id === 'l-1');
+  assert.equal(lane.status, 'cancelled');
+  assert.equal(lane.resultStatus, 'cancelled');
+  assert.equal(lane.cancellation.confirmedBy, 'subagent_end');
+  assert.equal(lane.cancellation.ownerSessionId, child);
+  assert.equal(h.sessions.get(child).status, 'idle');
+  assert.equal(h.interrupts.length, 1);
+  assert.deepEqual(h.cancels, []);
+});
+
+test('cost guard wiring: the real plugin registration stops compress for its main and employee without narrowing work tools; config can roll back the new guard', async () => {
+  const h = harness({ guard: true, humanInbox: true });
+  await h.post('state', { sessionId: 'sess-a' });
+  const main = h.sessions.get('sess-a');
+  const mainGuard = h.guards[0];
+  assert.equal(typeof mainGuard, 'function', 'apply registered the host guard');
+  for (const name of ['compress']) {
+    const denied = mainGuard({ agent: main, name });
+    assert.match(denied, /费用保护/);
+    assert.match(denied, new RegExp(`不要调用 ${name}`));
+    assert.match(denied, /codrive_lane action=checkpoint.*action=relay/s);
+  }
+  assert.equal(mainGuard({ agent: main, name: 'read' }), undefined, 'main read stays available');
+  assert.equal(mainGuard({ agent: main, name: 'decompress' }), undefined, 'main can restore evidence from old folds');
+  assert.equal(mainGuard({ agent: main, name: 'codrive_dispatch' }), undefined, 'main coordination stays available');
+  assert.match(mainGuard({ agent: main, name: 'bash' }), /主会话只做项目经理/, 'old main guard remains');
+  await firstLane(h);
+  const worker = h.sessions.get('child-1');
+  for (const name of ['compress']) {
+    assert.match(mainGuard({ agent: worker, name }), /费用保护/, `real employee ${name} denied`);
+  }
+  for (const name of ['decompress', 'bash', 'apply_patch', 'read', 'send_message']) {
+    assert.equal(mainGuard({ agent: worker, name }), undefined, `real employee keeps ${name}`);
+  }
+  assert.equal(mainGuard({ agent: h.sessions.get('sess-b'), name: 'compress' }), undefined, 'unmanaged read-only session is not restricted by this plugin');
+
+  const plain = harness({ guard: true, humanInbox: true, protectPromptCache: false });
+  await plain.post('state', { sessionId: 'sess-a' });
+  const plainGuard = plain.guards[0];
+  assert.equal(plainGuard({ agent: plain.sessions.get('sess-a'), name: 'compress' }), undefined, 'explicit config rollback removes only the new cache policy');
+  assert.match(plainGuard({ agent: plain.sessions.get('sess-a'), name: 'bash' }), /主会话只做项目经理/, 'existing main guard still enforced after rollback');
+});test('cost governance runtime: role usage attribution, hard token stop, explicit grant, and loop guard all survive real plugin events', async () => {
+  const h = harness();
+  await firstLane(h, '实现费用保护的执行任务');
+  const child = h.activations[0].childId;
+  const worker = h.sessions.get(child);
+  let st = await h.stateOf();
+  assert.equal(st.costGovernance.source, 'local-observed-usage-not-vendor-invoice');
+  assert.equal(st.costGovernance.totals.calls, 0);
+  assert.equal(st.lanes[0].role, 'generalist');
+  assert.equal(st.lanes[0].route, null);
+
+  h.emit('session/event', worker, { type: 'assistant/message', data: { usage: { inputTokens: 2000000, outputTokens: 100000, cacheReadTokens: 500000, reasoningTokens: 99999 } } });
+  st = await h.stateOf();
+  assert.equal(st.costGovernance.totals.calls, 1);
+  assert.equal(st.costGovernance.totals.tokens, 2600000);
+  assert.equal(st.costGovernance.byRole.worker.calls, 1);
+  assert.equal(st.lanes[0].status, 'running', 'under limit keeps the real employee running');
+  let trace = await h.post('cost_trace', { sessionId: 'sess-a', laneId: 'l-1' });
+  assert.equal(trace.status, 200);
+  assert.equal(trace.json.trace.rows.length, 1);
+  assert.equal(trace.json.trace.rows[0].role, 'worker');
+  assert.equal(trace.json.trace.rows[0].sessionId, child);
+  assert.equal(trace.json.trace.rows[0].trigger, 'activation');
+  assert.equal(trace.json.trace.rows[0].runCount, 1);
+
+  h.emit('session/event', worker, { type: 'assistant/message', data: { usage: { inputTokens: 300000, outputTokens: 50000, cacheReadTokens: 150000 } } });
+  st = await h.stateOf();
+  let lane = st.lanes.find((l) => l.id === 'l-1');
+  assert.equal(lane.status, 'parked');
+  assert.equal(lane.parkReason, 'budget');
+  assert.equal(lane.budgetStop.kind, 'runTokens');
+  assert.equal(lane.budgetStop.used, 3100000);
+  assert.equal(lane.budgetStop.limit, 3000000);
+  assert.equal(lane.budgetStop.runCount, 1);
+  assert.match(lane.checkpoint.summary, /费用\/循环保护自动记录/);
+  assert.match(lane.checkpoint.open, /任务未完成/);
+  assert.equal(h.interrupts.length, 1);
+  assert.equal(h.interrupts[0].id, child);
+  assert.equal(st.costGovernance.totals.tokens, 3100000);
+  assert.equal(st.costGovernance.totals.cacheReadTokens, 650000);
+  assert.equal(st.costGovernance.byLane[0].roundTokens, 3100000);
+  assert.equal(st.costGovernance.byLane[0].roundSteps, 2);
+  assert.equal(st.costGovernance.byLane[0].budget.runMaxTokens, 3000000);
+
+  h.emit('session/event', h.sessions.get('sess-a'), { type: 'assistant/message', data: { usage: { inputTokens: 1000, outputTokens: 100 } } });
+  st = await h.stateOf();
+  assert.equal(st.costGovernance.byRole.main.calls, 1);
+  assert.equal(st.costGovernance.byRole.main.tokens, 1100);
+  assert.equal(st.costGovernance.totals.tokens, 3101100);
+  trace = await h.post('cost_trace', { sessionId: 'sess-a' });
+  assert.equal(trace.json.trace.total, 3);
+
+  const denied = await h.post('lane_resume', { sessionId: 'sess-a', id: 'l-1' });
+  assert.equal(denied.status, 400);
+  assert.equal(denied.json.code, 'BUDGET_EXHAUSTED');
+  assert.equal((await h.stateOf()).lanes[0].status, 'parked', 'ordinary resume cannot bypass an explicit-budget stop');
+  assert.equal(h.sent.length, 0);
+
+  const granted = await h.post('lane_budget', { sessionId: 'sess-a', id: 'l-1', grant: { addTokens: 2000000 } });
+  assert.equal(granted.status, 200, JSON.stringify(granted.json));
+  lane = granted.json.state.lanes.find((l) => l.id === 'l-1');
+  assert.equal(lane.status, 'running');
+  assert.equal(lane.budgetStop, null);
+  assert.equal(lane.runCount, 2);
+  assert.equal(h.sent.length, 1);
+  assert.equal(h.sent[0].targetId, child);
+  assert.match(h.sent[0].text, /已完成\/当前状态：费用\/循环保护自动记录/);
+  assert.match(h.sent[0].text, /任务未完成/);
+  let byLane = granted.json.state.costGovernance.byLane[0];
+  assert.equal(byLane.budget.runMaxTokens, 5000000, 'grant increases the limit');
+  assert.equal(byLane.budget.grant.runTokens, 2000000);
+  assert.equal(byLane.tokens, 3100000, 'grant preserves observed usage rather than resetting it');
+  assert.equal(byLane.roundTokens, 0, 'the new explicit round is tracked separately');
+  assert.equal(byLane.roundSteps, 0);
+
+  h.emit('session/event', worker, { type: 'assistant/message', data: { usage: { inputTokens: 500000, outputTokens: 100000, cacheReadTokens: 300000 } } });
+  st = await h.stateOf();
+  lane = st.lanes.find((l) => l.id === 'l-1');
+  assert.equal(lane.status, 'running');
+  assert.equal(lane.runCount, 2);
+  byLane = st.costGovernance.byLane[0];
+  assert.equal(byLane.roundTokens, 900000);
+  assert.equal(byLane.roundSteps, 1);
+  assert.equal(byLane.tokens, 4000000);
+  trace = await h.post('cost_trace', { sessionId: 'sess-a', laneId: 'l-1' });
+  const rows = trace.json.trace.rows;
+  assert.equal(rows.length, 3);
+  assert.equal(rows.filter((r) => r.runCount === 2).length, 1);
+  assert.equal(rows.at(-1).trigger, 'resume');
+  assert.equal(rows.at(-1).role, 'worker');
+  assert.equal(rows.at(-1).sessionId, child);
+
+  for (let i = 0; i < 4; i += 1) h.emit('session/event', worker, { type: 'tool/call', data: { name: 'read', arguments: { path: 'same-file' } } });
+  st = await h.stateOf();
+  assert.equal(st.lanes[0].status, 'running', 'up to the configured count is not a loop stop');
+  assert.equal(st.costGovernance.byLane[0].toolCalls, 4);
+  h.emit('session/event', worker, { type: 'tool/call', data: { name: 'read', arguments: { path: 'same-file' } } });
+  st = await h.stateOf();
+  lane = st.lanes[0];
+  assert.equal(lane.status, 'parked');
+  assert.equal(lane.budgetStop.kind, 'identicalTools');
+  assert.equal(lane.budgetStop.used, 5);
+  assert.equal(lane.budgetStop.limit, 4);
+  assert.equal(lane.checkpoint.revision, 2);
+  assert.match(lane.checkpoint.summary, /此前交接：/);
+  assert.match(lane.checkpoint.summary, /重复相同工具调用/);
+  assert.equal(h.interrupts.length, 2);
+  assert.equal(h.interrupts.at(-1).id, child);
+  const raised = await h.post('lane_budget', { sessionId: 'sess-a', id: 'l-1' });
+  assert.equal(raised.status, 200, JSON.stringify(raised.json));
+  assert.equal(raised.json.state.costGovernance.policy.maxIdenticalTools, 8, 'explicit raise is visible and persisted');
+  assert.equal(raised.json.state.lanes[0].status, 'running');
+  assert.equal(raised.json.state.lanes[0].runCount, 3);
+  assert.equal(h.sent.length, 2);
+  assert.match(h.sent.at(-1).text, /重复相同工具调用/);
+});
+
+test('task routing: explicit role and provider options pass through the real activation without silent downgrade; presets stay strict', async () => {
+  const h = harness();
+  await h.post('state', { sessionId: 'sess-a' });
+  await h.post('utterance', { sessionId: 'sess-a', text: '实现受控路由的任务' });
+  await saveDesign(h, { title: '路由任务', goals: ['验证显式路由'], requirements: [{ id: 'r-1', text: '显式角色和模型选项原样传递', kind: 'requirement', acceptance: '真实 activation 参数一致', sources: ['u-1'] }] }, { parentVersion: null, changeKind: 'initial', sourceUtteranceIds: ['u-1'] });
+  const dispatch = h.tools.get('codrive_dispatch');
+  const configured = { provider: 'configured-provider', model: 'configured-model', reasoningEffort: 'high', maxTokens: 4096 };
+  const made = await dispatch.execute({ utteranceId: 'u-1', action: 'create', title: '受控路由任务', brief: '验证显式路由被原样使用', role: 'implementer', route: configured, acceptance: '参数一致' , requirementIds: ['r-1'] }, h.execFor('sess-a'));
+  assert.match(made, /已创建 l-1/);
+  await h.waitFor(() => h.activations.length === 1, 'explicitly routed worker activation');
+  assert.deepEqual(h.activations[0].agentOptions, configured);
+  assert.match(h.activations[0].text, /^【共驾台稳定职责模板 implementer/);
+  let st = await h.stateOf();
+  let lane = st.lanes.find((l) => l.id === 'l-1');
+  assert.equal(lane.role, 'implementer');
+  assert.deepEqual(lane.route, configured);
+  assert.equal(st.costGovernance.byLane[0].role, 'implementer');
+  assert.equal(st.costGovernance.byLane[0].budgetStop, null);
+
+  await h.post('utterance', { sessionId: 'sess-a', text: '再做一个独立的导出任务' });
+  const invalid = await dispatch.execute({ utteranceId: 'u-2', action: 'create', title: '不应创建', brief: '非法路由字段必须被拒绝', route: { provider: 'p', model: 'm', temperature: 0 }, acceptance: '不会启动' , requirementIds: ['r-1'] }, h.execFor('sess-a'));
+  assert.match(invalid, /codrive_dispatch 失败/);
+  assert.match(invalid, /ROUTE_|未知|temperature/i);
+  assert.equal(h.activations.length, 1);
+  const missing = await dispatch.execute({ utteranceId: 'u-2', action: 'create', title: '不应创建', brief: '不存在的预设不得降级', route: { preset: 'deep' }, acceptance: '不会启动', requirementIds: ['r-1'] }, h.execFor('sess-a'));
+  assert.match(missing, /ROUTE_|预设|preset/i);
+  assert.equal(h.activations.length, 1);
+  st = await h.stateOf();
+  assert.equal(st.lanes.length, 1);
+
+  const savedPreset = await h.post('set_route_preset', { sessionId: 'sess-a', name: 'deep', route: { provider: 'preset-provider', model: 'preset-model', reasoningEffort: 'max', maxTokens: 8192 } });
+  assert.equal(savedPreset.status, 200, JSON.stringify(savedPreset.json));
+  assert.deepEqual(savedPreset.json.state.costGovernance.routePresets.deep, { provider: 'preset-provider', model: 'preset-model', reasoningEffort: 'max', maxTokens: 8192 });
+  const presetResult = await dispatch.execute({ utteranceId: 'u-2', action: 'create', title: '使用预设的导出任务', brief: '只做导出并测试', role: 'tester', route: { preset: 'deep' }, acceptance: '导出有证据', requirementIds: ['r-1'] }, h.execFor('sess-a'));
+  assert.match(presetResult, /已创建 l-2/);
+  await h.waitFor(() => h.activations.length === 2, 'preset-routed second worker');
+  assert.deepEqual(h.activations[1].agentOptions, { provider: 'preset-provider', model: 'preset-model', reasoningEffort: 'max', maxTokens: 8192 });
+  assert.match(h.activations[1].text, /^【共驾台稳定职责模板 tester/);
+  st = await h.stateOf();
+  lane = st.lanes.find((l) => l.id === 'l-2');
+  assert.equal(lane.role, 'tester');
+  assert.deepEqual(lane.route, { provider: 'preset-provider', model: 'preset-model', reasoningEffort: 'max', maxTokens: 8192 });
+
+  await h.post('utterance', { sessionId: 'sess-a', text: '做一个继承宿主配置的任务' });
+  const inherited = await dispatch.execute({ utteranceId: 'u-3', action: 'create', title: '继承配置', brief: '不指定路由', route: { preset: 'inherit' }, acceptance: '由宿主决定', requirementIds: ['r-1'] }, h.execFor('sess-a'));
+  assert.match(inherited, /已创建 l-3/);
+  await h.waitFor(() => h.activations.length === 3, 'inherited third worker');
+  assert.equal(Object.hasOwn(h.activations[2], 'agentOptions'), false, 'inherit means omit agentOptions, not a guessed model');
+  st = await h.stateOf();
+  lane = st.lanes.find((l) => l.id === 'l-3');
+  assert.equal(lane.route, null);
+  assert.equal(lane.role, 'generalist');
+  const removed = await h.post('delete_route_preset', { sessionId: 'sess-a', name: 'deep' });
+  assert.equal(removed.status, 200);
+  assert.equal(Object.hasOwn(removed.json.state.costGovernance.routePresets, 'deep'), false);
+});
+
+test('task routing: an explicit route on a provider without agentOptions support fails visibly and never silently falls back', async () => {
+  const h = harness({ agentOptionsSupported: false });
+  await h.post('state', { sessionId: 'sess-a' });
+  await h.post('utterance', { sessionId: 'sess-a', text: '必须使用显式模型的独立任务' });
+  await saveDesign(h, { title: '严格路由', goals: ['不静默降档'], requirements: [{ id: 'r-1', text: '显式 provider/model 必须原样传递', kind: 'requirement', acceptance: '无能力则失败', sources: ['u-1'] }] }, { parentVersion: null, changeKind: 'initial', sourceUtteranceIds: ['u-1'] });
+  const out = await h.tools.get('codrive_dispatch').execute({ utteranceId: 'u-1', action: 'create', title: '严格路由', brief: '显式指定 provider/model', route: { provider: 'configured-provider', model: 'configured-model', reasoningEffort: 'high' }, acceptance: '不静默降档', requirementIds: ['r-1'] }, h.execFor('sess-a'));
+  assert.match(out, /已创建 l-1|已入队/);
+  await h.waitFor(async () => (await h.stateOf()).lanes[0].status === 'failed', 'unsupported routed worker to fail visibly');
+  const st = await h.stateOf();
+  const lane = st.lanes[0];
+  assert.equal(lane.status, 'failed');
+  assert.equal(h.activations.length, 0, 'host never starts an unconfigured fallback');
+  assert.match(lane.lastError, /agentOptions|路由|能力/);
+  assert.deepEqual(lane.route, { provider: 'configured-provider', model: 'configured-model', reasoningEffort: 'high' });
+  assert.equal(st.costGovernance.byRole.worker, undefined, 'no paid turns happened on the failed activation');
+});
+
+test('task routing and fresh context: warm keeps a short related slice, auto starts a fresh structured handoff after long reuse, and old chat never follows', async () => {
+  const h = harness();
+  await h.post('state', { sessionId: 'sess-a' });
+  await h.post('utterance', { sessionId: 'sess-a', text: '实现初始长任务并验证' });
+  await saveDesign(h, { title: '初始长任务', goals: ['实现并验证'], requirements: [{ id: 'r-1', text: '初始长任务完成', kind: 'requirement', acceptance: '测试通过', sources: ['u-1'] }] }, { parentVersion: null, changeKind: 'initial', sourceUtteranceIds: ['u-1'] });
+  const dispatch = h.tools.get('codrive_dispatch');
+  const firstBrief = 'OLD-CONTEXT-CANARY-42 初始大段说明以及只属于第一轮的详细探索。';
+  assert.match(await dispatch.execute({ utteranceId: 'u-1', action: 'create', title: '初始长任务', brief: firstBrief, acceptance: '第一轮证据', requirementIds: ['r-1'] }, h.execFor('sess-a')), /已创建 l-1/);
+  await h.waitFor(() => h.activations.length === 1, 'initial worker activation');
+  const child = h.activations[0].childId;
+  assert.equal(h.activations[0].text.includes('OLD-CONTEXT-CANARY-42'), true);
+  assert.match(await h.tools.get('codrive_lane').execute({ action: 'checkpoint', summary: '首轮阶段一完成', verified: '首轮实际运行 A 通过', open: '首轮无额外风险', next: '继续完成首轮' }, h.execFor(child)), /交接点|checkpoint|已记录/);
+  h.end(child, 'completed', 'OLD-FINAL-REPORT 首轮正式汇报，已完成实现并待验收。');
+  let st = await h.waitFor(async () => (await h.stateOf()).lanes[0].status === 'done', 'first worker done');
+  st = await h.stateOf();
+  let lane = st.lanes[0];
+  assert.equal(lane.runCount, 1);
+  assert.equal(lane.verificationStatus, 'pending');
+
+  await h.post('utterance', { sessionId: 'sess-a', text: '请补充第二切片并增加验证' });
+  const raw2 = (await h.stateOf()).utterances.find((u) => u.id === 'u-2').text;
+  await saveDesign(h, { title: '初始长任务与第二切片', goals: ['实现并验证', '补充第二切片'], requirements: [
+    { id: 'r-1', text: '初始长任务完成', kind: 'requirement', acceptance: '测试通过', sources: ['u-1'] },
+    { id: 'r-2', text: '补充第二切片', kind: 'requirement', acceptance: '第二切片证据', sources: ['u-2'] },
+  ] }, { parentVersion: 'spec-v1', changeKind: 'amend', changeSummary: '追加第二切片', sourceUtteranceIds: ['u-2'] });
+  const secondSlice = { utteranceId: 'u-2', action: 'reuse', targetLaneId: 'l-1', title: '第二切片', brief: 'SECOND-SLICE 只新增第二切片与验证，不重做首轮完成项。', acceptance: '第二轮新证据', requirementIds: ['r-2'], specVersion: 'spec-v2' };
+  const conflict = await dispatch.execute({ ...secondSlice, role: 'tester', contextMode: 'warm' }, h.execFor('sess-a'));
+  assert.match(conflict, /codrive_dispatch 失败/);
+  assert.match(conflict, /warm|新上下文|职责|路由/);
+  assert.equal(h.sent.length, 0);
+  assert.equal(h.activations.length, 1);
+  st = await h.stateOf();
+  assert.equal(st.lanes[0].status, 'done', 'rejected warm role change does not disturb the completed task');
+
+  const warmResult = await dispatch.execute(secondSlice, h.execFor('sess-a'));
+  assert.match(warmResult, /已复用原员工/);
+  assert.equal(h.sent.length, 1);
+  assert.equal(h.sent[0].targetId, child);
+  assert.match(h.sent[0].text, /SECOND-SLICE/);
+  st = await h.stateOf();
+  lane = st.lanes[0];
+  assert.equal(lane.status, 'running');
+  assert.equal(lane.ownerSessionId, child);
+  assert.equal(lane.runCount, 2);
+  assert.equal(lane.reuseCount, 1);
+  assert.equal(lane.contextMode, 'warm');
+  assert.equal(lane.lastReuse.mode, 'reuse');
+  assert.equal(lane.verificationStatus, 'pending');
+  assert.equal(lane.lastOutput, '');
+  assert.equal(lane.checkpoint, null);
+  assert.equal(lane.assignmentHistory.length, 1);
+  assert.equal(h.activations.length, 1, 'warm continuation sends to the existing child and starts no new activation');
+
+  assert.match(await h.tools.get('codrive_lane').execute({ action: 'checkpoint', summary: 'WARM-CP-摘要 第二轮已完成B实现', verified: 'WARM-VERIFIED 实际运行B通过', open: 'B还有一个未决边界', next: '按归档修复边界' }, h.execFor(child)), /交接点|checkpoint|已记录/);
+  h.end(child, 'completed', 'WARM-REPORT-本轮完成 第二轮正式汇报，B已实现待验收。', true);
+  await h.waitFor(async () => (await h.stateOf()).lanes[0].status === 'done', 'warm reuse done');
+  st = await h.stateOf();
+  assert.equal(st.lanes[0].runCount, 2);
+  assert.equal(st.lanes[0].lastOutput.includes('WARM-REPORT-本轮完成'), true);
+
+  await h.post('utterance', { sessionId: 'sess-a', text: '请继续第三切片并验证边界' });
+  await saveDesign(h, { title: '初始长任务、第二与第三切片', goals: ['完成三个切片'], requirements: [
+    { id: 'r-1', text: '初始长任务完成', kind: 'requirement', acceptance: '测试通过', sources: ['u-1'] },
+    { id: 'r-2', text: '补充第二切片', kind: 'requirement', acceptance: '第二切片证据', sources: ['u-2'] },
+    { id: 'r-3', text: '完成第三切片与边界验证', kind: 'requirement', acceptance: '第三切片真实证据', sources: ['u-3'] },
+  ] }, { parentVersion: 'spec-v2', changeKind: 'amend', changeSummary: '追加第三切片边界验证', sourceUtteranceIds: ['u-3'] });
+  const freshResult = await dispatch.execute({ utteranceId: 'u-3', action: 'reuse', targetLaneId: 'l-1', title: '第三切片边界', brief: 'THIRD-SLICE 读取归档交接，验证并修复边界。', acceptance: '第三切片的实际通过证据', requirementIds: ['r-3'], specVersion: 'spec-v3' }, h.execFor('sess-a'));
+  assert.match(freshResult, /新上下文|旧长会话|全新执行者|新执行上下文/);
+  await h.waitFor(() => h.activations.length === 2, 'fresh auto handoff activation');
+  const freshActivation = h.activations[1];
+  assert.notEqual(freshActivation.childId, child);
+  assert.equal(h.sent.length, 1, 'the old long child receives no reuse message');
+  assert.equal(freshActivation.agentOptions, undefined, 'inherited route stays inherited');
+  assert.match(freshActivation.text, /^【共驾台稳定职责模板 generalist/);
+  assert.equal(freshActivation.text.includes('OLD-CONTEXT-CANARY-42'), false, 'old round chat material is not resent');
+  assert.equal(freshActivation.text.includes('THIRD-SLICE'), true);
+  assert.equal(freshActivation.text.includes('WARM-REPORT-本轮完成'), true, 'last bounded report is the evidence pointer');
+  assert.equal(freshActivation.text.includes('WARM-CP-摘要'), true, 'latest checkpoint carries forward');
+  assert.equal(freshActivation.text.includes('WARM-VERIFIED'), true);
+  assert.equal(freshActivation.text.includes('B还有一个未决边界'), true);
+  st = await h.stateOf();
+  lane = st.lanes[0];
+  assert.equal(lane.id, 'l-1', 'same logical task and acceptance record');
+  assert.equal(lane.status, 'running');
+  assert.equal(lane.ownerSessionId, freshActivation.childId);
+  assert.equal(lane.runCount, 3);
+  assert.equal(lane.reuseCount, 2);
+  assert.equal(lane.contextMode, 'fresh');
+  assert.equal(lane.lastReuse.mode, 'fresh');
+  assert.equal(lane.verificationStatus, 'pending');
+  assert.equal(lane.verification, null);
+  assert.equal(lane.lastOutput, '');
+  assert.equal(lane.checkpoint, null);
+  assert.equal(lane.role, 'generalist');
+  assert.equal(lane.route, null);
+  assert.equal(lane.assignmentHistory.length, 2);
+  assert.equal(lane.assignmentHistory.at(-1).lastOutput.includes('WARM-REPORT-本轮完成'), true);
+  assert.equal(h.interrupts.length, 0, 'fresh handoff does not manufacture an interrupt of an idle old child');
+});
+test('deterministic verify gate: actual command evidence is required, failures never accept, and successful checks are cached in the plugin RPC path', async () => {
+  const h = harness();
+  await firstLane(h, '实现并真实验证一个交付');
+  const child = h.activations[0].childId;
+  h.end(child, 'completed', '自报已经完成；还没有实际运行验收命令。');
+  await h.waitFor(async () => (await h.stateOf()).lanes[0].status === 'done', 'worker report ready for verification');
+  const verify = h.tools.get('codrive_verify');
+  const main = h.execFor('sess-a');
+  writeFileSync(join(h.dirA, 'gate-check.cjs'), [
+    "const fs = require('node:fs');",
+    "const count = fs.existsSync('gate-runs.txt') ? Number(fs.readFileSync('gate-runs.txt', 'utf8')) : 0;",
+    "fs.writeFileSync('gate-runs.txt', String(count + 1));",
+    "process.stdout.write('REAL-GATE-OK runs=' + (count + 1));",
+  ].join('\n'));
+  const failed = await verify.execute({ laneId: 'l-1', verdict: 'accepted', summary: '不应通过失败命令', command: 'node -e "process.stderr.write(\'EXPECTED-GATE-FAIL\'); process.exit(7)"' }, main);
+  assert.match(failed, /确定性检查门未通过.*未写入验收/s);
+  assert.match(failed, /FAIL/);
+  assert.match(failed, /EXPECTED-GATE-FAIL/);
+  assert.match(failed, /完整日志：/);
+  let st = await h.stateOf();
+  assert.equal(st.lanes[0].status, 'done');
+  assert.equal(st.lanes[0].verificationStatus, 'pending');
+  assert.equal(st.lanes[0].verification, null);
+  assert.match(await verify.execute({ laneId: 'l-1', verdict: 'accepted', summary: '越界目录', command: 'node gate-check.cjs', cwd: '..' }, main), /cwd 不能离开当前工作区/);
+  const first = await verify.execute({ laneId: 'l-1', verdict: 'accepted', summary: '真实命令已通过', command: 'node gate-check.cjs' }, main);
+  assert.match(first, /已记录 l-1 验收通过/);
+  assert.match(first, /PASS.*node gate-check\.cjs/);
+  st = await h.stateOf();
+  assert.equal(st.lanes[0].verificationStatus, 'accepted');
+  assert.match(st.lanes[0].verification.evidence, /\[确定性检查门\]/);
+  assert.match(st.lanes[0].verification.evidence, /REAL-GATE-OK runs=1/);
+  assert.equal((await readFile(join(h.dirA, 'gate-runs.txt'), 'utf8')), '1');
+  // This is the same command, cwd and unchanged source tree; at the gate layer
+  // the second run is a cache read. A later accepted verdict never re-runs either.
+  const again = await verify.execute({ laneId: 'l-1', verdict: 'accepted', summary: '重复验收', command: 'node gate-check.cjs' }, main);
+  assert.match(again, /已经验收通过，没有重复记账/);
+  assert.equal((await readFile(join(h.dirA, 'gate-runs.txt'), 'utf8')), '1');
+  const { readdirSync } = await import('node:fs');
+  assert.ok(readdirSync(join(h.base, 'state', 'cost-control', 'verify', 'logs')).some((name) => name.endsWith('.log')), 'full gate logs are written outside the model context');
+});
+
+test('auxiliary model gates: actual usage is booked, identical background reviews share one call, and the daily hard budget blocks only the optional call', async () => {
+  const calls = [];
+  const llm = { stream(opts) { calls.push(opts); return (async function* () {
+    yield { type: 'text-delta', text: '{"needsChoice":false,"summary":"一致"}' };
+    yield { type: 'usage', usage: { inputTokens: 5000, outputTokens: 250, cacheReadTokens: 500, cacheWriteTokens: 300, totalTokens: 6050 } };
+  })(); } };
+  const h = harness({ humanInbox: true, services: { llm, agentDefaultModel: { currentSelection: () => ({ provider: 'configured-p', model: 'configured-m', reasoningEffort: 'high' }) } } });
+  await firstLane(h, '已有目标、活设计和执行中的员工');
+  const rawA = '补充：按钮保持圆角，不变更目标';
+  nativeReceive(h, nativeHumanMessage('aux-a-1', rawA));
+  await h.waitFor(async () => (await h.stateOf()).costGovernance.auxiliary.calls === 1, 'first optional plan review booked');
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].maxTokens, 1200);
+  assert.equal(calls[0].provider, 'configured-p');
+  assert.equal(calls[0].model, 'configured-m');
+  let st = await h.stateOf();
+  assert.equal(st.costGovernance.totals.calls, 1, 'aux usage is included once in the daily total');
+  assert.equal(st.costGovernance.totals.tokens, 6050);
+  assert.equal(st.costGovernance.auxiliary.spent, 6050);
+  assert.equal(st.costGovernance.auxiliary.estimated, 0, 'reported provider usage is not an estimate');
+  let trace = (await h.post('cost_trace', { sessionId: 'sess-a', role: 'auxiliary' })).json.trace;
+  assert.equal(trace.rows.length, 1);
+  assert.equal(trace.rows[0].trigger, 'plan_review');
+  assert.equal(trace.rows[0].usage.cacheReadTokens, 500);
+  assert.equal(Boolean(trace.rows[0].estimated), false);
+  nativeReceive(h, nativeHumanMessage('aux-a-2', rawA));
+  await h.waitFor(async () => (await h.stateOf()).costGovernance.auxiliary.saved === 1, 'duplicate review answered from successful cache');
+  assert.equal(calls.length, 1, 'a second delivery of the same unchanged plan context never invokes the model');
+  st = await h.stateOf();
+  assert.equal(st.costGovernance.auxiliary.calls, 1);
+  assert.equal(st.costGovernance.auxiliary.spent, 6050);
+  assert.equal(st.utterances.filter((u) => u.text === rawA).length, 2, 'both raw human messages still reach the host');
+  const rawB = '另一条不同的普通补充';
+  nativeReceive(h, nativeHumanMessage('aux-b-1', rawB));
+  await h.waitFor(async () => (await h.stateOf()).costGovernance.auxiliary.calls === 2, 'different review context runs once');
+  assert.equal(calls.length, 2);
+  st = await h.stateOf();
+  assert.equal(st.costGovernance.auxiliary.spent, 12100);
+  assert.equal(st.costGovernance.auxiliary.saved, 1);
+  const low = await h.post('set_cost_policy', { sessionId: 'sess-a', patch: { auxMaxTokensPerDay: 13000 } });
+  assert.equal(low.status, 200);
+  assert.equal(low.json.state.costGovernance.auxiliary.limit, 13000);
+  const rawC = '预算耗尽时的新补充，原话仍必须送达';
+  nativeReceive(h, nativeHumanMessage('aux-c-1', rawC));
+  await h.waitFor(() => h.warnings.some((line) => line.includes('COST_GUARD_AUX_BUDGET')), 'over-budget optional review becomes unavailable');
+  assert.equal(calls.length, 2, 'no model call may start when the conservative reservation would exceed the daily hard limit');
+  st = await h.stateOf();
+  assert.equal(st.costGovernance.auxiliary.spent, 12100);
+  assert.equal(st.costGovernance.auxiliary.reserved, 0);
+  assert.equal(st.utterances.some((u) => u.text === rawC), true, 'raw input is accepted and recorded despite the optional review being blocked');
+  assert.equal(h.sessions.get('sess-a').inbox.nextTurn.some((msg) => JSON.stringify(msg).includes(rawC)), true, 'the host inbox still owns the raw message; only the optional model check is blocked');
+  await h.post('set_cost_policy', { sessionId: 'sess-a', patch: { auxMaxTokensPerDay: 800000 } });
+  nativeReceive(h, nativeHumanMessage('aux-c-2', rawC));
+  await h.waitFor(async () => (await h.stateOf()).costGovernance.auxiliary.calls === 3, 'a failed optional review is not cached and may run after explicit budget change');
+  assert.equal(calls.length, 3);
+  trace = (await h.post('cost_trace', { sessionId: 'sess-a', role: 'auxiliary' })).json.trace;
+  assert.equal(trace.total, 3);
+  assert.equal(trace.rows.every((row) => row.trigger === 'plan_review'), true);
 });
