@@ -3,8 +3,39 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { createContinuity, deliveryGate, postReviewContext } from '../lib/continuity.js';
+import { createContinuity, deliveryGate, postReviewContext, postReviewSpecSummary, shouldSkipPlanReview } from '../lib/continuity.js';
 import { normalizePlanReview, requestPlanReview } from '../lib/input-review.js';
+
+test('trivial acknowledgements skip the background model call while plan-changing words still review', () => {
+  for (const raw of ['好的', ' 好的！ ', 'OK', 'okay', '收到啦', '继续吧', '嗯嗯', '谢谢！', '']) {
+    assert.equal(shouldSkipPlanReview(raw), true, JSON.stringify(raw));
+  }
+  for (const raw of ['取消旧计划', '停掉', '别做了', '改成 B', '好，但把按钮改成蓝色', '继续之前先回滚', 'thanks, now remove the export']) {
+    assert.equal(shouldSkipPlanReview(raw), false, JSON.stringify(raw));
+  }
+});
+
+test('post-review spec summary stays bounded and omits tombstones and redundant JSON noise', () => {
+  const requirements = Array.from({ length: 25 }, (_, i) => ({
+    id: `r-${i + 1}`,
+    status: 'active',
+    text: `有效需求 ${i + 1}：${'很长的说明'.repeat(40)}`,
+    acceptance: '验收口径'.repeat(30),
+    tombstoneText: '不应出现的旧记录',
+  }));
+  requirements.push({ id: 'r-old', status: 'removed', text: '已撤回', tombstoneText: '墓碑内容标记' });
+  const spec = {
+    id: 'spec-2', title: '测试设计', goals: ['目标 A'.repeat(80)], constraints: ['约束 B'.repeat(60)],
+    requirements, assumptions: ['假设内容不应进入审校'], unknowns: ['未知内容不应进入审校'],
+  };
+  const summary = postReviewSpecSummary(spec);
+  assert.ok(summary.length <= 2200, `summary should stay bounded, got ${summary.length}`);
+  assert.match(summary, /有效需求/);
+  assert.match(summary, /另有 1 项需求已撤回/);
+  assert.doesNotMatch(summary, /墓碑内容标记|假设内容不应进入审校|未知内容不应进入审校|"status"/);
+  assert.ok(summary.length < JSON.stringify(spec).length);
+  assert.equal(postReviewSpecSummary(null), '（尚无活设计）');
+});
 
 test('post-send plan review only flags a concrete plan-changing conflict', async () => {
   const passed = normalizePlanReview('{"needsChoice":false,"summary":"补充细节，不改变计划"}');

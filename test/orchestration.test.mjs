@@ -121,6 +121,7 @@ function harness(options = {}) {
       sessions.set(childId, { id: childId, parentId: req.parent.id, session: { header: { cwd: req.parent.session.header.cwd, title: req.label, agentPreset: 'subagent' } } });
       activations.push({ childId, name: req.name, label: req.label, parentId: req.parent.id, text: req.prompt[0].text });
       activations.at(-1).delivery = req.delivery;
+      if (req.agentOptions !== undefined) activations.at(-1).agentOptions = req.agentOptions;
       return { childId, name: req.name };
     },
     async sendMessage(sender, targetId, content, opts) {
@@ -234,7 +235,7 @@ function harness(options = {}) {
     throw new Error(`timed out waiting for ${label}`);
   };
   const transcriptFile = options.enableTranscript ? join(base, 'host-transcript.jsonl') : undefined;
-  return { base, dirA, dirB, sessions, tools, prompts, deliveries, inbox, activations, sent, interrupts, cancels, warnings, guards, settlement, initiatorCleared, post, execFor, end, stateOf, waitFor, activeByRoot, subagents, emit, transcriptFile };
+  return { base, dirA, dirB, sessions, services, tools, prompts, deliveries, inbox, activations, sent, interrupts, cancels, warnings, guards, settlement, initiatorCleared, post, execFor, end, stateOf, waitFor, activeByRoot, subagents, emit, transcriptFile };
 }
 
 async function firstLane(h, text = '实现登录页面并运行测试') {
@@ -256,6 +257,59 @@ const saveDesign = async (h, spec, extra) => h.tools.get('codrive_spec').execute
   parentVersion: extra.parentVersion, changeKind: extra.changeKind || 'amend',
   changeSummary: extra.changeSummary || '调整设计', sourceUtteranceIds: extra.sourceUtteranceIds || [],
 }, h.execFor('sess-a'));
+
+test('worker model route is optional, validated, allowlisted, and passed as agentOptions to real activations', async () => {
+  const h = harness();
+  const bad = await h.post('set_settings', { sessionId: 'sess-a', workerRoute: { provider: 'cheap-only' } });
+  assert.equal(bad.status, 400);
+  assert.equal(bad.json.code, 'INVALID_FIELD');
+  assert.match(bad.json.error, /provider 与 model 必须同时填写/);
+  for (const route of [{ maxTokens: 0 }, { maxTokens: 1.5 }, { effort: 'x'.repeat(40) }, { provider: 42, model: 'm' }]) {
+    const rejected = await h.post('set_settings', { sessionId: 'sess-a', workerRoute: route });
+    assert.equal(rejected.status, 400, JSON.stringify(route));
+    assert.equal(rejected.json.code, 'INVALID_FIELD');
+  }
+  const cleared = await h.post('set_settings', { sessionId: 'sess-a', workerRoute: { provider: '', model: '' } });
+  assert.equal(cleared.status, 200);
+  assert.equal(cleared.json.settings.workerRoute, null, 'empty fields normalize back to inheriting the main session');
+
+  const saved = await h.post('set_settings', { sessionId: 'sess-a', workerRoute: { provider: 'cheap', model: 'mini', maxTokens: 2048, effort: 'off' } });
+  assert.equal(saved.status, 200, JSON.stringify(saved.json));
+  assert.deepEqual(saved.json.settings.workerRoute, { provider: 'cheap', model: 'mini', maxTokens: 2048, effort: 'off' });
+
+  await firstLane(h);
+  assert.deepEqual(h.activations[0].agentOptions, { provider: 'cheap', model: 'mini', maxTokens: 2048, reasoningEffort: 'off' });
+  assert.match(h.activations[0].text, /汇报与产物保持精炼/);
+
+  // A host-enabled allowlist is a ceiling, matching the built-in delegation gate.
+  h.services.subagentModelSelection = { allowedRoutes: () => [{ provider: 'main', model: 'big' }] };
+  const retried = await h.post('set_settings', { sessionId: 'sess-a', workerRoute: { provider: 'cheap', model: 'mini' } });
+  assert.equal(retried.status, 200);
+  assert.equal((await h.post('utterance', { sessionId: 'sess-a', text: '再做一个任务' })).status, 200);
+  const sessionsBefore = h.sessions.size;
+  const made = await h.tools.get('codrive_dispatch').execute({ utteranceId: 'u-2', action: 'create', title: '第二个任务', brief: '执行另一个切片', acceptance: '通过', requirementIds: ['r-1'] }, h.execFor('sess-a'));
+  assert.match(made, /已创建 l-2/);
+  await h.waitFor(async () => (await h.stateOf()).lanes.find((l) => l.id === 'l-2')?.status === 'failed', 'l-2 failed by allowlist');
+  const denied = (await h.stateOf()).lanes.find((l) => l.id === 'l-2');
+  assert.match(denied.lastError, /授权清单/);
+  assert.equal(h.activations.length, 1, 'no child activation is started when the route is not authorized');
+  assert.equal(h.sessions.size, sessionsBefore, 'no child session is created for the denied route');
+});
+
+test('worker token usage accumulates in live activity and is persisted on the lane at settlement', async () => {
+  const h = harness();
+  await firstLane(h);
+  const childId = h.activations[0].childId;
+  h.emit('agent/status', { agent: { id: childId }, status: 'running' });
+  h.emit('session/event', { id: childId }, { type: 'assistant/message', data: { message: { content: [{ type: 'text', text: '第一步' }] }, usage: { inputTokens: 1500, outputTokens: 300 } } });
+  h.emit('session/event', { id: childId }, { type: 'assistant/message', data: { message: { content: [{ type: 'text', text: '第二步' }] }, usage: { inputTokens: 500, outputTokens: 100 } } });
+  const live = await h.stateOf();
+  assert.deepEqual(live.lanes[0].live.usage, { inputTokens: 2000, outputTokens: 400 });
+  h.end(childId, 'completed', '完成');
+  await h.waitFor(async () => (await h.stateOf()).lanes[0].usage?.inputTokens === 2000, 'lane usage persisted');
+  const done = await h.stateOf();
+  assert.deepEqual(done.lanes[0].usage, { inputTokens: 2000, outputTokens: 400 });
+});
 
 test('one workspace has one bound main; other top-level sessions stay read-only and can only take over explicitly', async () => {
   const h = harness();

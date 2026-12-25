@@ -62,7 +62,8 @@ test('live progress exposes only bounded assistant text, phase, tool name and el
   assert.ok(snap.text.length <= 1800);
   const serialized = JSON.stringify(snap);
   assert.doesNotMatch(serialized, /SECRET|do-not-show/);
-  assert.deepEqual(Object.keys(snap).sort(), ['elapsedMs', 'phase', 'startedAt', 'text', 'tool', 'updatedAt']);
+  assert.deepEqual(Object.keys(snap).sort(), ['elapsedMs', 'phase', 'startedAt', 'text', 'tool', 'updatedAt', 'usage']);
+  assert.deepEqual(snap.usage, { inputTokens: 0, outputTokens: 0 });
 
   let continued = false;
   const result = await ctx.call('tools/execute', { agent: { id: 'child-1' }, name: 'read_file', arguments: { token: 'do-not-show' } }, async () => {
@@ -77,10 +78,14 @@ test('live progress exposes only bounded assistant text, phase, tool name and el
   assert.equal(live.snapshot('child-1').phase, 'tool-result');
   assert.doesNotMatch(JSON.stringify(live.snapshot('child-1')), /tool output/);
 
-  ctx.call('session/event', { id: 'child-1' }, { type: 'assistant/message', data: { message: { content: [{ type: 'text', text: '已定位到登录校验的位置' }] } } });
+  ctx.call('session/event', { id: 'child-1' }, { type: 'assistant/message', data: { message: { content: [{ type: 'text', text: '已定位到登录校验的位置' }] }, usage: { inputTokens: 1200, outputTokens: 340 } } });
   snap = live.snapshot('child-1');
   assert.equal(snap.phase, 'writing');
   assert.equal(snap.text, '已定位到登录校验的位置');
+  assert.deepEqual(snap.usage, { inputTokens: 1200, outputTokens: 340 });
+  ctx.call('session/event', { id: 'child-1' }, { type: 'assistant/message', data: { message: { content: [{ type: 'text', text: '继续核对' }] }, usage: { inputTokens: 800, outputTokens: 160 } } });
+  assert.deepEqual(live.snapshot('child-1').usage, { inputTokens: 2000, outputTokens: 500 }, 'assistant/message usage accumulates across steps');
+  assert.doesNotMatch(JSON.stringify(live.snapshot('child-1')), /1200|340/, 'snapshot carries only totals, not per-step payloads');
   ctx.call('agent/status', { agent: { id: 'child-1' }, status: 'idle' });
   assert.equal(live.snapshot('child-1').phase, 'finishing');
 

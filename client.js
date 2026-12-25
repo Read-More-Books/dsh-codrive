@@ -574,6 +574,7 @@ window.__ModuleLoader__.load({
 .cdv-live b{font-weight:650;color:#3554d1;}
 .cdv-live-tool{font-size:11.5px;padding:1px 6px;border-radius:5px;background:rgba(77,107,254,.11);color:#3554d1;}
 .cdv-live-elapsed{margin-left:auto;font-size:11px;color:var(--dsw-alias-label-tertiary,#8a94a3);font-variant-numeric:tabular-nums;}
+.cdv-live-usage{font-size:11px;color:var(--dsw-alias-label-tertiary,#8a94a3);font-variant-numeric:tabular-nums;white-space:nowrap;}
 .cdv-live-text{flex-basis:100%;white-space:pre-wrap;overflow-wrap:anywhere;max-height:5em;overflow:auto;color:var(--dsw-alias-label-primary,#1f2328);}
 .cdv-lane-meta{display:flex;align-items:center;gap:6px;flex-wrap:wrap;font-size:11.5px;line-height:1.5;color:var(--dsw-alias-label-tertiary,#8a94a3);}
 .cdv-reuse-history{margin-top:7px;padding:7px 9px;border-radius:8px;border:1px dashed rgba(96,165,250,.38);background:rgba(59,130,246,.055);font-size:11.5px;line-height:1.6;color:var(--dsw-alias-label-secondary,#57606a);}
@@ -1957,6 +1958,16 @@ window.__ModuleLoader__.load({
       const s = String(value || '');
       return s.length > max ? `${s.slice(0, max)}…（完整内容见共享简报或原会话）` : s;
     }
+    function fmtTokens(value) {
+      const n = Math.max(0, Math.floor(Number(value) || 0));
+      return n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n);
+    }
+    function tokenUsageText(usage) {
+      if (!usage || typeof usage !== 'object') return '';
+      const input = Math.max(0, Math.floor(Number(usage.inputTokens) || 0));
+      const output = Math.max(0, Math.floor(Number(usage.outputTokens) || 0));
+      return input || output ? `Token 入 ${fmtTokens(input)} / 出 ${fmtTokens(output)}` : '';
+    }
     function acceptanceInvalidReason(reason) {
       return reason === 'requirement_removed' ? '需求已撤回'
         : reason === 'criterion_changed' ? '验收口径已变化'
@@ -2794,6 +2805,7 @@ window.__ModuleLoader__.load({
                     h('b', null, livePhase),
                     live.tool && h('span', { className: 'cdv-live-tool' }, live.tool),
                     h('span', { className: 'cdv-live-elapsed' }, liveSeconds < 60 ? `${liveSeconds}s` : `${Math.floor(liveSeconds / 60)}m ${liveSeconds % 60}s`),
+                    tokenUsageText(live.usage) && h('span', { className: 'cdv-live-usage', 'data-testid': `lane-live-usage-${lane.id}` }, tokenUsageText(live.usage)),
                     live.text && h('span', { className: 'cdv-live-text' }, live.text),
                   ),
                   lane.acceptance && h('div', { className: 'cdv-hint' }, `验收条件：${lane.acceptance}`),
@@ -2820,6 +2832,7 @@ window.__ModuleLoader__.load({
                     waitingFor && h('span', null, status === 'parked' ? `等待 ${waitingFor} 完成后自动启动` : `依赖：${waitingFor}`),
                     status === 'parked' && lane.parkReason === 'manual' && h('span', null, '已暂停，保留上下文，可随时恢复'),
                     lane.runCount > 0 && h('span', null, `已推进 ${lane.runCount} 轮`),
+                    tokenUsageText(lane.usage) && h('span', { 'data-testid': `lane-usage-${lane.id}` }, `本任务 ${tokenUsageText(lane.usage)}`),
                     lane.updatedAt && h('span', { title: fullTime(lane.updatedAt) }, `更新于 ${fmtTime(lane.updatedAt)}`),
                   ),
                   lane.parkNote && h('div', { className: 'cdv-lane-note' }, `挂起说明：${lane.parkNote}`),
@@ -3530,8 +3543,10 @@ window.__ModuleLoader__.load({
       const [busy, setBusy] = useState('');
       const [overrideText, setOverrideText] = useState('');
       const [dictionaryTerm, setDictionaryTerm] = useState('');
+      const [workerRouteDraft, setWorkerRouteDraft] = useState({ provider: '', model: '', maxTokens: '', effort: '' });
       const [confirmAuto, setConfirmAuto] = useState(false);
       const dirty = useRef(false);
+      const routeDirty = useRef(false);
       const { update, updateBusy, downloadBusy, checkUpdate, downloadUpdate } = useUpdateStatus();
       const refresh = useCallback(async () => {
         const id = LAST_SESSION.id || '';
@@ -3542,6 +3557,15 @@ window.__ModuleLoader__.load({
           setError('');
           const workspace = data.settings && data.settings.workspace;
           if (!dirty.current) setOverrideText((workspace && workspace.override) || '');
+          const route = data.settings && data.settings.workerRoute;
+          if (!routeDirty.current) {
+            setWorkerRouteDraft({
+              provider: (route && route.provider) || '',
+              model: (route && route.model) || '',
+              maxTokens: route && route.maxTokens !== undefined ? String(route.maxTokens) : '',
+              effort: (route && route.effort) || '',
+            });
+          }
         } catch (e) {
           setError((e && e.message) || String(e));
         }
@@ -3622,6 +3646,55 @@ window.__ModuleLoader__.load({
           setBusy('');
         }
       };
+      const saveWorkerRoute = async (payload, message) => {
+        if (busy) return;
+        setBusy('workerRoute');
+        setFlash(null);
+        try {
+          const data = await call(LAST_SESSION.id || sessionId || '', 'set_settings', { workerRoute: payload });
+          setSettings(data.settings);
+          routeDirty.current = false;
+          const route = data.settings && data.settings.workerRoute;
+          setWorkerRouteDraft({
+            provider: (route && route.provider) || '',
+            model: (route && route.model) || '',
+            maxTokens: route && route.maxTokens !== undefined ? String(route.maxTokens) : '',
+            effort: (route && route.effort) || '',
+          });
+          setFlash({ tone: 'ok', text: message });
+          if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
+            window.dispatchEvent(new CustomEvent('codrive:settings', { detail: data.settings }));
+          }
+        } catch (e) {
+          setError((e && e.message) || String(e));
+        } finally {
+          setBusy('');
+        }
+      };
+      const submitWorkerRoute = async () => {
+        const provider = workerRouteDraft.provider.trim();
+        const model = workerRouteDraft.model.trim();
+        const effort = workerRouteDraft.effort.trim();
+        const rawMax = String(workerRouteDraft.maxTokens || '').trim();
+        if ((provider && !model) || (!provider && model)) {
+          setFlash({ tone: 'bad', text: 'provider 与 model 需同时填写，或同时留空以沿用主会话。' });
+          return;
+        }
+        let maxTokens;
+        if (rawMax) {
+          const n = Number(rawMax);
+          if (!Number.isInteger(n) || n < 1 || n > 2000000) {
+            setFlash({ tone: 'bad', text: 'maxTokens 必须是 1–2000000 的整数，或留空。' });
+            return;
+          }
+          maxTokens = n;
+        }
+        const next = { provider, model, effort, ...(maxTokens !== undefined ? { maxTokens } : {}) };
+        const custom = Boolean(provider || maxTokens !== undefined || effort);
+        await saveWorkerRoute(next, custom
+          ? '已保存员工模型路由：新派发的员工将使用该路由；复用原员工沿用其原会话与路由。'
+          : '已清空员工模型路由：新派发的员工重新沿用主会话。');
+      };
       const applyOverride = async (folder) => {
         if (!sessionId) return;
         setBusy('workspace');
@@ -3672,6 +3745,7 @@ window.__ModuleLoader__.load({
       const paused = Boolean(settings && settings.paused);
       const workspace = settings && settings.workspace;
       const mode = settings && settings.policy ? settings.policy.mode : null;
+      const workerRoute = settings && settings.workerRoute ? settings.workerRoute : null;
       const updateStatus = (update && update.status) || 'checking';
       const currentVersion = (update && update.currentVersion) || '';
       const latestVersion = (update && update.latestVersion) || '';
@@ -3738,6 +3812,23 @@ window.__ModuleLoader__.load({
               ),
             ) : null,
           ) : h('div', { className: 'cdv-settings-muted' }, '尚未定位到活动会话。先在任意会话中打开共驾台，再回到这里设置。'),
+        ),
+        h('div', { className: 'cdv-settings-card', 'data-tone': workerRoute ? 'green' : 'blue', 'data-testid': 'settings-worker-route' },
+          h('div', { className: 'cdv-settings-title' }, '员工模型路由', h('span', { className: 'cdv-settings-badge', 'data-tone': workerRoute ? 'green' : 'blue' }, workerRoute ? '已自定义' : '沿用主会话')),
+          h('div', { className: 'cdv-settings-desc' }, '默认情况下，共驾台派发的员工沿用主会话的模型与思考强度。可为之后新派发的员工指定更省成本的模型、单次输出上限或推理强度（如 off / high / max，具体取值由模型适配器定义）；复用原员工时沿用其既有会话路由。provider 与 model 需同时填写，且若宿主开启了「允许 Agent 为 Subagent 选择模型」，该路由必须在宿主授权清单内；留空即保持继承主会话。'),
+          h('div', { className: 'cdv-settings-row' },
+            h('input', { type: 'text', className: 'cdv-settings-input', 'data-testid': 'settings-worker-provider', 'aria-label': '员工模型 provider', placeholder: 'provider（如 deepseek-official）', value: workerRouteDraft.provider, disabled: busy === 'workerRoute', maxLength: 200, onChange: (event) => { routeDirty.current = true; setWorkerRouteDraft((prev) => ({ ...prev, provider: event.target.value })); } }),
+            h('input', { type: 'text', className: 'cdv-settings-input', 'data-testid': 'settings-worker-model', 'aria-label': '员工模型 model', placeholder: 'model（如 deepseek-chat）', value: workerRouteDraft.model, disabled: busy === 'workerRoute', maxLength: 200, onChange: (event) => { routeDirty.current = true; setWorkerRouteDraft((prev) => ({ ...prev, model: event.target.value })); } }),
+          ),
+          h('div', { className: 'cdv-settings-row' },
+            h('input', { type: 'number', className: 'cdv-settings-input', 'data-testid': 'settings-worker-max-tokens', 'aria-label': '员工单次输出 token 上限', placeholder: 'maxTokens（可选，1–2000000）', min: 1, max: 2000000, step: 1, value: workerRouteDraft.maxTokens, disabled: busy === 'workerRoute', onChange: (event) => { routeDirty.current = true; setWorkerRouteDraft((prev) => ({ ...prev, maxTokens: event.target.value })); } }),
+            h('input', { type: 'text', className: 'cdv-settings-input', 'data-testid': 'settings-worker-effort', 'aria-label': '员工思考强度', placeholder: 'effort（可选，如 off / high / max）', value: workerRouteDraft.effort, disabled: busy === 'workerRoute', maxLength: 32, onChange: (event) => { routeDirty.current = true; setWorkerRouteDraft((prev) => ({ ...prev, effort: event.target.value })); } }),
+          ),
+          h('div', { className: 'cdv-settings-row' },
+            h('button', { type: 'button', className: 'cdv-settings-btn', 'data-tone': 'violet', 'data-testid': 'settings-worker-route-save', disabled: busy === 'workerRoute', onClick: submitWorkerRoute }, busy === 'workerRoute' ? '正在保存…' : '保存员工路由'),
+            h('button', { type: 'button', className: 'cdv-settings-btn', 'data-testid': 'settings-worker-route-clear', disabled: busy === 'workerRoute' || !workerRoute, onClick: () => saveWorkerRoute(null, '已清除员工模型路由：新派发的员工重新沿用主会话。') }, '恢复沿用主会话'),
+            workerRoute && h('span', { className: 'cdv-settings-muted' }, `当前：${workerRoute.provider}/${workerRoute.model}${workerRoute.maxTokens !== undefined ? ` · maxTokens ${workerRoute.maxTokens}` : ''}${workerRoute.effort ? ` · effort ${workerRoute.effort}` : ''}`),
+          ),
         ),
         h('div', { className: 'cdv-settings-card', 'data-tone': 'violet' },
           h('div', { className: 'cdv-settings-title' }, '最近动态显示条数', h('span', { className: 'cdv-settings-badge', 'data-tone': 'blue' }, `当前 ${(settings && settings.eventLimit) || 10} 条`)),

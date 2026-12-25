@@ -59,6 +59,7 @@ function finishAccepted(store, ws, lane, { evidence = '旧验收：真实截图�
   }, { role: 'agent', name: `原员工-${lane.id}`, sessionId: `child-${lane.id}` });
   store.patchLane(ws, lane.id, {
     status: 'done', endedAt: '2026-12-24T10:05:00.000Z', lastOutput: output,
+    usage: { inputTokens: 1200, outputTokens: 300 },
     resultStatus: 'accepted', verificationStatus: 'accepted',
     verification: {
       verdict: 'accepted', summary: '旧验收结论', evidence,
@@ -95,6 +96,7 @@ test('reuse keeps the original lane and worker, archives the accepted round, and
   for (const field of ['verification', 'checkpoint', 'lastReuse']) assert.ok(field === 'lastReuse' || claimed.lane[field] === null, `${field} reset`);
   assert.equal(claimed.lane.verificationStatus, 'pending');
   assert.equal(claimed.lane.resultStatus, null);
+  assert.equal(claimed.lane.usage, null, 'previous round token usage is cleared from the live lane');
   assert.equal(claimed.lane.lastOutput, '');
   assert.equal(claimed.lane.lastError, '');
   assert.equal(claimed.lane.endedAt, null);
@@ -117,6 +119,7 @@ test('reuse keeps the original lane and worker, archives the accepted round, and
   assert.equal(archived.verificationStatus, 'accepted');
   assert.equal(archived.resultStatus, 'accepted');
   assert.equal(archived.lastOutput, '旧任务完成汇报');
+  assert.deepEqual(archived.usage, { inputTokens: 1200, outputTokens: 300 });
   assert.equal(archived.verification.summary, '旧验收结论');
   assert.equal(archived.verification.evidence, '旧验收：真实截图与单测日志');
   assert.deepEqual(archived.verification.checks, before.verification.checks);

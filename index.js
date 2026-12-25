@@ -38,7 +38,7 @@ import { analyzeRequest } from './lib/intake.js';
 import { recoverHumanLedger } from './lib/human-ledger.js';
 import { deriveAttention } from './lib/attention.js';
 import { createInputReviews, requestInputReview, requestPlanReview } from './lib/input-review.js';
-import { createContinuity, deliveryGate, postReviewContext, reviewFailure } from './lib/continuity.js';
+import { createContinuity, deliveryGate, postReviewContext, postReviewSpecSummary, reviewFailure, shouldSkipPlanReview } from './lib/continuity.js';
 import { createLiveActivity, attachLiveActivity } from './lib/live-activity.js';
 import { attachPrimaryToolGuard } from './lib/primary-policy.js';
 import {
@@ -509,6 +509,43 @@ function clearRootRetry(ctx, workspace, rootSessionId) {
   if (timer) clearTimeout(timer);
   maps.delete(base); maps.delete(`${base}:count`); maps.delete(`${base}:timer`);
 }
+function allowedWorkerRoutes(ctx) {
+  const selection = service(ctx, 'subagentModelSelection');
+  if (!selection) return undefined;
+  try {
+    if (typeof selection.allowedRoutes === 'function') return selection.allowedRoutes();
+    if (typeof selection.current === 'function') {
+      const current = selection.current();
+      return current && current.enabled === true && Array.isArray(current.allowedModels) ? current.allowedModels : undefined;
+    }
+  } catch (error) {
+    throw new Error(`读取宿主的子 Agent 模型授权清单失败：${errText(error)}`);
+  }
+  return undefined;
+}
+
+/** Optional worker route from settings; never guessed, validated by the host. */
+function workerAgentOptions(ctx, prefs, spawnProvider) {
+  const route = prefs?.workerRoute;
+  if (!route) return undefined;
+  if (spawnProvider && spawnProvider.capabilities && spawnProvider.capabilities.agentOptions === false) {
+    throw new Error('当前 spawn 子 Agent 后端不支持 agentOptions，无法应用员工模型路由；请留空沿用主会话');
+  }
+  const options = {};
+  if (route.provider && route.model) {
+    const allowed = allowedWorkerRoutes(ctx);
+    if (Array.isArray(allowed) && !allowed.some((item) => item && item.provider === route.provider && item.model === route.model)) {
+      const names = allowed.map((item) => (item ? `${item.provider}/${item.model}` : '')).filter(Boolean).join('、') || '（无）';
+      throw new Error(`员工模型路由 ${route.provider}/${route.model} 未在宿主「允许 Agent 为 Subagent 选择模型」授权清单内（允许：${names}）；请调整设置或留空沿用主会话`);
+    }
+    options.provider = route.provider;
+    options.model = route.model;
+  }
+  if (route.maxTokens !== undefined) options.maxTokens = route.maxTokens;
+  if (route.effort) options.reasoningEffort = route.effort;
+  return Object.keys(options).length ? options : undefined;
+}
+
 /** Start one ready lane as a real continuable DSH child Agent. */
 async function startLane(ctx, store, workspace, laneId) {
   let state = store.load(workspace);
@@ -534,6 +571,7 @@ async function startLane(ctx, store, workspace, laneId) {
     if (!rootWorkspace || rootWorkspace.key !== workspace.key) throw new Error('原会话已不属于这个工作区');
     const provider = typeof runtime.getProvider === 'function' ? runtime.getProvider('spawn') : undefined;
     if (!provider) throw new Error('当前宿主没有可用的 spawn 子 Agent 后端');
+    const agentOptions = workerAgentOptions(ctx, prefsOf(ctx), provider);
     let promptText = workerPrompt(lane, workspace, state);
     const pending = (lane.updates || []).filter((u) => !u.delivered);
     if (pending.length) promptText += `\n\n【用户随后追加的指示（按时间顺序，仍然有效）】\n${pending.map((u) => `- ${u.text}`).join('\n')}`;
@@ -543,6 +581,7 @@ async function startLane(ctx, store, workspace, laneId) {
       label: `共驾台 · ${String(lane.title).slice(0, 64)}`,
       parent: root,
       prompt: [{ type: 'text', text: promptText }],
+      ...(agentOptions ? { agentOptions } : {}),
       signal: AbortSignal.timeout(120_000),
       // Parent-delivered local children are cataloged by DSH: the host sends
       // the employee's final report/settlement back to this main session and
@@ -554,7 +593,7 @@ async function startLane(ctx, store, workspace, laneId) {
     // Only a host-accepted activation becomes running. The employee id and
     // truthful running state are persisted together; a failed/timed-out call
     // never leaves a fake running lane behind.
-    store.patchLane(workspace, laneId, { status: 'running', parkReason: null, runCount: priorRuns + 1, startedAt, endedAt: null, lastError: '', ownerSessionId: activation.childId, ownerName: activation.name || activation.childId }, `${laneId} 正在推进：${lane.title}`);
+    store.patchLane(workspace, laneId, { status: 'running', parkReason: null, runCount: priorRuns + 1, startedAt, endedAt: null, lastError: '', ownerSessionId: activation.childId, ownerName: activation.name || activation.childId, usage: null }, `${laneId} 正在推进：${lane.title}`);
     for (const item of pending) store.markLaneUpdateDelivered(workspace, laneId, item.id);
     clearRootRetry(ctx, workspace, lane.rootSessionId);
     return activation;
@@ -858,10 +897,11 @@ async function startRouter(ctx, store, workspace, utteranceId) {
 }
 
 /** Receives official runtime facts; updates durable lanes and unlocks dependents. */
-async function onSubagentFinished(ctx, store, info) {
+async function onSubagentFinished(ctx, store, info, meta = {}) {
   const parent = liveAgent(ctx, info.parentSessionId);
   const workspace = parent ? workspaceForAgent(ctx, parent) : null;
   if (!workspace) return;
+  const usage = meta && meta.usage && typeof meta.usage === 'object' ? meta.usage : null;
   const state = store.load(workspace);
   const routerUtterance = state.utterances.find((u) => u.routerSessionId === info.id);
   if (routerUtterance) {
@@ -894,6 +934,7 @@ async function onSubagentFinished(ctx, store, info) {
     try {
       store.patchLane(workspace, lane.id, {
         status: 'ready', parkReason: null, ownerSessionId: null, ownerName: null,
+        ...(usage ? { usage } : {}),
         endedAt: null, lastError: '', lastOutput: `执行者 r${lane.runCount || 1} 已交接；新执行者将从交接点 v${lane.checkpoint?.revision || '?'} 继续。`,
       }, `${lane.id} 交接中：旧执行者已结束，正在启动全新执行者`);
       const admitted = await startLane(ctx, store, workspace, lane.id);
@@ -909,16 +950,16 @@ async function onSubagentFinished(ctx, store, info) {
   }
   if (info.stopReason === 'completed') {
     const output = outputText(info.lastAssistantMessage).slice(0, LIMITS.laneOutput);
-    store.patchLane(workspace, lane.id, { status: 'done', resultStatus: 'completed', verificationStatus: 'pending', verification: null, lastOutput: output || '（Agent 完成了本轮，没有文本摘要）', lastError: '', endedAt: new Date().toISOString() }, `${lane.id} 自报完成，待主会话验收：${lane.title}`);
+    store.patchLane(workspace, lane.id, { status: 'done', resultStatus: 'completed', verificationStatus: 'pending', verification: null, ...(usage ? { usage } : {}), lastOutput: output || '（Agent 完成了本轮，没有文本摘要）', lastError: '', endedAt: new Date().toISOString() }, `${lane.id} 自报完成，待主会话验收：${lane.title}`);
     // Coordination is kept out of the human conversation transcript. The
     // outstanding verification stays visible in the live digest and UI; the
     // single main session checks it on its next turn or when the human asks.
     logWarn(ctx, `[codrive] ${lane.id} 已自报完成，等待主会话验收（不向用户对话注入协调消息）。`);
   } else if (info.stopReason === 'aborted') {
-    store.patchLane(workspace, lane.id, { status: 'failed', resultStatus: 'aborted', verificationStatus: 'pending', lastError: '执行被中止（可继续以恢复）', endedAt: new Date().toISOString() }, `${lane.id} 被中止：${lane.title}`);
+    store.patchLane(workspace, lane.id, { status: 'failed', resultStatus: 'aborted', verificationStatus: 'pending', ...(usage ? { usage } : {}), lastError: '执行被中止（可继续以恢复）', endedAt: new Date().toISOString() }, `${lane.id} 被中止：${lane.title}`);
   } else {
     const tail = outputText(info.lastAssistantMessage).slice(0, 500);
-    store.patchLane(workspace, lane.id, { status: 'failed', resultStatus: 'failed', verificationStatus: 'pending', lastError: `子 Agent 结束：${info.stopReason || 'unknown'}${tail ? ` · ${tail}` : ''}`, endedAt: new Date().toISOString() }, `${lane.id} 未完成：${info.stopReason || 'unknown'}`);
+    store.patchLane(workspace, lane.id, { status: 'failed', resultStatus: 'failed', verificationStatus: 'pending', ...(usage ? { usage } : {}), lastError: `子 Agent 结束：${info.stopReason || 'unknown'}${tail ? ` · ${tail}` : ''}`, endedAt: new Date().toISOString() }, `${lane.id} 未完成：${info.stopReason || 'unknown'}`);
   }
   // Completed, failed, cancelled or partially aborted: any release of this
   // slot gives queued siblings (including other independent roots) a chance.
@@ -967,6 +1008,7 @@ function settingsPayload(ctx, prefs, store, sessionId) {
     userDictionary: raw.userDictionary.slice(),
     userDictionaryMax: 100,
     userDictionaryTermMax: 40,
+    workerRoute: raw.workerRoute ? { ...raw.workerRoute } : null,
     paused: isSessionPaused(ctx, sessionId),
     updatedAt: raw.updatedAt || null,
     workspace: report,
@@ -1124,6 +1166,9 @@ function onInboxInserted(ctx, prefs, store, journal, continuity, { agent, messag
     // after-the-fact plan review against the original accepted message.
     const state = store.load(workspace);
     if (!state.goal?.text && !(state.lanes || []).length && !(c.specs || []).length) return;
+    // Content-free acknowledgements cannot change the plan; skip the extra
+    // background model call instead of billing a review turn for them.
+    if (shouldSkipPlanReview(raw)) return;
     const messageId = typeof message.id === 'string' && message.id ? message.id : `anon-${Date.now()}`;
     const saved = continuity.beginReview(workspace, messageId, raw, { ownerSessionId: agent.id });
     if (saved.duplicate) return;
@@ -1134,7 +1179,9 @@ function onInboxInserted(ctx, prefs, store, journal, continuity, { agent, messag
         // Context assembly is inside the guarded background task too: after
         // beginReview persisted "reviewing", even a setup failure must reach
         // finally and seal the row instead of waiting for a later host boot.
-        const context = `${postReviewContext(state, raw)}\n当前活设计：${JSON.stringify(currentSpec(c) || null).slice(0, 6000)}`;
+        // A bounded plain-text spec summary replaces the old 6000-char JSON
+        // dump; only active requirements/goals/constraints matter here.
+        const context = `${postReviewContext(state, raw)}\n当前活设计：${postReviewSpecSummary(currentSpec(c))}`;
         const controller = new AbortController();
         const limit = new Promise((_, reject) => {
           watchdog = setTimeout(() => {
@@ -1221,7 +1268,7 @@ async function rpc(ctx, prefs, store, journal, method, body, onUpdateIntervalCha
     if (body.eventLimit !== undefined && !EVENT_LIMITS.includes(Number(body.eventLimit))) throw new CoDriveError('INVALID_FIELD', `最近动态条数只能从 ${EVENT_LIMITS.join(' / ')} 中选择`);
     if (body.updateCheckMinutes !== undefined && !UPDATE_CHECK_MINUTES.includes(Number(body.updateCheckMinutes))) throw new CoDriveError('INVALID_FIELD', `自动检查更新间隔只能从 ${UPDATE_CHECK_MINUTES.join(' / ')} 分钟中选择`);
     if (body.userDictionary !== undefined && !Array.isArray(body.userDictionary)) throw new CoDriveError('INVALID_FIELD', '用户词典必须是词语列表');
-    if (body.enabled === undefined && body.eventLimit === undefined && body.updateCheckMinutes === undefined && body.userDictionary === undefined) throw new CoDriveError('INVALID_FIELD', 'enabled、eventLimit、updateCheckMinutes 或 userDictionary 至少提供一个');
+    if (body.enabled === undefined && body.eventLimit === undefined && body.updateCheckMinutes === undefined && body.userDictionary === undefined && body.workerRoute === undefined) throw new CoDriveError('INVALID_FIELD', 'enabled、eventLimit、updateCheckMinutes、userDictionary 或 workerRoute 至少提供一个');
     if (body.enabled !== undefined) prefs.setEnabled(body.enabled);
     if (body.eventLimit !== undefined) prefs.setEventLimit(Number(body.eventLimit));
     if (body.updateCheckMinutes !== undefined) {
@@ -1233,6 +1280,17 @@ async function rpc(ctx, prefs, store, journal, method, body, onUpdateIntervalCha
         prefs.setUserDictionary(body.userDictionary);
       } catch {
         throw new CoDriveError('INVALID_FIELD', '每个词典词语需为 1–40 个字符、最多 100 个，且不能重复');
+      }
+    }
+    if (body.workerRoute !== undefined) {
+      try {
+        prefs.setWorkerRoute(body.workerRoute);
+      } catch (error) {
+        const code = error instanceof RangeError ? error.message : '';
+        const detail = code === 'WORKER_ROUTE_PAIR_REQUIRED' ? 'provider 与 model 必须同时填写或同时留空'
+          : code === 'WORKER_ROUTE_MAX_TOKENS_INVALID' ? 'maxTokens 必须是 1–2000000 的整数'
+          : 'provider/model/effort 需为长度受限的非空字符串，或整体留空沿用主会话';
+        throw new CoDriveError('INVALID_FIELD', `员工模型路由无效：${detail}`);
       }
     }
     return { settings: settingsPayload(ctx, prefs, store, body.sessionId) };
@@ -2715,9 +2773,11 @@ export function apply(ctx, config = {}) {
     const detachLive = attachLiveActivity(ctx, live, { enabled: () => prefs.enabled });
     ctx.on('agent/inbox/inserted', (payload) => onInboxInserted(ctx, prefs, store, journal, continuity, payload));
     ctx.on('subagent/end', (info) => {
+      const snapshot = live.snapshot(info.id);
+      const usage = snapshot && snapshot.usage ? { ...snapshot.usage } : null;
       live.finish(info);
       if (!prefs.enabled) return;
-      void onSubagentFinished(ctx, store, info).catch((error) => logWarn(ctx, '[codrive] 处理 subagent/end 失败:', errText(error)));
+      void onSubagentFinished(ctx, store, info, { usage }).catch((error) => logWarn(ctx, '[codrive] 处理 subagent/end 失败:', errText(error)));
     });
     if (typeof detachLive === 'function' && typeof ctx.effect === 'function') ctx.effect(() => detachLive);
   }

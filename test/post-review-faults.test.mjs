@@ -410,6 +410,29 @@ test('real inbox review failures end unavailable/interrupted, keep dispatch non-
   } finally { env.cleanup(); }
 });
 
+test('content-free acknowledgements skip the background review model call and leave no review row', async () => {
+  const env = createEnv();
+  try {
+    const host = env.attach();
+    const goal = await post(host.route, 'set_goal', { sessionId: 'sess-a', text: '保持当前计划' });
+    assert.equal(goal.status, 200, JSON.stringify(goal.json));
+    env.setBehavior(async function* () {
+      yield { type: 'text-delta', text: '{"needsChoice":false,"summary":"一致"}' };
+      yield { type: 'finish', reason: { kind: 'stop' } };
+    });
+    for (const id of ['msg-ack-1', 'msg-ack-2']) {
+      emitReview(host, env, id, id === 'msg-ack-1' ? '好的' : '收到啦！');
+    }
+    await delay(60);
+    assert.equal(env.model.calls, 0, 'trivial acknowledgements never call the review model');
+    assert.equal((await view(host)).postReviews.length, 0, 'no reviewing row is left behind');
+    emitReview(host, env, 'msg-real', '取消当前计划');
+    const reviewed = await untilReview(host, 'msg-real', (r) => r.status === 'passed', 'substantive review still runs');
+    assert.equal(env.model.calls, 1);
+    assert.equal(reviewed.review.raw, '取消当前计划');
+  } finally { env.cleanup(); }
+});
+
 test('a new host generation seals the orphan as interrupted without replay billing, ignores the old late result, and keeps its own reviewing row alive', async () => {
   const env = createEnv();
   try {
