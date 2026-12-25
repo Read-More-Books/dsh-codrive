@@ -61,6 +61,7 @@ import { createCostControl, estimateInputTokens, budgetLabel, normalizeUsage, RE
 import { agentOptionsForRoute, chooseContextMode, describeRoute, resolveRoute, routeFingerprint, sameRoute, validatePresetName } from './lib/task-routing.js';
 import { defaultRoleForLane, normalizeRole, ROLE_NAMES } from './lib/worker-roles.js';
 import { createVerifyGate, formatGateResult } from './lib/verify-gate.js';
+import { resolveRuntimeSession, reconcilePersistedOwnership } from './lib/usage-ownership.js';
 
 export const name = 'dsh-codrive';
 export const inject = ['tools', 'systemPrompt', 'webServer'];
@@ -383,7 +384,7 @@ function costOf(ctx) { return COST_CONTROLS.get(ctx) || null; }
 function noteRuntimeSession(ctx, sessionId, details) {
   const rt = COST_RUNTIME.get(ctx);
   if (!rt || typeof sessionId !== 'string' || !sessionId) return;
-  rt.sessions.set(sessionId, { ...(rt.sessions.get(sessionId) || {}), ...details });
+  rt.sessions.set(sessionId, resolveRuntimeSession(rt, sessionId, details));
   if (rt.sessions.size > 1000) rt.sessions.delete(rt.sessions.keys().next().value);
 }
 
@@ -441,6 +442,15 @@ function observeSessionEvent(ctx, session, event) {
     const workspace = workspaceForAgent(ctx, agent);
     if (!workspace) return;
     info = { role: 'main', trigger: 'host-session', workspace };
+  }
+  // A reloaded plugin has an empty in-memory Map. The persisted lane owner
+  // is authoritative for any update/reuse/resume of its existing employee.
+  info = resolveRuntimeSession(rt, sessionId, info);
+  if (!info.role || !info.workspace) {
+    const agent = liveAgent(ctx, sessionId) || session;
+    const workspace = workspaceForAgent(ctx, agent);
+    if (!workspace) return;
+    info = { ...info, role: 'main', trigger: 'host-session', workspace };
   }
   if (type === 'assistant/message') {
     const rawUsage = data.usage || data.message?.usage || event.usage || {};
@@ -2724,6 +2734,12 @@ export function apply(ctx, config = {}) {
   COST_CONTROLS.set(ctx, cost);
   const costRuntime = { control: cost, store, sessions: new Map(), routerReservations: new Map(), verify: createVerifyGate({ cacheRoot: join(configRoot || defaultStateRoot(), 'cost-control', 'verify') }) };
   COST_RUNTIME.set(ctx, costRuntime);
+  try {
+    // Existing ledgers may contain employee usage booked as auxiliary by the
+    // pre-fix runtime. Repair once before any worker/aux budget is evaluated.
+    const repaired = reconcilePersistedOwnership(cost, store.root);
+    if (repaired.rowsRepaired) logWarn(ctx, `[codrive] 费用归属修复：${repaired.rowsRepaired} 行，备份 ${repaired.backups.length} 份`, JSON.stringify(repaired.lanes));
+  } catch (error) { logWarn(ctx, '[codrive] 费用归属迁移失败，保留原账本:', errText(error)); }
   ledgerConfig.set(ctx, { ...(typeof config.transcriptFile === 'string' ? { transcriptFile: config.transcriptFile } : {}), ...(typeof config.sessionsRoot === 'string' ? { sessionsRoot: config.sessionsRoot } : {}) });
   // Enforced by the host before dispatch for the bound main session only.
   // The model-direct outer PTC run_code bridge is the deliberate prompt-only

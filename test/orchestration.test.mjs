@@ -958,7 +958,7 @@ test('v0.34.1 reuse: an accepted idle employee is woken in the same lane for a r
   const sentBefore = h.sent.length;
   const started = performance.now();
   const reused = await h.tools.get('codrive_dispatch').execute({
-    utteranceId: 'u-2', action: 'reuse', targetLaneId: 'l-1', title: '错误提示中文化',
+    utteranceId: 'u-2', action: 'reuse', targetLaneId: 'l-1', title: '错误提示中文化', contextMode: 'warm',
     brief: '沿用原员工对登录页的上下文，只改错误提示为中文并补测试；不要重做已完成登录功能。',
     acceptance: '中文错误提示有对应测试且实际通过', requirementIds: ['r-2'],
     acceptanceItems: [{ id: 'zh-error-test', text: '中文错误提示的自动化测试实际通过', requirementId: 'r-2' }],
@@ -2008,7 +2008,7 @@ test('v0.35.0 in-flight reuse: cancellation during delayed done→reuse acceptan
     return accepted;
   };
   const dispatch = h.tools.get('codrive_dispatch');
-  const pending = dispatch.execute({ utteranceId: 'u-2', action: 'reuse', targetLaneId: 'l-1', title: '日志乱码修复', brief: raw, requirementIds: ['r-2'], specVersion: 'spec-v2', acceptance: '日志回归通过' }, h.execFor('sess-a'));
+  const pending = dispatch.execute({ utteranceId: 'u-2', action: 'reuse', targetLaneId: 'l-1', title: '日志乱码修复', contextMode: 'warm', brief: raw, requirementIds: ['r-2'], specVersion: 'spec-v2', acceptance: '日志回归通过' }, h.execFor('sess-a'));
   const envelope = await entered;
   assert.equal(envelope.targetId, child, 'reuse addresses the original employee, never a new activation');
   assert.ok(envelope.text.includes(raw));
@@ -2320,7 +2320,8 @@ test('task routing and fresh context: warm keeps a short related slice, auto sta
   st = await h.stateOf();
   assert.equal(st.lanes[0].status, 'done', 'rejected warm role change does not disturb the completed task');
 
-  const warmResult = await dispatch.execute(secondSlice, h.execFor('sess-a'));
+  // Warm is now opt-in. Keep this path covered without changing auto's new default.
+  const warmResult = await dispatch.execute({ ...secondSlice, contextMode: 'warm' }, h.execFor('sess-a'));
   assert.match(warmResult, /已复用原员工/);
   assert.equal(h.sent.length, 1);
   assert.equal(h.sent[0].targetId, child);

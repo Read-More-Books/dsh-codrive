@@ -8,9 +8,77 @@ import { resolveRoute, validatePresetName, agentOptionsForRoute, sameRoute, choo
 import { ROLE_NAMES, rolePromptBlock, roleTemplate, normalizeRole, defaultRoleForLane } from '../lib/worker-roles.js';
 import { workerPrompt } from '../lib/coordinator.js';
 import { fingerprintSource, summarizeOutput, createVerifyGate, formatGateResult } from '../lib/verify-gate.js';
+import { workspaceKey } from '../lib/core.js';
+import { workerIdentityForSession, resolveRuntimeSession, reconcilePersistedOwnership } from '../lib/usage-ownership.js';
 
 function temp(t, prefix = 'codrive-governance-') { const dir = mkdtempSync(join(tmpdir(), prefix)); t.after(() => rmSync(dir, { recursive: true, force: true })); return dir; }
 function code(expected) { return (error) => { assert.equal(error.code, expected); return true; }; }
+
+test('usage ownership survives reload: reuse/update/resume host events charge the real worker, never auxiliary', (t) => {
+  const base = temp(t); const stateRoot = join(base, 'workspaces'); mkdirSync(stateRoot);
+  const workspacePath = join(base, 'project'); const child = 'child-long-lived';
+  writeFileSync(join(stateRoot, 'project.json'), JSON.stringify({ workspace: workspacePath, lanes: [{
+    id: 'l-3', ownerSessionId: child, status: 'running', runCount: 4, reuseCount: 2, route: { provider: 'p', model: 'm', reasoningEffort: 'high' },
+  }] }));
+  const rt = { store: { root: stateRoot }, sessions: new Map() };
+  const identity = workerIdentityForSession(stateRoot, child);
+  assert.equal(identity.role, 'worker'); assert.equal(identity.laneId, 'l-3'); assert.equal(identity.runCount, 4);
+  assert.equal(identity.workspace.key, workspaceKey(workspacePath)); assert.equal(identity.workspace.path, workspacePath);
+  assert.deepEqual([identity.provider, identity.model, identity.effort], ['p', 'm', 'high']);
+  for (const trigger of ['reuse', 'update-wake', 'resume']) {
+    rt.sessions.clear(); // reload wipes only the in-memory registry; persisted lane owner remains
+    const info = resolveRuntimeSession(rt, child, { trigger, laneId: 'l-3', runCount: 4 });
+    assert.equal(info.role, 'worker'); assert.equal(info.trigger, trigger); assert.equal(info.workspace.key, workspaceKey(workspacePath));
+  }
+  assert.equal(resolveRuntimeSession(rt, 'router-child', { role: 'auxiliary', trigger: 'route' }).role, 'auxiliary');
+  assert.equal(resolveRuntimeSession(rt, 'root', { role: 'main' }).role, 'main');
+  const ws = identity.workspace; const c = createCostControl({ root: base }); c.setPolicy(ws, { runMaxTokens: 100 });
+  c.recordUsage(ws, { ...identity, trigger: 'reuse', usage: { inputTokens: 70, outputTokens: 31 } });
+  const summary = c.summary(ws, []);
+  assert.equal(summary.byRole.worker.tokens, 101); assert.equal(summary.auxiliary.spent, 0);
+  assert.equal(summary.auxiliary.calls, 0); assert.equal(c.load(ws).laneTotals['l-3'].tokens, 101);
+  const stop = c.checkLane(ws, { id: 'l-3', status: 'running', runCount: 4, startedAt: new Date().toISOString() });
+  assert.equal(stop.kind, 'runTokens'); assert.equal(stop.used, 101); assert.equal(stop.limit, 100);
+  c.recordUsage(ws, { role: 'unexpected-future-role', usage: { totalTokens: 17 } });
+  assert.equal(c.summary(ws, []).auxiliary.spent, 0, 'unknown roles do not consume or block auxiliary budget');
+  assert.equal(c.summary(ws, []).byRole.unattributed.tokens, 17);
+});
+
+test('persisted misattributed usage is repaired in place: original tokens kept, auxiliary released, worker hard budget restored, backup exclusive and rerun idempotent', (t) => {
+  const base = temp(t); const stateRoot = join(base, 'states'); mkdirSync(stateRoot);
+  const workspacePath = join(base, 'project'); const ws = { key: workspaceKey(workspacePath), path: workspacePath }; const child = 'actual-worker-session';
+  writeFileSync(join(stateRoot, 'project.json'), JSON.stringify({ workspace: workspacePath, lanes: [{ id: 'l-3', ownerSessionId: child, status: 'done', runCount: 2, reuseCount: 1, route: { provider: 'p', model: 'm', reasoningEffort: 'high' } }] }));
+  const c = createCostControl({ root: stateRoot }); c.setPolicy(ws, { auxMaxTokensPerDay: 800, runMaxTokens: 500 });
+  c.recordUsage(ws, { role: 'auxiliary', trigger: 'reuse', sessionId: child, runCount: 2, usage: { inputTokens: 100, cacheReadTokens: 400, outputTokens: 50, totalTokens: 550 } });
+  c.recordUsage(ws, { role: 'auxiliary', trigger: 'update-wake', sessionId: child, runCount: 2, usage: { totalTokens: 550 } });
+  c.recordUsage(ws, { role: 'auxiliary', trigger: 'plan_review', usage: { totalTokens: 90 } });
+  c.recordUsage(ws, { role: 'auxiliary', trigger: 'reuse', sessionId: 'not-a-persisted-owner', usage: { totalTokens: 80 } });
+  c.recordUsage(ws, { role: 'worker', laneId: 'l-3', trigger: 'activation', sessionId: child, runCount: 2, usage: { totalTokens: 20 } });
+  assert.equal(c.summary(ws, []).auxiliary.spent, 1270); const before = readFileSync(c.fileOf(ws));
+  const repaired = reconcilePersistedOwnership(c, stateRoot); assert.equal(repaired.rowsRepaired, 2); assert.equal(repaired.backups.length, 1);
+  const after = c.load(ws); assert.equal(c.summary(ws, []).auxiliary.spent, 170, 'only the two confirmed worker rows leave auxiliary');
+  assert.equal(after.aux.calls, 2); assert.equal(after.laneTotals['l-3'].tokens, 1120); assert.equal(after.laneTotals['l-3'].calls, 3);
+  const claimed = after.rows.filter((r) => r.role === 'worker' && r.sessionId === child); assert.equal(claimed.length, 3);
+  for (const r of claimed.slice(0, 2)) { assert.equal(r.laneId, 'l-3'); assert.equal(r.trigger === 'reuse' ? r.total : 550, 550); assert.deepEqual([r.provider, r.model, r.effort], ['p', 'm', 'high']); }
+  assert.equal(claimed[0].usage.cacheReadTokens, 400); assert.equal(claimed[0].usage.outputTokens, 50);
+  assert.equal(after.rows.filter((r) => r.trigger === 'plan_review' || r.sessionId === 'not-a-persisted-owner').every((r) => r.role === 'auxiliary'), true);
+  const stop = c.checkLane(ws, { id: 'l-3', status: 'running', runCount: 2, startedAt: new Date().toISOString() }); assert.equal(stop.kind, 'runTokens'); assert.equal(stop.used, 1120);
+  const first = readFileSync(c.fileOf(ws)); assert.deepEqual(Buffer.from(readFileSync(repaired.backups[0])), before);
+  const again = reconcilePersistedOwnership(c, stateRoot); assert.equal(again.rowsRepaired, 0); assert.equal(again.workspaces, 0); assert.deepEqual(Buffer.from(readFileSync(c.fileOf(ws))), first); assert.deepEqual(Buffer.from(readFileSync(repaired.backups[0])), before);
+});
+
+test('legacy missing-workspace employee rows move out of unknown into the real workspace; unrelated auxiliary rows stay put', (t) => {
+  const base = temp(t); const stateRoot = join(base, 'states'); mkdirSync(stateRoot); const workspacePath = join(base, 'suite');
+  const child = 'owner-child'; writeFileSync(join(stateRoot, 'state.json'), JSON.stringify({ workspace: workspacePath, lanes: [{ id: 'l-3', ownerSessionId: child, runCount: 2, route: null }] }));
+  const c = createCostControl({ root: stateRoot }); const ws = { key: workspaceKey(workspacePath), path: workspacePath }; const unknown = { key: 'unknown' };
+  c.recordUsage(unknown, { role: 'auxiliary', trigger: 'reuse', sessionId: child, runCount: 2, usage: { inputTokens: 80, cacheReadTokens: 180, outputTokens: 40, totalTokens: 300 } });
+  c.recordUsage(ws, { role: 'auxiliary', trigger: 'plan_review', usage: { totalTokens: 90 } });
+  const repaired = reconcilePersistedOwnership(c, stateRoot); assert.equal(repaired.rowsRepaired, 1); assert.equal(repaired.movedAcrossLedgers, 1); assert.equal(repaired.workspaces, 2);
+  const source = c.load(unknown); const dest = c.load(ws); assert.equal(source.rows.length, 0); assert.equal(source.aux.spent, 0); assert.equal(source.aux.calls, 0);
+  assert.deepEqual(dest.laneTotals['l-3'], { tokens: 300, calls: 1 }); assert.equal(c.summary(ws, []).auxiliary.spent, 90);
+  const moved = dest.rows.find((r) => r.sessionId === child); assert.equal(moved.role, 'worker'); assert.equal(moved.laneId, 'l-3'); assert.deepEqual(moved.usage, { inputTokens: 80, outputTokens: 40, cacheReadTokens: 180, cacheWriteTokens: 0, reasoningTokens: 0, totalTokens: 300 });
+  assert.equal(reconcilePersistedOwnership(c, stateRoot).rowsRepaired, 0); assert.equal(c.load(ws).rows.length, dest.rows.length);
+});
 
 test('cost usage: cache, uncached input and output are kept separate; reasoning is diagnostic only', () => {
   const u = normalizeUsage({ inputTokens: 100, outputTokens: 30, cacheReadTokens: 900, cacheWriteTokens: 70, reasoningTokens: 20, totalTokens: 5 });
@@ -193,16 +261,18 @@ test('task routing is strict: explicit options only, presets per workspace, no s
   assert.equal(describeRoute(p).includes('effort=high'), true);
 });
 
-test('context mode defaults to warm only for short first reuse; long history or changed role/route gets a fresh slice', () => {
+test('context mode defaults to a fresh slice for any completed run; explicit warm and changed role/route policies stay intact', () => {
   const lane = { role: 'generalist', route: null, runCount: 1, reuseCount: 0 };
-  assert.equal(chooseContextMode({ lane }), 'warm');
-  assert.equal(chooseContextMode({ lane, policy: { runMaxTokens: 100 }, runTokens: 79 }), 'warm');
+  assert.equal(chooseContextMode({ lane }), 'fresh', 'auto never resends a finished task just because prior usage rows are missing');
+  assert.equal(chooseContextMode({ lane, runTokens: 0 }), 'fresh');
+  assert.equal(chooseContextMode({ lane, policy: { runMaxTokens: 100 }, runTokens: 79 }), 'fresh');
   assert.equal(chooseContextMode({ lane, policy: { runMaxTokens: 100 }, runTokens: 80 }), 'fresh');
   assert.equal(chooseContextMode({ lane: { ...lane, runCount: 2 } }), 'fresh');
   assert.equal(chooseContextMode({ lane: { ...lane, reuseCount: 2 } }), 'fresh');
   assert.equal(chooseContextMode({ lane, requestedRole: 'tester' }), 'fresh');
   assert.throws(() => chooseContextMode({ lane, requestedRole: 'tester', mode: 'warm' }), code('ROUTE_WARM_CONFLICT'));
   assert.equal(chooseContextMode({ lane, requestedRole: 'generalist', mode: 'warm' }), 'warm');
+  assert.equal(chooseContextMode({ lane: { role: 'generalist', route: null, runCount: 0 }, mode: 'auto' }), 'warm', 'the first run has no prior chat to repeat');
   const route = { provider: 'p', model: 'm' };
   assert.equal(chooseContextMode({ lane, requestedRoute: route }), 'fresh');
   assert.throws(() => chooseContextMode({ lane, requestedRoute: route, mode: 'warm' }), code('ROUTE_WARM_CONFLICT'));
