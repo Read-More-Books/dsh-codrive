@@ -2249,6 +2249,42 @@ window.__ModuleLoader__.load({
       );
     }
 
+    function RequestDiagnostics({ sessionId }) {
+      const [open, setOpen] = useState(false);
+      const [data, setData] = useState(null);
+      const [err, setErr] = useState('');
+      useEffect(() => {
+        if (!sessionId || !open) return undefined;
+        let stopped = false;
+        const load = () => call(sessionId, 'request_diagnostics', { limit: 12 }).then((d) => {
+          if (!stopped) { setData(d); setErr(''); }
+        }).catch((e) => { if (!stopped) setErr((e && e.message) || String(e)); });
+        load();
+        const timer = setInterval(load, 15000);
+        return () => { stopped = true; clearInterval(timer); };
+      }, [sessionId, open]);
+      const pct = (v) => `${Math.round((Number(v) || 0) * 100)}%`;
+      const summary = data && data.diagnostics && data.diagnostics.summary;
+      const entries = (data && data.diagnostics && data.diagnostics.entries) || [];
+      return h('details', { className: 'cdv-card', 'data-testid': 'request-diagnostics', style: { padding: '8px 11px', fontSize: '12px' }, open },
+        h('summary', { onClick: (event) => { event.preventDefault(); setOpen((v) => !v); } }, '请求诊断（每次请求 token 与上下文构成）'),
+        open && h('div', { style: { display: 'flex', flexDirection: 'column', gap: '6px', marginTop: '6px' } },
+          err ? h('div', { className: 'cdv-hint' }, `读取诊断失败：${err}`) : null,
+          summary
+            ? h('div', { className: 'cdv-hint', 'data-testid': 'request-diagnostics-summary' },
+              `已观测 ${summary.requests} 次请求 · 平均入 ${fmtTokens(summary.avgPromptTokens)} / 出 ${fmtTokens(summary.avgOutputTokens)} · 缓存读 ${pct(summary.cacheReadShare)} · 构成：固定 ${pct(summary.categoryShares.fixed)} / 历史 ${pct(summary.categoryShares.history)} / 账本 ${pct(summary.categoryShares.ledger)} / 文件 ${pct(summary.categoryShares.files)}${summary.estimatedCount ? ` · 含 ${summary.estimatedCount} 次估算（适配器未回报 usage）` : ''}`)
+            : h('div', { className: 'cdv-hint' }, '暂无请求记录；发起一次模型调用后这里会显示。'),
+          entries.map((entry) => h('div', { key: entry.id, className: 'cdv-checkpoint', 'data-testid': `request-diag-${entry.id}`, style: { fontSize: '11.5px', lineHeight: '1.55' } },
+            h('b', null, `${fmtTime(entry.startedAt)} · ${entry.purpose} · ${entry.provider}/${entry.model}`),
+            h('span', null, `入 ${entry.estimated ? '≈' : ''}${fmtTokens(entry.promptTokens)}${entry.cacheReadTokens ? `（缓存读 ${fmtTokens(entry.cacheReadTokens)}）` : ''} / 出 ${entry.estimated ? '≈' : ''}${fmtTokens(entry.outputTokens)} · ${entry.durationMs}ms · ${entry.status}${entry.finishReason ? `/${entry.finishReason}` : ''}`),
+            h('span', null, `构成：固定 ${pct(entry.composition.shares.fixed)} · 历史 ${pct(entry.composition.shares.history)} · 账本 ${pct(entry.composition.shares.ledger)} · 文件 ${pct(entry.composition.shares.files)}（${fmtTokens(entry.composition.totalChars)} 字符）`),
+            entry.error && h('span', null, `错误：${entry.error}`),
+          )),
+          data && data.fileBudget && h('div', { className: 'cdv-hint' }, `插件文件读取：缓存命中 ${data.fileBudget.cacheHits} / 读取 ${data.fileBudget.cacheMisses} 次 · 累计 ${Math.round(data.fileBudget.totalBytesRead / 1024)}KB`),
+        ),
+      );
+    }
+
     function FlowTab({ view, sessionId, busy, mutate, flash, setFlash, draft, setDraft, refresh, compact, onCompact, openSession }) {
       const [confirmPolicy, setConfirmPolicy] = useState(false);
       const [stopId, setStopId] = useState('');
@@ -2625,6 +2661,7 @@ window.__ModuleLoader__.load({
         compact && h('div', { className: 'cdv-flow-intro', 'data-testid': 'simple-flow-intro' },
           h('b', null, '直接说你要什么。'), ' 主会话会自己拆解、派活、验收；这里只看进度，以及真正需要你回答的问题。'),
         h(ContinuityPanel, { view, sessionId, mutate, setFlash, compact, openSession }),
+        !compact && h(RequestDiagnostics, { sessionId }),
         !compact && foldBar,
         !compact && h(
           'div',
@@ -3547,10 +3584,12 @@ window.__ModuleLoader__.load({
       const [dictionaryTerm, setDictionaryTerm] = useState('');
       const [workerRouteDraft, setWorkerRouteDraft] = useState({ provider: '', model: '', maxTokens: '', effort: '', budget: '' });
       const [reviewRouteDraft, setReviewRouteDraft] = useState({ provider: '', model: '', maxTokens: '', effort: '' });
+      const [budgetDraft, setBudgetDraft] = useState({ briefChars: '', specChars: '', historyChars: '', historyItems: '', laneListChars: '', transcriptReadKB: '' });
       const [confirmAuto, setConfirmAuto] = useState(false);
       const dirty = useRef(false);
       const routeDirty = useRef(false);
       const reviewDirty = useRef(false);
+      const budgetDirty = useRef(false);
       const { update, updateBusy, downloadBusy, checkUpdate, downloadUpdate } = useUpdateStatus();
       const workerDraftFrom = (s) => {
         const route = s && s.workerRoute;
@@ -3575,6 +3614,18 @@ window.__ModuleLoader__.load({
           effort: (route && route.effort) || '',
         };
       };
+      const budgetDraftFrom = (s) => {
+        const b = s && s.contextBudget;
+        if (!b) return { briefChars: '', specChars: '', historyChars: '', historyItems: '', laneListChars: '', transcriptReadKB: '' };
+        return {
+          briefChars: String(b.briefChars),
+          specChars: String(b.specChars),
+          historyChars: String(b.historyChars),
+          historyItems: String(b.historyItems),
+          laneListChars: String(b.laneListChars),
+          transcriptReadKB: String(Math.round(b.transcriptReadBytes / 1024)),
+        };
+      };
       const refresh = useCallback(async () => {
         const id = LAST_SESSION.id || '';
         setSessionId(id);
@@ -3586,6 +3637,7 @@ window.__ModuleLoader__.load({
           if (!dirty.current) setOverrideText((workspace && workspace.override) || '');
           if (!routeDirty.current) setWorkerRouteDraft(workerDraftFrom(data.settings));
           if (!reviewDirty.current) setReviewRouteDraft(reviewDraftFrom(data.settings));
+          if (!budgetDirty.current) setBudgetDraft(budgetDraftFrom(data.settings));
         } catch (e) {
           setError((e && e.message) || String(e));
         }
@@ -3675,8 +3727,10 @@ window.__ModuleLoader__.load({
           setSettings(data.settings);
           routeDirty.current = false;
           reviewDirty.current = false;
+          budgetDirty.current = false;
           setWorkerRouteDraft(workerDraftFrom(data.settings));
           setReviewRouteDraft(reviewDraftFrom(data.settings));
+          setBudgetDraft(budgetDraftFrom(data.settings));
           setFlash({ tone: 'ok', text: message });
           if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
             window.dispatchEvent(new CustomEvent('codrive:settings', { detail: data.settings }));
@@ -3746,6 +3800,32 @@ window.__ModuleLoader__.load({
           ? '已保存计划复审路由：后台复审将单独使用该模型/参数。'
           : '已清除复审路由：后台复审重新沿用当前对话模型。');
       };
+      const submitContextBudget = async () => {
+        const defaults = { briefChars: 4500, specChars: 5000, historyChars: 5000, historyItems: 8, laneListChars: 4000, evidenceChars: 1200, workerPromptChars: 4000, transcriptReadBytes: 524288, reviewDedupWindowMs: 120000, reviewDebounceMs: 300, reviewFailureBackoffMs: 30000, integrationCooldownMs: 60000 };
+        const base = (settings && settings.contextBudget) || defaults;
+        const parse = (value, min, max, label, fallback) => {
+          const text = String(value ?? '').trim();
+          if (!text) return fallback;
+          const n = Number(text);
+          if (!Number.isInteger(n) || n < min || n > max) throw new Error(`${label} 需为 ${min}–${max} 的整数`);
+          return n;
+        };
+        try {
+          const kb = parse(budgetDraft.transcriptReadKB, 4, 8192, '转录读取上限(KB)', Math.round((base.transcriptReadBytes || 524288) / 1024));
+          const payload = {
+            ...base,
+            briefChars: parse(budgetDraft.briefChars, 500, 50000, '简报预算', base.briefChars),
+            specChars: parse(budgetDraft.specChars, 500, 50000, '活设计预算', base.specChars),
+            historyChars: parse(budgetDraft.historyChars, 500, 50000, '历史预算', base.historyChars),
+            historyItems: parse(budgetDraft.historyItems, 1, 100, '历史条数', base.historyItems),
+            laneListChars: parse(budgetDraft.laneListChars, 500, 50000, '任务列表预算', base.laneListChars),
+            transcriptReadBytes: kb * 1024,
+          };
+          await saveStrategyPatch({ contextBudget: payload }, '已保存上下文预算：后续注入与工具输出即时按新窗口裁剪。');
+        } catch (error) {
+          setFlash({ tone: 'bad', text: (error && error.message) || String(error) });
+        }
+      };
       const applyOverride = async (folder) => {
         if (!sessionId) return;
         setBusy('workspace');
@@ -3805,6 +3885,7 @@ window.__ModuleLoader__.load({
       const workerBriefingMode = (settings && settings.workerBriefingMode) || 'compact';
       const integrationMode = (settings && settings.integrationMode) || 'on_demand';
       const workerTokenBudget = settings && settings.workerTokenBudget !== undefined ? settings.workerTokenBudget : 200000;
+      const contextBudget = settings && settings.contextBudget ? settings.contextBudget : null;
       const updateStatus = (update && update.status) || 'checking';
       const currentVersion = (update && update.currentVersion) || '';
       const latestVersion = (update && update.latestVersion) || '';
@@ -3918,6 +3999,27 @@ window.__ModuleLoader__.load({
               h('option', { value: 'on_demand' }, '按需（省）'),
               h('option', { value: 'always' }, '每轮自动'),
             ),
+          ),
+        ),
+        h('div', { className: 'cdv-settings-card', 'data-tone': contextBudget ? 'green' : 'blue', 'data-testid': 'settings-context-budget' },
+          h('div', { className: 'cdv-settings-title' }, '上下文与文件读取预算', h('span', { className: 'cdv-settings-badge', 'data-tone': contextBudget ? 'green' : 'blue' }, contextBudget ? '已启用窗口' : '不限制')),
+          h('div', { className: 'cdv-settings-desc' }, '只限制插件注入/返回给模型的内容，不改磁盘上的原话账本、活设计或验收证据：超限会改为摘要或指针（完整内容用 codrive_history / codrive_brief read include_retired=true 按需取回）。固定主会话上下文保持稳定前缀；宿主自己的对话压缩、工具输出与文件读取由宿主决定，不在本插件控制内。'),
+          h('div', { className: 'cdv-settings-row' },
+            h('input', { type: 'number', className: 'cdv-settings-input', 'data-testid': 'settings-budget-brief', 'aria-label': '共享简报字符上限', placeholder: '简报字符上限（默认 4500）', min: 500, max: 50000, value: budgetDraft.briefChars, disabled: busy === 'strategy', onChange: (event) => { budgetDirty.current = true; setBudgetDraft((prev) => ({ ...prev, briefChars: event.target.value })); } }),
+            h('input', { type: 'number', className: 'cdv-settings-input', 'data-testid': 'settings-budget-spec', 'aria-label': '活设计字符上限', placeholder: '活设计字符上限（默认 5000）', min: 500, max: 50000, value: budgetDraft.specChars, disabled: busy === 'strategy', onChange: (event) => { budgetDirty.current = true; setBudgetDraft((prev) => ({ ...prev, specChars: event.target.value })); } }),
+          ),
+          h('div', { className: 'cdv-settings-row' },
+            h('input', { type: 'number', className: 'cdv-settings-input', 'data-testid': 'settings-budget-history-chars', 'aria-label': '历史检索字符上限', placeholder: '历史字符上限（默认 5000）', min: 500, max: 50000, value: budgetDraft.historyChars, disabled: busy === 'strategy', onChange: (event) => { budgetDirty.current = true; setBudgetDraft((prev) => ({ ...prev, historyChars: event.target.value })); } }),
+            h('input', { type: 'number', className: 'cdv-settings-input', 'data-testid': 'settings-budget-history-items', 'aria-label': '历史检索默认条数', placeholder: '历史默认条数（默认 8）', min: 1, max: 100, value: budgetDraft.historyItems, disabled: busy === 'strategy', onChange: (event) => { budgetDirty.current = true; setBudgetDraft((prev) => ({ ...prev, historyItems: event.target.value })); } }),
+          ),
+          h('div', { className: 'cdv-settings-row' },
+            h('input', { type: 'number', className: 'cdv-settings-input', 'data-testid': 'settings-budget-lane-list', 'aria-label': '任务列表字符上限', placeholder: '任务列表上限（默认 4000）', min: 500, max: 50000, value: budgetDraft.laneListChars, disabled: busy === 'strategy', onChange: (event) => { budgetDirty.current = true; setBudgetDraft((prev) => ({ ...prev, laneListChars: event.target.value })); } }),
+            h('input', { type: 'number', className: 'cdv-settings-input', 'data-testid': 'settings-budget-transcript-kb', 'aria-label': '转录分段读取上限 KB', placeholder: '转录读取上限 KB（默认 512）', min: 4, max: 8192, value: budgetDraft.transcriptReadKB, disabled: busy === 'strategy', onChange: (event) => { budgetDirty.current = true; setBudgetDraft((prev) => ({ ...prev, transcriptReadKB: event.target.value })); } }),
+          ),
+          h('div', { className: 'cdv-settings-row' },
+            h('button', { type: 'button', className: 'cdv-settings-btn', 'data-tone': 'violet', 'data-testid': 'settings-budget-save', disabled: busy === 'strategy', onClick: submitContextBudget }, busy === 'strategy' ? '正在保存…' : '保存上下文预算'),
+            h('button', { type: 'button', className: 'cdv-settings-btn', 'data-testid': 'settings-budget-clear', disabled: busy === 'strategy' || !contextBudget, onClick: () => saveStrategyPatch({ contextBudget: null }, '已关闭上下文预算限制：恢复完整注入与工具输出。') }, '关闭预算限制'),
+            h('span', { className: 'cdv-settings-muted' }, contextBudget ? `简报 ${contextBudget.briefChars} · 设计 ${contextBudget.specChars} · 历史 ${contextBudget.historyItems} 条/${contextBudget.historyChars} · 转录 ${Math.round(contextBudget.transcriptReadBytes / 1024)}KB` : '当前不限制（完整模式）'),
           ),
         ),
         h('div', { className: 'cdv-settings-card', 'data-tone': workerRoute || workerDefaults ? 'green' : 'blue', 'data-testid': 'settings-worker-route' },

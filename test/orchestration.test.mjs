@@ -307,6 +307,12 @@ test('economy defaults and presets are reversible; compact prompts keep a stable
   assert.deepEqual(defaults.workerDefaults, { maxTokens: 8192, effort: 'off' });
   assert.equal(defaults.workerTokenBudget, 200000);
   assert.equal(defaults.reviewRoute, null);
+  assert.equal(defaults.contextBudget.briefChars, 4500);
+  assert.equal(defaults.contextBudget.reviewDebounceMs, 300);
+  const diag = await h.post('request_diagnostics', { sessionId: 'sess-a', limit: 5 });
+  assert.equal(diag.status, 200, JSON.stringify(diag.json));
+  assert.equal(diag.json.diagnostics.summary.requests, 0);
+  assert.ok(diag.json.fileBudget);
 
   const full = await h.post('set_settings', { sessionId: 'sess-a', preset: 'full' });
   assert.equal(full.status, 200, JSON.stringify(full.json));

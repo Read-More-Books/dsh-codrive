@@ -248,7 +248,12 @@ function createEnv({ planReviewMode = 'always', settings: extraSettings = {} } =
   mkdirSync(dirA, { recursive: true });
   const stateDir = join(tmp, 'state');
   mkdirSync(stateDir, { recursive: true });
-  writeFileSync(join(stateDir, 'settings.json'), JSON.stringify({ enabled: true, planReviewMode, ...extraSettings }), 'utf8');
+  writeFileSync(join(stateDir, 'settings.json'), JSON.stringify({
+    enabled: true,
+    planReviewMode,
+    contextBudget: { reviewDebounceMs: 0, reviewDedupWindowMs: 0, reviewFailureBackoffMs: 0 },
+    ...extraSettings,
+  }), 'utf8');
   const roots = [{ id: 'a', title: 'Alpha', path: dirA }];
   const sessions = new Map([['sess-a', { id: 'sess-a', session: { header: { cwd: dirA, title: '协调者', agentPreset: 'orch-coordinator' } } }]]);
   let behavior = async function* () { throw new Error('unexpected model call'); };
@@ -451,6 +456,51 @@ test('plan review policy selects off/changes/always and forwards an optional che
     assert.equal(env.model.calls, 2);
     assert.equal(always.review.raw, '顺手补个说明');
   } finally { env.cleanup(); }
+});
+
+test('review debounce coalesces bursts, duplicate text is deduped, and failures enter backoff', async () => {
+  const env = createEnv({
+    planReviewMode: 'always',
+    settings: { contextBudget: { reviewDebounceMs: 60, reviewDedupWindowMs: 60000, reviewFailureBackoffMs: 60000 } },
+  });
+  try {
+    const host = env.attach();
+    assert.equal((await post(host.route, 'set_goal', { sessionId: 'sess-a', text: '保持计划' })).status, 200);
+    env.setBehavior(async function* () {
+      yield { type: 'text-delta', text: '{"needsChoice":false,"summary":"一致"}' };
+      yield { type: 'finish', reason: { kind: 'stop' } };
+    });
+    emitReview(host, env, 'burst-1', '取消旧计划');
+    await delay(15);
+    emitReview(host, env, 'burst-2', '取消旧计划');
+    const reviewed = await untilReview(host, 'burst-2', (r) => r.status === 'passed', 'coalesced burst reviewed');
+    assert.equal(reviewed.review.raw, '取消旧计划');
+    await delay(80);
+    assert.equal(env.model.calls, 1, 'a quick burst produces one model call');
+    assert.equal((await view(host)).postReviews.length, 1, 'earlier pending burst item is coalesced into the latest');
+    emitReview(host, env, 'dup-3', '取消旧计划');
+    await delay(120);
+    assert.equal(env.model.calls, 1, 'same normalized text inside the dedup window is not re-reviewed');
+    assert.equal((await view(host)).postReviews.length, 1);
+  } finally { env.cleanup(); }
+
+  const failEnv = createEnv({
+    planReviewMode: 'always',
+    settings: { contextBudget: { reviewDebounceMs: 0, reviewDedupWindowMs: 0, reviewFailureBackoffMs: 60000 } },
+  });
+  try {
+    const host = failEnv.attach();
+    assert.equal((await post(host.route, 'set_goal', { sessionId: 'sess-a', text: '保持计划' })).status, 200);
+    failEnv.setBehavior(async function* () { throw new Error('provider down'); });
+    emitReview(host, failEnv, 'fail-1', '取消旧计划');
+    await untilReview(host, 'fail-1', (r) => r.status === 'unavailable', 'failed review saved');
+    const callsAfterFailure = failEnv.model.calls;
+    assert.equal(callsAfterFailure, 2, 'bounded in-review retry stays unchanged');
+    emitReview(host, failEnv, 'fail-2', '改为另一个方向');
+    await delay(80);
+    assert.equal(failEnv.model.calls, callsAfterFailure, 'failure backoff suppresses follow-up review calls');
+    assert.equal((await view(host)).postReviews.length, 1);
+  } finally { failEnv.cleanup(); }
 });
 
 test('content-free acknowledgements skip the background review model call and leave no review row', async () => {

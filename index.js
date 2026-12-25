@@ -40,6 +40,9 @@ import { deriveAttention } from './lib/attention.js';
 import { createInputReviews, requestInputReview, requestPlanReview } from './lib/input-review.js';
 import { createContinuity, deliveryGate, mightChangePlan, postReviewContext, postReviewSpecSummary, reviewFailure, shouldSkipPlanReview, taskConflictReason } from './lib/continuity.js';
 import { createLiveActivity, attachLiveActivity } from './lib/live-activity.js';
+import { createRequestDiagnostics, attachRequestDiagnostics } from './lib/request-diagnostics.js';
+import { fileBudgetStats } from './lib/file-budget.js';
+import { budgetText, recentWindow } from './lib/context-budget.js';
 import { attachPrimaryToolGuard } from './lib/primary-policy.js';
 import {
   createJournal, currentSpec, diffSpecs, renderDiff, renderSpec,
@@ -75,6 +78,20 @@ const PRIMARY_GUARDS = new WeakMap();
 // Quick pause is deliberately ephemeral and scoped to one DSH session. It is
 // not a lower permission level, and never rewrites the global settings file.
 const PAUSED_SESSIONS = new WeakMap();
+const REVIEW_RUNTIME = new WeakMap();
+const INTEGRATION_RUNTIME = new WeakMap();
+
+function reviewRuntimeFor(ctx) {
+  let map = REVIEW_RUNTIME.get(ctx);
+  if (!map) { map = new Map(); REVIEW_RUNTIME.set(ctx, map); }
+  return map;
+}
+
+function integrationRuntimeFor(ctx) {
+  let map = INTEGRATION_RUNTIME.get(ctx);
+  if (!map) { map = new Map(); INTEGRATION_RUNTIME.set(ctx, map); }
+  return map;
+}
 const DISABLED_TEXT = '共驾台已在「DSH 设置 → 共驾台」中停用。当前操作未执行；启用后再使用。';
 const PAUSED_TEXT = '共驾台已在当前会话暂时关闭。原生输入与任务继续由 DSH 管理；点击输入框旁的「恢复共驾台」即可继续协作。';
 const SETTINGS_READ_METHODS = new Set(['state', 'settings', 'set_settings', 'set_session_paused', 'set_workspace_override', 'cost_summary']);
@@ -239,10 +256,15 @@ function reconcileSpecLanes(store, workspace, spec, diff, why = '', by = { role:
  * prompt text. Stable text keeps the cached model prefix intact.
  */
 function renderMainContext(workspace, c, core) {
+  // Deliberately constant per workspace: DSH materializes each changed dynamic
+  // context as a new durable user-role snapshot, so embedding a revision number
+  // used to append a fresh snapshot on every state write. The model reads current
+  // state on demand through tools; keeping this text stable prevents history
+  // growth and preserves the cached prompt prefix.
   return [
-    `【共驾台 · 唯一主会话｜工作区 ${workspace.path}｜修订 ${core.version}.${c.version}】`,
+    `【共驾台 · 唯一主会话｜工作区 ${workspace.path}】`,
     '你只是项目经理：先 codrive_brief action=read，按需 codrive_spec action=read。负责接收原话、保存设计、codrive_dispatch 分派、接收员工汇报、对照证据 codrive_verify 验收并反馈；不亲自实现、排查、改代码/文档、跑命令或长测试，不调用 wait_agent、subagent、workflow 等员工或阻塞等待。宿主能拦时拒直接执行/等待；PTC/run_code 仅作 codrive_* 桥，本体靠守则，禁借它执行；即使未被拒绝也必须分派给真实员工。',
-    '每条原话先给用户一句可见状态；codrive_dispatch 返回后立即说明「已分派给谁/是复用原员工还是新建/下一步」并结束本轮，保持空闲，不等员工。员工负责执行并在开始、阻塞/需拍板、完成/失败时汇报；空闲的你被汇报唤醒后核对证据、分派复测或返工、记录验收并反馈。追加原话由宿主原样送入下一自然轮次：不抬升、不插话、不取消、不删除或重排，空闲即处理增量，不重派未受影响的员工。',
+    '每条原话先给用户一句可见状态；codrive_dispatch 返回后立即说明「已分派给谁/是复用原员工还是新建/下一步」并结束本轮，保持空闲，不等员工。员工负责执行并在阻塞/需拍板、完成/失败时汇报；空闲的你被汇报唤醒后核对证据、分派复测或返工、记录验收并反馈。追加原话由宿主原样送入下一自然轮次：不抬升、不插话、不取消、不删除或重排，空闲即处理增量，不重派未受影响的员工。',
     '新分派先看可复用员工：同工作区已完成空闲且适配的原员工优先 codrive_dispatch action=reuse 承接新切片（原上下文与旧验收归档保留，新验收重新取证）；仅无合适、需并行、不适配/不可用、跨工作区或用户要新员工时 create；不并发唤醒同一员工。回执会写明复用了谁或新建。',
     '工具参数必须是合法 JSON；坏调用不是成功，核对后修正重试或重派，不伪造结果、不吞原话。核验以工具返回和最新状态为准。',
   ].join('\n');
@@ -600,7 +622,7 @@ async function startLane(ctx, store, workspace, laneId) {
     if (!provider) throw new Error('当前宿主没有可用的 spawn 子 Agent 后端');
     const prefs = prefsOf(ctx);
     const agentOptions = workerAgentOptions(ctx, prefs, provider);
-    let promptText = workerPrompt(lane, workspace, state, { mode: prefs?.workerBriefingMode || 'compact' });
+    let promptText = workerPrompt(lane, workspace, state, { mode: prefs?.workerBriefingMode || 'compact', budget: prefs?.contextBudget || null });
     const pending = (lane.updates || []).filter((u) => !u.delivered);
     if (pending.length) promptText += `\n\n【用户随后追加的指示（按时间顺序，仍然有效）】\n${pending.map((u) => `- ${u.text}`).join('\n')}`;
     const buildRequest = (options) => ({
@@ -1056,6 +1078,7 @@ function settingsPayload(ctx, prefs, store, sessionId) {
     reviewRoute: raw.reviewRoute ? { ...raw.reviewRoute } : null,
     workerDefaults: raw.workerDefaults ? { ...raw.workerDefaults } : null,
     workerTokenBudget: raw.workerTokenBudget,
+    contextBudget: raw.contextBudget ? { ...raw.contextBudget } : null,
     planReviewMode: raw.planReviewMode,
     planReviewModes: ['off', 'changes', 'always'],
     routingPromptMode: raw.routingPromptMode,
@@ -1151,7 +1174,12 @@ function recoverLedger(ctx, store, journal, workspace, { force = false } = {}) {
   const now = Date.now();
   if (!force && hit && now - hit.at < 3000) return hit.result;
   try {
-    const result = recoverHumanLedger({ workspace, store, journal, ...(ledgerConfig.get(ctx) || {}) });
+    const prefs = prefsOf(ctx);
+    const result = recoverHumanLedger({
+      workspace, store, journal,
+      ...(ledgerConfig.get(ctx) || {}),
+      ...(prefs?.contextBudget ? { maxBytes: prefs.contextBudget.transcriptReadBytes } : {}),
+    });
     cache.set(workspace.key, { at: now, result });
     return result;
   } catch (error) {
@@ -1229,64 +1257,112 @@ function onInboxInserted(ctx, prefs, store, journal, continuity, { agent, messag
     if (reviewMode === 'off') return;
     if (reviewMode === 'changes' && !mightChangePlan(raw)) return;
     const messageId = typeof message.id === 'string' && message.id ? message.id : `anon-${Date.now()}`;
-    const saved = continuity.beginReview(workspace, messageId, raw, { ownerSessionId: agent.id });
-    if (saved.duplicate) return;
-    void (async () => {
-      let review = null;
-      let watchdog = null;
-      try {
-        // Context assembly is inside the guarded background task too: after
-        // beginReview persisted "reviewing", even a setup failure must reach
-        // finally and seal the row instead of waiting for a later host boot.
-        // A bounded plain-text spec summary replaces the old 6000-char JSON
-        // dump; only active requirements/goals/constraints matter here.
-        const context = `${postReviewContext(state, raw)}\n当前活设计：${postReviewSpecSummary(currentSpec(c))}`;
-        const controller = new AbortController();
-        const limit = new Promise((_, reject) => {
-          watchdog = setTimeout(() => {
-            const timeoutError = new Error('后台计划审校超时，未完成判定。');
-            timeoutError.name = 'TimeoutError';
-            timeoutError.code = 'MODEL_TIMEOUT';
-            controller.abort(timeoutError);
-            reject(timeoutError);
-          }, POST_REVIEW_WATCHDOG_MS);
-          watchdog.unref?.();
-        });
-        // Promise.race also covers a stream that ignores its abort signal.
-        review = await Promise.race([
-          requestPlanReview({
-            llm: service(ctx, 'llm'),
-            selection: service(ctx, 'agentDefaultModel')?.currentSelection?.(),
-            route: prefs.reviewRoute,
-            context, sessionId: agent.id, signal: controller.signal, timeoutMs: POST_REVIEW_TIMEOUT_MS,
-          }),
-          limit,
-        ]);
-      } catch (error) {
-        review = reviewFailure(error, { code: 'REVIEW_FAILED', message: '后台计划审校失败' });
-        logWarn(ctx, review.status === 'interrupted' ? '[codrive] 发送后计划审校被中断:' : '[codrive] 发送后计划审校不可用:', `${review.errorCode} · ${errText(error)}`);
-      } finally {
-        // Every exit path above — resolved, rejected/cancelled, timeout or an
-        // unexpected throw — seals the durable "reviewing" row exactly once.
-        // finishReview is idempotent and never overwrites an existing terminal.
-        if (watchdog) clearTimeout(watchdog);
-        try {
-          const outcome = review && typeof review === 'object' && !Array.isArray(review)
-            ? review : reviewFailure(null, { code: 'REVIEW_FAILED', message: '后台计划审校没有返回结果' });
-          const item = continuity.finishReview(workspace, saved.item.id, outcome);
-          if (item?.status === 'conflict') {
-            logWarn(ctx, `[codrive] 发送后发现原话与当前计划冲突：${String(item.alert).slice(0, 300)}`);
-          }
-          if (item) {
-            const latest = item.status === 'conflict' ? `需要确认方向：${String(item.ambiguity?.question || '').slice(0, 120)}`
-              : item.status === 'passed' ? '已完成后台审核'
-              : ['unavailable', 'interrupted'].includes(item.status) ? '该条后台复审未完成，原话已正常送达。' : '已保存后台复审结果';
-            continuity.touchProject(workspace, store.load(workspace), journal.load(workspace), { latest });
-          }
-        } catch (error) { logWarn(ctx, '[codrive] 保存发送后审校结果失败:', errText(error)); }
-      }
-    })().catch((error) => { logWarn(ctx, '[codrive] 发送后审校后台任务异常:', errText(error)); });
+    // Same host message id already has a review row: never schedule a second call.
+    if (continuity.listReviews(workspace).some((item) => item && item.messageId === messageId)) return;
+    const guardMap = reviewRuntimeFor(ctx);
+    let guard = guardMap.get(workspace.key);
+    if (!guard) {
+      guard = { lastText: '', lastAt: 0, failureUntil: 0, inFlight: false, timer: null, pending: null };
+      guardMap.set(workspace.key, guard);
+    }
+    const budget = prefs.contextBudget;
+    const dedupMs = Number(budget?.reviewDedupWindowMs) || 0;
+    const backoffMs = Number(budget?.reviewFailureBackoffMs) || 0;
+    const delayMs = Number(budget?.reviewDebounceMs) || 0;
+    const normalized = raw.replace(/\s+/g, ' ').trim();
+    const now = Date.now();
+    if (dedupMs > 0 && guard.lastText === normalized && now - guard.lastAt < dedupMs) return;
+    if (backoffMs > 0 && guard.failureUntil > now) return;
+    if (guard.inFlight) return;
+    const job = { workspace, agentId: agent.id, raw, messageId, normalized };
+    if (delayMs > 0) {
+      guard.pending = job;
+      if (guard.timer) clearTimeout(guard.timer);
+      guard.timer = setTimeout(() => {
+        guard.timer = null;
+        const next = guard.pending;
+        guard.pending = null;
+        if (next) startPlanReview(ctx, prefs, store, journal, continuity, next, guard);
+      }, delayMs);
+      guard.timer.unref?.();
+      return;
+    }
+    guard.pending = null;
+    startPlanReview(ctx, prefs, store, journal, continuity, job, guard);
   } catch (error) { logWarn(ctx, '[codrive] 安排发送后审校失败:', errText(error)); }
+}
+
+function startPlanReview(ctx, prefs, store, journal, continuity, job, guard) {
+  const { workspace, agentId, raw, messageId, normalized } = job;
+  if (guard.inFlight) return;
+  guard.inFlight = true;
+  const saved = continuity.beginReview(workspace, messageId, raw, { ownerSessionId: agentId });
+  if (saved.duplicate) {
+    guard.inFlight = false;
+    return;
+  }
+  void (async () => {
+    let review = null;
+    let watchdog = null;
+    try {
+      // Context assembly is inside the guarded background task too: after
+      // beginReview persisted "reviewing", even a setup failure must reach
+      // finally and seal the row instead of waiting for a later host boot.
+      const state = store.load(workspace);
+      const c = journal.load(workspace);
+      const context = `${postReviewContext(state, raw)}\n当前活设计：${postReviewSpecSummary(currentSpec(c))}`;
+      const controller = new AbortController();
+      const limit = new Promise((_, reject) => {
+        watchdog = setTimeout(() => {
+          const timeoutError = new Error('后台计划审校超时，未完成判定。');
+          timeoutError.name = 'TimeoutError';
+          timeoutError.code = 'MODEL_TIMEOUT';
+          controller.abort(timeoutError);
+          reject(timeoutError);
+        }, POST_REVIEW_WATCHDOG_MS);
+        watchdog.unref?.();
+      });
+      // Promise.race also covers a stream that ignores its abort signal.
+      review = await Promise.race([
+        requestPlanReview({
+          llm: service(ctx, 'llm'),
+          selection: service(ctx, 'agentDefaultModel')?.currentSelection?.(),
+          route: prefs.reviewRoute,
+          context, sessionId: agentId, signal: controller.signal, timeoutMs: POST_REVIEW_TIMEOUT_MS,
+        }),
+        limit,
+      ]);
+    } catch (error) {
+      review = reviewFailure(error, { code: 'REVIEW_FAILED', message: '后台计划审校失败' });
+      logWarn(ctx, review.status === 'interrupted' ? '[codrive] 发送后计划审校被中断:' : '[codrive] 发送后计划审校不可用:', `${review.errorCode} · ${errText(error)}`);
+    } finally {
+      // Every exit path above — resolved, rejected/cancelled, timeout or an
+      // unexpected throw — seals the durable "reviewing" row exactly once.
+      // finishReview is idempotent and never overwrites an existing terminal.
+      if (watchdog) clearTimeout(watchdog);
+      try {
+        const outcome = review && typeof review === 'object' && !Array.isArray(review)
+          ? review : reviewFailure(null, { code: 'REVIEW_FAILED', message: '后台计划审校没有返回结果' });
+        const item = continuity.finishReview(workspace, saved.item.id, outcome);
+        if (item?.status === 'conflict') {
+          logWarn(ctx, `[codrive] 发送后发现原话与当前计划冲突：${String(item.alert).slice(0, 300)}`);
+        }
+        if (item) {
+          const latest = item.status === 'conflict' ? `需要确认方向：${String(item.ambiguity?.question || '').slice(0, 120)}`
+            : item.status === 'passed' ? '已完成后台审核'
+            : ['unavailable', 'interrupted'].includes(item.status) ? '该条后台复审未完成，原话已正常送达。' : '已保存后台复审结果';
+          continuity.touchProject(workspace, store.load(workspace), journal.load(workspace), { latest });
+          const budget = prefs.contextBudget;
+          guard.lastText = normalized;
+          guard.lastAt = Date.now();
+          if (budget && Number(budget.reviewFailureBackoffMs) > 0 && ['unavailable', 'interrupted'].includes(item.status)) {
+            guard.failureUntil = Date.now() + Number(budget.reviewFailureBackoffMs);
+          }
+        }
+      } catch (error) { logWarn(ctx, '[codrive] 保存发送后审校结果失败:', errText(error)); }
+      guard.inFlight = false;
+    }
+  })().catch((error) => { guard.inFlight = false; logWarn(ctx, '[codrive] 发送后审校后台任务异常:', errText(error)); });
 }
 
 function integrationEvidenceSummary(work) {
@@ -1343,6 +1419,12 @@ function ensureIntegrationLane(ctx, store, journal, continuity, workspace, optio
       ? [{ id: 'integration-trigger', text: '触发原因已给出结论；明确复用/新增证据，未重复全量执行。' }]
       : [{ id: 'integration-e2e', text: '所有工作产物已实际整合；按原目标完成端到端验证并记录真实证据。' }],
   };
+  if (mode === 'on_demand' && prefs?.contextBudget && Number(prefs.contextBudget.integrationCooldownMs) > 0) {
+    const guard = integrationRuntimeFor(ctx);
+    const last = guard.get(workspace.key) || 0;
+    if (Date.now() - last < Number(prefs.contextBudget.integrationCooldownMs)) return null;
+    guard.set(workspace.key, Date.now());
+  }
   const { lane } = store.addLane(workspace, newLaneInput(workspace, agent, { text: brief, rootSessionId: agent.id }, extra), { role: 'agent', name: '共驾台' });
   continuity.touchProject(workspace, store.load(workspace), c, { latest: onDemand ? `已按需创建${title}（${triggerLabel}），复用已有验收证据` : '所有子任务已验收，已交给集成员工做最终端到端验证' });
   // addLane only queues the lane; explicitly kick the serialized scheduler so
@@ -1353,8 +1435,14 @@ function ensureIntegrationLane(ctx, store, journal, continuity, workspace, optio
   return lane;
 }
 
-async function rpc(ctx, prefs, store, journal, method, body, onUpdateIntervalChange, reviews, continuity, live) {
+async function rpc(ctx, prefs, store, journal, method, body, onUpdateIntervalChange, reviews, continuity, live, diagnostics) {
   if (method === 'settings') return { settings: settingsPayload(ctx, prefs, store, body.sessionId) };
+  if (method === 'request_diagnostics') {
+    return {
+      diagnostics: diagnostics ? diagnostics.view({ limit: body.limit }) : { summary: null, entries: [] },
+      fileBudget: fileBudgetStats(),
+    };
+  }
   if (method === 'set_settings') {
     if (body.enabled !== undefined && typeof body.enabled !== 'boolean') throw new CoDriveError('INVALID_FIELD', 'enabled 必须是布尔值');
     if (body.eventLimit !== undefined && !EVENT_LIMITS.includes(Number(body.eventLimit))) throw new CoDriveError('INVALID_FIELD', `最近动态条数只能从 ${EVENT_LIMITS.join(' / ')} 中选择`);
@@ -1365,7 +1453,7 @@ async function rpc(ctx, prefs, store, journal, method, body, onUpdateIntervalCha
     if (body.routingPromptMode !== undefined && !PROMPT_MODES.includes(body.routingPromptMode)) throw new CoDriveError('INVALID_FIELD', 'routingPromptMode 只能是 compact 或 full');
     if (body.workerBriefingMode !== undefined && !PROMPT_MODES.includes(body.workerBriefingMode)) throw new CoDriveError('INVALID_FIELD', 'workerBriefingMode 只能是 compact 或 full');
     if (body.integrationMode !== undefined && !INTEGRATION_MODES.includes(body.integrationMode)) throw new CoDriveError('INVALID_FIELD', 'integrationMode 只能是 on_demand 或 always');
-    const settingKeys = ['enabled', 'eventLimit', 'updateCheckMinutes', 'userDictionary', 'workerRoute', 'reviewRoute', 'workerDefaults', 'workerTokenBudget', 'planReviewMode', 'routingPromptMode', 'workerBriefingMode', 'integrationMode', 'preset'];
+    const settingKeys = ['enabled', 'eventLimit', 'updateCheckMinutes', 'userDictionary', 'workerRoute', 'reviewRoute', 'workerDefaults', 'workerTokenBudget', 'contextBudget', 'planReviewMode', 'routingPromptMode', 'workerBriefingMode', 'integrationMode', 'preset'];
     if (!settingKeys.some((key) => body[key] !== undefined)) throw new CoDriveError('INVALID_FIELD', `${settingKeys.join('、')} 至少提供一个`);
     if (body.preset !== undefined) prefs.applyPreset(body.preset);
     if (body.enabled !== undefined) prefs.setEnabled(body.enabled);
@@ -1402,6 +1490,11 @@ async function rpc(ctx, prefs, store, journal, method, body, onUpdateIntervalCha
     if (body.workerTokenBudget !== undefined) {
       try { prefs.setWorkerTokenBudget(body.workerTokenBudget); } catch {
         throw new CoDriveError('INVALID_FIELD', '单任务 Token 预算必须是 0–50000000 的整数（0 表示关闭）');
+      }
+    }
+    if (body.contextBudget !== undefined) {
+      try { prefs.setContextBudget(body.contextBudget); } catch {
+        throw new CoDriveError('INVALID_FIELD', '上下文预算无效：各窗口需为范围内的整数，或整体传 null 关闭预算限制');
       }
     }
     if (body.planReviewMode !== undefined) prefs.setPlanReviewMode(body.planReviewMode);
@@ -1909,7 +2002,7 @@ function sendJson(res, status, payload) {
   res.end(JSON.stringify(payload));
 }
 
-function makeHandler(ctx, prefs, store, journal, updates, onUpdateIntervalChange, reviews, updateRuntime, continuity, live) {
+function makeHandler(ctx, prefs, store, journal, updates, onUpdateIntervalChange, reviews, updateRuntime, continuity, live, diagnostics) {
   return async function handleCodrive(req, res) {
     try {
       if (req.method !== 'POST') {
@@ -1968,7 +2061,7 @@ function makeHandler(ctx, prefs, store, journal, updates, onUpdateIntervalChange
         sendJson(res, 200, { ok: true, update: updateRuntime.decorate(update) });
         return;
       }
-      const result = await rpc(ctx, prefs, store, journal, method, body, onUpdateIntervalChange, reviews, continuity, live);
+      const result = await rpc(ctx, prefs, store, journal, method, body, onUpdateIntervalChange, reviews, continuity, live, diagnostics);
       sendJson(res, 200, { ok: true, ...result });
     } catch (error) {
       if (error instanceof CoDriveError) {
@@ -2211,6 +2304,7 @@ export function apply(ctx, config = {}) {
   const prefs = createPrefs(configRoot ? { root: configRoot } : {});
   const reviews = createInputReviews(configRoot ? { root: configRoot } : {});
   const continuity = createContinuity(configRoot ? { root: configRoot } : {});
+  const diagnostics = createRequestDiagnostics();
   const live = createLiveActivity({
     onUsage: (sessionId, usage) => {
       try { guardWorkerBudget(ctx, prefs, store, live, sessionId, usage); }
@@ -2303,8 +2397,11 @@ export function apply(ctx, config = {}) {
           const c = journal.load(workspace);
           const spec = currentSpec(c);
           const core = store.load(workspace);
+          const budget = prefs.contextBudget;
           const tasks = core.lanes.filter((l) => l.specVersion === c.currentSpecId).map((l) => `- ${l.id}「${l.title}」${(l.requirementIds || []).join('、')}｜${l.status}｜验收 ${l.verificationStatus}`);
-          return `${renderSpec(spec)}${tasks.length ? `\n\n绑定当前版本的任务：\n${tasks.join('\n')}` : ''}`;
+          let out = `${renderSpec(spec, budget ? { compact: true } : {})}${tasks.length ? `\n\n绑定当前版本的任务：\n${tasks.join('\n')}` : ''}`;
+          if (budget) out = budgetText(out, budget.specChars, `codrive_history type=spec id=${spec?.id || ''}`);
+          return out;
         }
         if (args.action === 'versions') {
           const c = journal.load(workspace);
@@ -2353,16 +2450,26 @@ export function apply(ctx, config = {}) {
         if (!workspace) return 'codrive_history 失败：无法确定当前工作区。';
         const ident = identifyIn(ctx, store, journal, workspace, exec?.agent?.id, { bind: false });
         if (!['main', 'worker'].includes(ident.role)) return 'codrive_history 失败：只有这个工作区的主会话或本任务执行者可以检索历史。';
-        recoverLedger(ctx, store, journal, workspace, { force: true });
+        recoverLedger(ctx, store, journal, workspace, { force: false });
         const c = journal.load(workspace);
         const options = { ...args };
+        const budget = prefs.contextBudget;
         if (ident.role === 'worker') {
           if (!ident.lane) return 'codrive_history 失败：没有可关联的任务。';
           options.type = args.type && args.type !== 'raw' && args.type !== 'spec' && args.type !== 'all' ? args.type : 'receipt';
           options.laneId = ident.lane.id;
         }
+        if (budget && args.limit === undefined) options.limit = budget.historyItems;
         const rows = searchHistory(c, options);
         if (!rows.length) return '这个工作区没有符合条件的记录。';
+        if (budget) {
+          const perRow = Math.max(400, Math.floor(budget.historyChars / Math.max(1, Math.min(rows.length, budget.historyItems))));
+          const rowsText = rows.map((r) => {
+            const head = `[${r.type} ${r.id}${r.at ? ` @ ${r.at}` : ''}${r.status ? ` · ${r.status}` : ''}]`;
+            return `${head}\n${budgetText(r.text, perRow, `codrive_history type=${r.type} id=${r.id}`)}`;
+          }).join('\n\n');
+          return budgetText(rowsText, budget.historyChars, '收窄 query/type/laneId 或显式减小 limit');
+        }
         return rows.map((r) => `[${r.type} ${r.id}${r.at ? ` @ ${r.at}` : ''}${r.status ? ` · ${r.status}` : ''}]\n${r.text}`).join('\n\n');
       } catch (error) {
         return `codrive_history 失败：${error instanceof CoDriveError ? error.message : '内部错误'}`;
@@ -2513,6 +2620,17 @@ export function apply(ctx, config = {}) {
         switch (args.action) {
           case 'read': {
             const state = store.load(workspace);
+            const budget = prefs.contextBudget;
+            if (budget) {
+              let out = renderBrief(state, {
+                includeDrafts: args.include_drafts === true,
+                compact: true,
+                historyItems: budget.historyItems,
+                evidenceChars: budget.evidenceChars,
+              });
+              if (args.include_retired === true) out += `\n\n${budgetText(renderRetired(state), budget.briefChars, 'codrive_history')}`;
+              return budgetText(out, budget.briefChars, 'codrive_brief read include_retired=true / codrive_history');
+            }
             let out = renderBrief(state, { includeDrafts: args.include_drafts === true });
             if (args.include_retired === true) out += `\n\n${renderRetired(state)}`;
             return out;
@@ -2780,7 +2898,7 @@ export function apply(ctx, config = {}) {
           if (!runtime || typeof runtime.sendMessage !== 'function') failure = '当前宿主没有可用的子 Agent 消息运行时';
           else if (root) {
             try {
-              await runtime.sendMessage(root, lane.ownerSessionId, [{ type: 'text', text: reuseMessage(lane, previous, workspace.path, { mode: prefs.workerBriefingMode }) }], { signal: AbortSignal.timeout(45_000) });
+              await runtime.sendMessage(root, lane.ownerSessionId, [{ type: 'text', text: reuseMessage(lane, previous, workspace.path, { mode: prefs.workerBriefingMode, budget: prefs.contextBudget }) }], { signal: AbortSignal.timeout(45_000) });
             } catch (error) { failure = errText(error); }
           }
           if (failure) {
@@ -2866,6 +2984,12 @@ export function apply(ctx, config = {}) {
             return `${scopedWorkerText(own)}\n状态：${LANE_STATUSES[own.status] || own.status}${cp}\n你只看到自己的任务与本轮交接点。`;
           }
           if (ident.role !== 'main') return 'codrive_lane：这个工作区已有唯一主会话，本会话只读，不能查看全局任务队列。';
+          const budget = prefs.contextBudget;
+          if (budget) {
+            const brief = renderBrief(state, { compact: true, maxChars: budget.briefChars, historyItems: budget.historyItems, evidenceChars: budget.evidenceChars });
+            const queue = budgetText(renderQueueReport(state, laneQueueFor(ctx, state)), Math.max(800, Math.floor(budget.laneListChars / 2)), 'codrive_history');
+            return budgetText(`${brief}\n\n${queue}`, budget.laneListChars, 'codrive_brief / codrive_history');
+          }
           return `${renderBrief(state)}\n\n${renderQueueReport(state, laneQueueFor(ctx, state))}`;
         }
         if (args.action === 'park') {
@@ -2925,6 +3049,7 @@ export function apply(ctx, config = {}) {
 
   if (typeof ctx.on === 'function') {
     const detachLive = attachLiveActivity(ctx, live, { enabled: () => prefs.enabled });
+    const detachDiagnostics = attachRequestDiagnostics(ctx, diagnostics, { enabled: () => prefs.enabled });
     ctx.on('agent/inbox/inserted', (payload) => onInboxInserted(ctx, prefs, store, journal, continuity, payload));
     ctx.on('subagent/end', (info) => {
       const snapshot = live.snapshot(info.id);
@@ -2934,10 +3059,11 @@ export function apply(ctx, config = {}) {
       void onSubagentFinished(ctx, store, info, { usage }).catch((error) => logWarn(ctx, '[codrive] 处理 subagent/end 失败:', errText(error)));
     });
     if (typeof detachLive === 'function' && typeof ctx.effect === 'function') ctx.effect(() => detachLive);
+    if (typeof detachDiagnostics === 'function' && typeof ctx.effect === 'function') ctx.effect(() => detachDiagnostics);
   }
 
   if (ctx.webServer?.register) {
-    const handler = makeHandler(ctx, prefs, store, journal, updates, applyUpdateInterval, reviews, updateRuntime, continuity, live);
+    const handler = makeHandler(ctx, prefs, store, journal, updates, applyUpdateInterval, reviews, updateRuntime, continuity, live, diagnostics);
     ctx.effect(() => ctx.webServer.register({ kind: 'prefix', path: '/codrive/api', handler }));
   } else {
     logWarn(ctx, '[codrive] webServer 不可用：只看简报工具时无妨，但界面面板不可用');

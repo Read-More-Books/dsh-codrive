@@ -142,7 +142,6 @@ test('main prompt is a tiny cache-stable pointer; full brief and design stay ava
   const spec = h.tools.get('codrive_spec');
   const main = h.sessions.get('sess-a');
   const prompt = () => h.prompts[0].text({ agent: main });
-  const stable = (text) => text.replace(/｜修订 \d+\.\d+】/, '｜修订 #】');
   const before = prompt();
   assert.match(before, /唯一主会话｜工作区/);
   assert.match(before, /codrive_brief action=read/);
@@ -154,15 +153,12 @@ test('main prompt is a tiny cache-stable pointer; full brief and design stay ava
   assert.match(await brief.execute({ action: 'add', kind: 'decision', text: `${marker}：选定按需读取` }, h.execFor('sess-a')), /已记录已定决策/);
   assert.match(await spec.execute({ action: 'save', title: '缓存优化', goals: ['保持功能'], requirements: [{ text: `${marker}：设计也要可查` }] }, h.execFor('sess-a')), /已保存活设计/);
   const after = prompt();
-  assert.notEqual(after, before, 'the revision token should tell the model state changed');
-  assert.equal(stable(after), stable(before), 'state body must not be re-injected or churn the cached prompt');
-  assert.ok(after.length - before.length <= 4, `a state write should only change revision digits, grew ${after.length - before.length}`);
+  assert.equal(after, before, 'state writes never change the injected pointer, so DSH does not append a new runtime-context snapshot per write');
   assert.doesNotMatch(after, /实时状态长文标记-7c91/);
   assert.doesNotMatch(after, /已定决策/);
   const fullBrief = await brief.execute({ action: 'read' }, h.execFor('sess-a'));
   assert.ok(fullBrief.includes(marker));
-  assert.ok(fullBrief.length > 500, 'on-demand read still returns the full live brief');
-  assert.ok(fullBrief.length > after.length, 'the on-demand brief is much richer than the pointer');
+  assert.ok(fullBrief.length > 200, 'on-demand read still returns the current live brief within its budget');
   assert.match(await spec.execute({ action: 'read' }, h.execFor('sess-a')), /设计也要可查/);
 });
 
