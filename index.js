@@ -17,6 +17,7 @@ import {
   defaultStateRoot,
   renderAnswerMessage,
   renderBrief,
+  renderDigest,
   renderQuestionList,
   renderQueueReport,
   renderRetired,
@@ -234,6 +235,12 @@ function scopedWorkerText(lane) {
     lane.acceptance ? `验收条件：${lane.acceptance}` : '验收条件：由主会话在验收时对照需求版本检查。',
     '你是执行子会话，只获得本任务切片；全局简报、其他任务、用户总需求与决策策略由主会话管理，不能读取或修改。',
   ].filter(Boolean).join('\n');
+}
+
+/** Status-only view for an already-running worker; its full slice is already
+ * in the initial prompt. Avoid replaying that big block in every tool result. */
+function scopedWorkerStatus(lane) {
+  return `【你的任务切片状态】${lane.id}「${lane.title}」｜${LANE_STATUSES[lane.status] || lane.status}。原始任务与验收已在本会话上下文中；此处不重复回显，需要逐字重读时用 codrive_brief action:"read"，只读自己的切片。`;
 }
 
 /** Reconcile evidence by its own requirement/criterion fingerprint, never by blanket lane reset. */
@@ -2518,6 +2525,7 @@ const briefParameters = {
     reason: { type: 'string' },
     include_retired: { type: 'boolean' },
     include_drafts: { type: 'boolean' },
+    full: { type: 'boolean' },
   },
   required: ['action'],
   additionalProperties: false,
@@ -2560,9 +2568,22 @@ const textOutput = {
 };
 
 const BRIEF_DESCRIPTION =
-  '共驾台共享简报：同工作区人机共读、自动隔离。开工/接手前 action=read 读目标、约束、决策、契约、产物、问题与任务（include_retired=true含已移除；include_drafts=true才显示未确认草稿，草稿不是执行指令）。' +
+  '共驾台共享简报：同工作区人机共读、自动隔离。read读目标、约束、决策、契约、产物、问题；大简报默认索引，full=true全文。include_retired含已移除；include_drafts含未确认草稿（非指令）。' +
   'set_goal仅用于用户明确要求的长期目标（text，scope:turn本次/session本会话/shared共享库；不自动提取或覆盖目标）。add（kind:constraint硬约束/decision已定决策/contract接口字段/artifact关键产物/note；text、rationale、scope）；update（id+text/rationale/scope/decision）；retire id可恢复；supersede（id+replacementId+reason）。decision可填background、alternatives、cost、boundary；来源、确认态系统留痕，agent新写只是未确认稿。' +
   '影响协作及时记入并同步界面；具体可核对，勿写密钥。不绕硬约束或代用户推翻决策，变动用codrive_ask；用户手写受保护，保留原文并提问。';
+
+// Tool results become model input on every following step. Keep routine reads
+// an index instead of shipping archived reports, old results and full checks
+// back into the main session. Authoritative state, UI and explicit full read
+// are unchanged. Small briefs keep their existing full response.
+const BRIEF_AUTO_DIGEST_CHARS = 12000;
+function briefToolText(state, { full = false, includeDrafts = false, includeRetired = false } = {}) {
+  let out = renderBrief(state, { includeDrafts });
+  if (includeRetired) out += `\n\n${renderRetired(state)}`;
+  if (full || includeDrafts || includeRetired || out.length <= BRIEF_AUTO_DIGEST_CHARS) return out;
+  const digest = renderDigest(state);
+  return `${digest}\n\n【按需详情｜本次仅返回索引】完整简报 ${out.length} 字符，索引 ${digest.length} 字符。目标、关键共识、任务状态与下一步保留；逐字细则、验收证据、交接点、旧结果及归档历史未展开。核对时用 codrive_brief action:"read", full:true 读取全文；例行巡视不要取回全文。`;
+}
 
 const ASK_DESCRIPTION =
   '共驾台决策收件箱：确需用户拍板的事转结构化请求，异步不阻塞，限本工作区。' +
@@ -3016,9 +3037,7 @@ export function apply(ctx, config = {}) {
         switch (args.action) {
           case 'read': {
             const state = store.load(workspace);
-            let out = renderBrief(state, { includeDrafts: args.include_drafts === true });
-            if (args.include_retired === true) out += `\n\n${renderRetired(state)}`;
-            return out;
+            return briefToolText(state, { full: args.full === true, includeDrafts: args.include_drafts === true, includeRetired: args.include_retired === true });
           }
           case 'set_goal': {
             const state = store.setGoal(workspace, args.text, by, args.scope ? { scope: args.scope } : {});
@@ -3445,7 +3464,7 @@ export function apply(ctx, config = {}) {
 
   ctx.tools.register({
     name: 'codrive_lane',
-    description: '共驾台任务车道：list 查看任务/结果/交接点；park 仅执行中的子 Agent，说明必须等用户或外部条件的原因后真正挂起；checkpoint 仅执行中，保存有界交接点（summary≤1600 已做/现状、verified≤1200 实测证据、open≤1200 风险未决、next≤600 下一步；勿把推断写成事实）；relay 仅执行中，在已存 checkpoint 后请求真正中断并由全新上下文 Agent 接力同一任务，保留原话/更新/历史，不得冒充完成。',
+    description: '共驾台任务车道：list查任务/结果/交接点；park 仅执行中的子 Agent，说明必须等用户或外部条件的原因后真正挂起；checkpoint 仅执行中，保存有界交接点（summary≤1600 已做/现状、verified≤1200 实测证据、open≤1200 风险未决、next≤600 下一步；勿把推断写成事实）；relay 仅执行中，在已存 checkpoint 后请求真正中断并由全新上下文 Agent 接力同一任务，保留原话/更新/历史，不得冒充完成。',
     parameters: laneParameters,
     output: textOutput,
     async execute(rawArgs, exec) {
@@ -3462,10 +3481,10 @@ export function apply(ctx, config = {}) {
             const own = ident.lane;
             if (!own) return 'codrive_lane：没有关联到执行任务。';
             const cp = own.checkpoint ? `\n当前交接点 v${own.checkpoint.revision}：${own.checkpoint.summary}\n已验证：${own.checkpoint.verified || '（未报告）'}\n未决：${own.checkpoint.open || '（无）'}\n下一步：${own.checkpoint.next || '（无）'}` : '';
-            return `${scopedWorkerText(own)}\n状态：${LANE_STATUSES[own.status] || own.status}${cp}\n你只看到自己的任务与本轮交接点。`;
+            return `${scopedWorkerStatus(own)}${cp}\n你只看到自己的任务与本轮交接点。`;
           }
           if (ident.role !== 'main') return 'codrive_lane：这个工作区已有唯一主会话，本会话只读，不能查看全局任务队列。';
-          return `${renderBrief(state)}\n\n${renderQueueReport(state, laneQueueFor(ctx, state))}`;
+          return `${briefToolText(state)}\n\n${renderQueueReport(state, laneQueueFor(ctx, state))}`;
         }
         if (args.action === 'park') {
           const lane = state.lanes.find((l) => l.ownerSessionId === exec?.agent?.id);
@@ -3512,7 +3531,7 @@ export function apply(ctx, config = {}) {
         const workspace = workspaceForAgent(ctx, agent);
         if (!workspace) return '';
         const ident = identifyIn(ctx, store, journal, workspace, agent?.id, { bind: true });
-        if (ident.role === 'worker') return ident.lane ? `【共驾台 · 执行子会话只读切片】\n${scopedWorkerText(ident.lane)}` : '';
+        if (ident.role === 'worker') return ident.lane ? `【共驾台 · 执行子会话状态指针｜任务切片已在启动/复用消息中，不重复注入】\n${scopedWorkerStatus(ident.lane)}` : '';
         if (ident.role !== 'main') return '【共驾台】本工作区的协调由唯一主会话负责。这个会话不是主会话，只读查看任务；不要修改协作状态、代替用户拍板或分派其他 Agent。';
         return renderMainContext(workspace, ident.collab, ident.core);
       } catch (error) {

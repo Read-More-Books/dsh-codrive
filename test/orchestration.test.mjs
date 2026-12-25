@@ -378,8 +378,13 @@ test('worker gets only its slice, cannot read global brief/spec or make decision
   assert.match(await h.tools.get('codrive_spec').execute({ action: 'read' }, exec), /只由掌握用户总需求/);
   assert.match(await dispatch.execute({ action: 'create', utteranceId: 'u-1', title: '越权', brief: '越权' }, exec), /唯一主会话|主会话专用|禁止/);
   const own = await h.tools.get('codrive_lane').execute({ action: 'list' }, exec);
-  assert.match(own, /你的任务切片|l-1/);
+  assert.match(own, /你的任务切片状态.*l-1/);
+  assert.ok(!own.includes('#2563eb'), 'lane list does not replay the full slice already present in the activation message');
   assert.ok(!own.includes('spec-v2'));
+  const runtimePointer = h.prompts[0].text({ agent: h.sessions.get(worker.childId) });
+  assert.match(runtimePointer, /状态指针[\s\S]*l-1/);
+  assert.ok(runtimePointer.length < 500, 'per-step automatic context stays a tiny worker status pointer');
+  assert.ok(!runtimePointer.includes('#2563eb'));
   const workerHistory = await h.tools.get('codrive_history').execute({ query: '998' }, exec);
   assert.ok(!workerHistory.includes('998'));
   // A worker cannot self-approve, even when insisting its result is perfect.

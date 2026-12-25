@@ -92,7 +92,7 @@ test('tool schemas stay compact while keeping every public action, field and bou
   const expectedNames = ['codrive_ask', 'codrive_brief', 'codrive_dispatch', 'codrive_history', 'codrive_lane', 'codrive_progress', 'codrive_spec', 'codrive_verify'];
   assert.deepEqual([...h.tools.keys()].sort(), expectedNames);
   const expectedKeys = {
-    codrive_brief: ['action', 'kind', 'id', 'text', 'rationale', 'scope', 'decision', 'replacementId', 'reason', 'include_retired', 'include_drafts'],
+    codrive_brief: ['action', 'kind', 'id', 'text', 'rationale', 'scope', 'decision', 'replacementId', 'reason', 'include_retired', 'include_drafts', 'full'],
     codrive_spec: ['action', 'parentVersion', 'title', 'goals', 'constraints', 'requirements', 'assumptions', 'unknowns', 'changeKind', 'changeSummary', 'sourceUtteranceIds', 'version', 'reason'],
     codrive_ask: ['action', 'id', 'question', 'context', 'options', 'recommended', 'rationale', 'risk', 'reversible', 'impact'],
     codrive_dispatch: ['utteranceId', 'action', 'targetLaneId', 'title', 'brief', 'priority', 'dependsOn', 'specVersion', 'requirementIds', 'acceptance', 'acceptanceItems', 'text', 'detail', 'role', 'contextMode', 'route'],
@@ -164,6 +164,31 @@ test('main prompt is a tiny cache-stable pointer; full brief and design stay ava
   assert.ok(fullBrief.length > 500, 'on-demand read still returns the full live brief');
   assert.ok(fullBrief.length > after.length, 'the on-demand brief is much richer than the pointer');
   assert.match(await spec.execute({ action: 'read' }, h.execFor('sess-a')), /设计也要可查/);
+});
+
+test('large brief reads default to compact index; explicit full returns complete details', async () => {
+  const h = harness();
+  const brief = h.tools.get('codrive_brief');
+  const lane = h.tools.get('codrive_lane');
+  const exec = h.execFor('sess-a');
+  assert.match(await brief.execute({ action: 'set_goal', text: '费用优化总目标-INDEX-KEEP' }, exec), /已设定工作区目标/);
+  for (let i = 0; i < 9; i++) {
+    const added = await brief.execute({ action: 'add', kind: 'note', text: `DETAIL-MARKER-${i}-${'细节'.repeat(700)}` }, exec);
+    const id = added.match(/\[(e-\d+)\]/)?.[1];
+    assert.ok(id, `created entry id: ${added}`);
+    assert.equal((await post(h.routes[0], 'confirm_entry', { sessionId: 'sess-a', id })).status, 200, 'make the note a confirmed instruction so the routine view must include or index it');
+  }
+  const index = await brief.execute({ action: 'read' }, exec);
+  assert.ok(index.length < 12000, `routine read stays small, got ${index.length}`);
+  assert.match(index, /按需详情/);
+  assert.match(index, /费用优化总目标-INDEX-KEEP/);
+  assert.doesNotMatch(index, /DETAIL-MARKER-/);
+  const full = await brief.execute({ action: 'read', full: true }, exec);
+  assert.ok(full.length > 12000);
+  for (let i = 0; i < 9; i++) assert.ok(full.includes(`DETAIL-MARKER-${i}-`), 'full read keeps every note');
+  const listed = await lane.execute({ action: 'list' }, exec);
+  assert.match(listed, /按需详情/);
+  assert.doesNotMatch(listed, /DETAIL-MARKER-/);
 });
 
 test('only the bound main sees the brief; workers and other top-level sessions are closed out; workspaces stay isolated', async () => {

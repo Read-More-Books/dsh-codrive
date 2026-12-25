@@ -3,6 +3,12 @@
 
 > v0.35.0 增量（2026-12-24）：`package.json` 升为 **0.35.0**；先读下方「v0.35.0：子任务真正取消」的取消状态机、意图匹配、宿主原语、界面与验证地图。v0.34.3 的原话入账/分派、v0.34.2 的复用归档、v0.34.0 的主会话项目经理制与不抬升契约继续有效。下文旧版本的测试数、版本号与行号是历史记录，不作当前基线。
 
+## 费用治理第四批：模型可见负载索引化（2026-12-25，账单待复测）
+
+- **实际停因与证据。** l-13/l-14 的终态是 `parked + parkReason:"budget" + budgetStop.kind:"runTokens"`，各约 36 次调用、没有源码交付；不是用户停止。本地账本只可作估算，不能把 worker 烧掉预算写成成果。
+- **实现（`index.js`）。** `scopedWorkerStatus(lane)` 是运行期员工的短指针；`briefToolText(state,{full,includeDrafts,includeRetired})` 对超过 `BRIEF_AUTO_DIGEST_CHARS=12000` 的只读简报用 `renderDigest` 索引，显式 `full:true`/草稿/已移除审计保留全文；`codrive_brief read` 与主会话 `codrive_lane list` 使用它，队列报告不变。workers 的 `codrive_lane list` 返回状态指针；显式 `codrive_brief read` 仍返回 `scopedWorkerText`。`briefParameters.full` 是唯一新增字段，schema 总字符预算 `<8600` 保持。
+- **验证与边界。** `test/host.test.mjs` 的 'large brief reads default to compact index; explicit full returns complete details' 用9条已确认长笔记/摘要测默认索引与 `full:true` 无损全文；既有 orchestration 真实 apply 验证 workers 只获切片。当前状态实测 39,462→2,430 字符，worker 自动注入 l-13 1,857→119 / l-14 2,010→118；初始 workerPrompt 仍完整 4,733/4,360。`npm run check`、`npm test` **209/0/0**（`.research/cost-phase4-test.log`）。无新增付费基准调用、无供应商测量结论；绝对费用/综合单价及“极限”仍须真实账单继续验证。
+
 ## 费用保护第一批（2026-12-25，待真实账单验证；保留 v0.35.0 r-38 在途修改）
 
 - **实账与边界。** 供应商截图口径见 README/CHANGELOG：12/24 约 ¥9.1855/亿、12/16 约 ¥5.3184/亿，属于整账号，不是单插件发票。本地账本和原始 usage 只用于归因。12/24 共驾台四会话估算约 USD 2.7572；高成本份额是未缓存 input（约 42.4% 费用）与 output（32.7%），cacheRead 占 token 95% 以上但费用 24.9%。`compress` 后紧随下一调用的额外估算约 USD 0.068/日，是已量化的小止损，不代表 ¥5–6/亿目标完成。
