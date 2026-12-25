@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { createContinuity, deliveryGate, postReviewContext, postReviewSpecSummary, shouldSkipPlanReview } from '../lib/continuity.js';
+import { createContinuity, deliveryGate, mightChangePlan, postReviewContext, postReviewSpecSummary, shouldSkipPlanReview, taskConflictReason } from '../lib/continuity.js';
 import { normalizePlanReview, requestPlanReview } from '../lib/input-review.js';
 
 test('trivial acknowledgements skip the background model call while plan-changing words still review', () => {
@@ -52,6 +52,57 @@ test('post-send plan review only flags a concrete plan-changing conflict', async
   let attempts = 0;
   await assert.rejects(() => requestPlanReview({ callModel: async () => { attempts += 1; return 'not json'; } }), /没有返回 JSON|无法解析/);
   assert.equal(attempts, 2);
+});
+
+test('plan-change detector keeps ordinary messages out of the economical review path', () => {
+  for (const raw of ['取消旧计划', '停止这个方向', '把按钮改为蓝色', '去掉登录页', '改成只做移动端', '撤回刚才需求']) {
+    assert.equal(mightChangePlan(raw), true, raw);
+  }
+  for (const raw of ['请把登录页做得更好看', '顺便加一个测试', '现在进度怎么样？', '好的', '继续完善样式']) {
+    assert.equal(mightChangePlan(raw), false, raw);
+  }
+});
+
+test('on-demand integration gate and task conflict detection stay explicit', () => {
+  const accepted = { id: 'l1', title: '工作', kind: 'work', status: 'done', verificationStatus: 'accepted' };
+  assert.equal(deliveryGate({ lanes: [accepted] }).status, 'needs_integration');
+  const relaxed = deliveryGate({ lanes: [accepted] }, { integrationMode: 'on_demand' });
+  assert.equal(relaxed.status, 'verified');
+  assert.equal(relaxed.evidenceReused, true);
+  assert.equal(relaxed.integrationRequired, false);
+  assert.equal(taskConflictReason({ lanes: [accepted] }), '');
+  const conflict = taskConflictReason({ lanes: [
+    { ...accepted, requirementIds: ['r-1'] },
+    { id: 'l2', title: '另一任务', kind: 'work', status: 'running', verificationStatus: 'pending', requirementIds: ['r-1'] },
+  ] });
+  assert.match(conflict, /需求 r-1.*l1、l2/);
+  assert.equal(taskConflictReason({ lanes: [
+    { ...accepted, requirementIds: ['r-1'] },
+    { ...accepted, id: 'l2', requirementIds: ['r-2'] },
+  ] }), '');
+});
+
+test('plan review route override reaches llm.stream without touching the conversation selection', async () => {
+  let seen = null;
+  const llm = {
+    stream(options) {
+      seen = options;
+      return (async function* () {
+        yield { type: 'text-delta', text: '{"needsChoice":false,"summary":"一致"}' };
+        yield { type: 'finish', reason: { kind: 'stop' } };
+      })();
+    },
+  };
+  const reply = await requestPlanReview({
+    llm, selection: { provider: 'main-provider', model: 'main-model' },
+    route: { provider: 'cheap', model: 'mini', maxTokens: 333, effort: 'off' },
+    context: '当前计划 A',
+  });
+  assert.equal(reply.needsChoice, false);
+  assert.deepEqual(
+    { provider: seen.provider, model: seen.model, maxTokens: seen.maxTokens, reasoningEffort: seen.reasoningEffort },
+    { provider: 'cheap', model: 'mini', maxTokens: 333, reasoningEffort: 'off' },
+  );
 });
 
 test('post-send review ledger deduplicates messages, persists only real conflicts, and acknowledges without deleting', () => {

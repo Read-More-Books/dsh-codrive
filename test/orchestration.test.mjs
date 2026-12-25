@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Readable } from 'node:stream';
 import { apply } from '../index.js';
-import { mainRoutingPrompt } from '../lib/coordinator.js';
+import { MAIN_ROUTING_GUIDE, mainRoutingPrompt, reuseMessage, workerPrompt } from '../lib/coordinator.js';
 
 function harness(options = {}) {
   const base = mkdtempSync(join(tmpdir(), 'codrive-orch-'));
@@ -296,6 +296,167 @@ test('worker model route is optional, validated, allowlisted, and passed as agen
   assert.equal(h.sessions.size, sessionsBefore, 'no child session is created for the denied route');
 });
 
+test('economy defaults and presets are reversible; compact prompts keep a stable prefix', async () => {
+  const h = harness();
+  const defaults = (await h.post('settings', { sessionId: 'sess-a' })).json.settings;
+  assert.equal(defaults.economyMode, true);
+  assert.equal(defaults.planReviewMode, 'changes');
+  assert.equal(defaults.routingPromptMode, 'compact');
+  assert.equal(defaults.workerBriefingMode, 'compact');
+  assert.equal(defaults.integrationMode, 'on_demand');
+  assert.deepEqual(defaults.workerDefaults, { maxTokens: 8192, effort: 'off' });
+  assert.equal(defaults.workerTokenBudget, 200000);
+  assert.equal(defaults.reviewRoute, null);
+
+  const full = await h.post('set_settings', { sessionId: 'sess-a', preset: 'full' });
+  assert.equal(full.status, 200, JSON.stringify(full.json));
+  assert.equal(full.json.settings.economyMode, false);
+  assert.equal(full.json.settings.planReviewMode, 'always');
+  assert.equal(full.json.settings.routingPromptMode, 'full');
+  assert.equal(full.json.settings.workerBriefingMode, 'full');
+  assert.equal(full.json.settings.integrationMode, 'always');
+  assert.equal(full.json.settings.workerDefaults, null);
+  assert.equal(full.json.settings.workerTokenBudget, 0);
+  const back = await h.post('set_settings', { sessionId: 'sess-a', preset: 'economy' });
+  assert.equal(back.json.settings.economyMode, true);
+  assert.equal(back.json.settings.integrationMode, 'on_demand');
+  assert.deepEqual(back.json.settings.workerDefaults, { maxTokens: 8192, effort: 'off' });
+  const badPreset = await h.post('set_settings', { sessionId: 'sess-a', preset: 'ultra' });
+  assert.equal(badPreset.status, 400);
+
+  await firstLane(h);
+  assert.deepEqual(h.activations[0].agentOptions, { maxTokens: 8192, reasoningEffort: 'off' });
+
+  const coreA = { lanes: [{ id: 'l-1', title: '实现登录页', status: 'running', priority: 2, specVersion: 'spec-v1', verificationStatus: 'pending', checkpoint: { summary: '正在跑测试' } }] };
+  const coreB = { lanes: [{ id: 'l-9', title: '另一个任务', status: 'parked', priority: 1 }] };
+  const a = mainRoutingPrompt({ id: 'u-1', text: '补充细节' }, { path: 'dsh-codrive' }, { currentSpecId: 'spec-v1' }, coreA);
+  const b = mainRoutingPrompt({ id: 'u-2', text: '取消旧计划' }, { path: 'dsh-codrive' }, { currentSpecId: 'spec-v2' }, coreB);
+  assert.ok(a.startsWith(`${MAIN_ROUTING_GUIDE}\n\n`), 'routing prompt starts with the static guide');
+  assert.ok(b.startsWith(`${MAIN_ROUTING_GUIDE}\n\n`), 'other utterances share the same prefix');
+  assert.equal(a.slice(0, MAIN_ROUTING_GUIDE.length), b.slice(0, MAIN_ROUTING_GUIDE.length));
+  assert.doesNotMatch(MAIN_ROUTING_GUIDE, /l-1|l-9|实现登录页/, 'dynamic lanes never enter the stable prefix');
+  assert.match(a, /活动任务摘要/);
+  assert.match(a, /l-1/);
+  assert.match(a, /实现登录页/);
+  assert.doesNotMatch(a, /l-9/);
+  assert.match(b, /l-9/);
+  assert.doesNotMatch(b, /实现登录页/);
+  assert.ok(a.length < 1900, `compact routing prompt should stay small, got ${a.length}`);
+  assert.ok(a.length - MAIN_ROUTING_GUIDE.length < 600, 'dynamic summary stays bounded');
+  const fullRoute = mainRoutingPrompt({ id: 'u-1', text: 'x' }, { path: 'dsh-codrive' }, { currentSpecId: 'spec-v1' }, { lanes: [] }, { mode: 'full' });
+  assert.ok(fullRoute.length > a.length, 'full routing template remains available');
+
+  const lane = { id: 'l-1', title: '实现登录页', text: '实现登录页并测试', brief: '实现登录页，运行测试', specVersion: 'spec-v1', requirementIds: ['r-1'], acceptance: '测试通过', runCount: 1 };
+  const compactWorker = workerPrompt(lane, { path: '/w' }, { policy: { mode: 'ask' } });
+  const fullWorker = workerPrompt(lane, { path: '/w' }, { policy: { mode: 'ask' } }, { mode: 'full' });
+  assert.match(fullWorker, /开始执行时先用原生 send_message/);
+  assert.doesNotMatch(compactWorker, /开始执行时先用原生 send_message/);
+  assert.ok(compactWorker.length < fullWorker.length);
+  const reuseCompact = reuseMessage({ ...lane, ownerName: 'n', ownerSessionId: 'c', runCount: 2, reuseCount: 1 }, { title: '旧任务' }, '/w');
+  const reuseFull = reuseMessage({ ...lane, ownerName: 'n', ownerSessionId: 'c', runCount: 2, reuseCount: 1 }, { title: '旧任务' }, '/w', { mode: 'full' });
+  assert.match(reuseFull, /已开始：任务编号/);
+  assert.doesNotMatch(reuseCompact, /已开始：任务编号/);
+  assert.ok(reuseCompact.length < reuseFull.length);
+});
+
+test('unsupported default reasoning effort falls back to the model default without failing the lane', async () => {
+  const h = harness();
+  const original = h.subagents.startActivation.bind(h.subagents);
+  let attempts = 0;
+  h.subagents.startActivation = async (req) => {
+    attempts += 1;
+    if (attempts === 1 && req.agentOptions?.reasoningEffort) {
+      const error = new Error('provider model does not support reasoning effort "off"');
+      error.code = 'UNSUPPORTED_REASONING_EFFORT';
+      throw error;
+    }
+    return original(req);
+  };
+  await firstLane(h);
+  assert.equal(attempts, 2);
+  assert.equal(h.activations.length, 1);
+  assert.deepEqual(h.activations[0].agentOptions, { maxTokens: 8192 }, 'only the unsupported effort is dropped');
+  assert.equal((await h.stateOf()).lanes[0].status, 'running');
+});
+
+test('worker token budget parks and interrupts a runaway lane while keeping its usage', async () => {
+  const h = harness();
+  await firstLane(h);
+  const childId = h.activations[0].childId;
+  assert.equal((await h.post('set_settings', { sessionId: 'sess-a', workerTokenBudget: 100 })).status, 200);
+  h.emit('agent/status', { agent: { id: childId }, status: 'running' });
+  h.emit('session/event', { id: childId }, { type: 'assistant/message', data: { message: { content: [{ type: 'text', text: '步骤' }] }, usage: { inputTokens: 80, outputTokens: 30 } } });
+  await h.waitFor(async () => {
+    const lane = (await h.stateOf()).lanes[0];
+    return lane.status === 'parked' && lane.parkReason === 'budget';
+  }, 'budget guard parks the lane');
+  const lane = (await h.stateOf()).lanes[0];
+  assert.match(lane.parkNote, /预算上限 100/);
+  assert.deepEqual(lane.usage, { inputTokens: 80, outputTokens: 30 });
+  assert.ok(h.interrupts.some((item) => item.id === childId), 'runaway worker is interrupted');
+  assert.deepEqual(lane.live.usage, { inputTokens: 0, outputTokens: 0 }, 'live segment resets for a later explicit resume');
+});
+
+test('on-demand integration runs only on conflict/failure triggers and reuses existing evidence', async () => {
+  const h = harness();
+  await firstLane(h);
+  await h.post('utterance', { sessionId: 'sess-a', text: '再做一个共用同一需求的相关切片' });
+  await h.tools.get('codrive_dispatch').execute({ utteranceId: 'u-2', action: 'create', title: '相关切片', brief: '处理相关切片', acceptance: '通过', requirementIds: ['r-1'] }, h.execFor('sess-a'));
+  await h.waitFor(() => h.activations.length === 2, 'second worker');
+  const [firstChild, secondChild] = h.activations.map((a) => a.childId);
+  h.end(firstChild, 'completed', '完成一');
+  h.end(secondChild, 'completed', '完成二');
+  await h.waitFor(async () => (await h.stateOf()).lanes.filter((l) => l.kind === 'work').every((l) => l.status === 'done'), 'both workers done');
+  const verify = h.tools.get('codrive_verify');
+  const accepted = await verify.execute({ laneId: 'l-1', verdict: 'accepted', summary: '通过一', evidence: '真实证据一：单测 10 passed' }, h.execFor('sess-a'));
+  assert.match(accepted, /按需创建|任务冲突/);
+  await h.waitFor(() => h.activations.some((a) => a.label.includes('按需集成')), 'conflict integration activation');
+  const integration = h.activations.find((a) => a.label.includes('按需集成'));
+  assert.match(integration.text, /先复用已有验收证据/);
+  assert.match(integration.text, /真实证据一：单测 10 passed/);
+  const integrationLane = (await h.stateOf()).lanes.find((l) => l.kind === 'integration');
+  assert.equal(integrationLane.title, '按需集成与冲突核对');
+
+  // A multi-lane rejection also triggers on-demand integration; a single-lane
+  // failure does not (covered by the earlier single-lane tests).
+  const h2 = harness();
+  await firstLane(h2);
+  await h2.post('utterance', { sessionId: 'sess-a', text: '再做第二个独立需求' });
+  await saveDesign(h2, { title: '两个需求', goals: ['完成两个切片'], requirements: [
+    { id: 'r-1', text: '实现登录页并验证', kind: 'requirement', acceptance: '测试通过', sources: ['u-1'] },
+    { id: 'r-2', text: '更新帮助文档', kind: 'requirement', acceptance: '文档更新', sources: ['u-2'] },
+  ] }, { parentVersion: 'spec-v1', changeKind: 'amend', changeSummary: '新增文档需求', sourceUtteranceIds: ['u-2'] });
+  await h2.tools.get('codrive_dispatch').execute({ utteranceId: 'u-2', action: 'create', title: '更新文档', brief: '更新帮助文档', acceptance: '文档更新', requirementIds: ['r-2'] }, h2.execFor('sess-a'));
+  await h2.waitFor(() => h2.activations.length === 2, 'second independent worker');
+  const [a1, a2] = h2.activations.map((a) => a.childId);
+  h2.end(a1, 'completed', '完成一');
+  h2.end(a2, 'completed', '完成二');
+  await h2.waitFor(async () => (await h2.stateOf()).lanes.filter((l) => l.kind === 'work').every((l) => l.status === 'done'), 'both independent workers done');
+  const verify2 = h2.tools.get('codrive_verify');
+  await verify2.execute({ laneId: 'l-1', verdict: 'accepted', summary: '通过一', evidence: '证据一：测试通过' }, h2.execFor('sess-a'));
+  assert.equal(h2.activations.filter((a) => a.label.includes('按需集成') || a.label.includes('总控集成')).length, 0, 'accepted independent lanes do not auto-spawn integration');
+  const rejected = await verify2.execute({ laneId: 'l-2', verdict: 'rejected', summary: '文档缺失', evidence: '未找到章节' }, h2.execFor('sess-a'));
+  assert.match(rejected, /按需创建/);
+  await h2.waitFor(() => h2.activations.some((a) => a.label.includes('按需集成')), 'failure integration activation');
+  const failureIntegration = h2.activations.find((a) => a.label.includes('按需集成'));
+  assert.match(failureIntegration.text, /触发：验收失败/);
+  assert.match(failureIntegration.text, /证据一：测试通过/);
+  assert.equal((await h2.stateOf()).lanes.find((l) => l.kind === 'integration').title, '按需集成与失败复核');
+});
+
+test('full collaboration preset restores legacy worker defaults and automatic integration', async () => {
+  const h = harness();
+  assert.equal((await h.post('set_settings', { sessionId: 'sess-a', preset: 'full' })).status, 200);
+  await firstLane(h);
+  assert.equal(h.activations[0].agentOptions, undefined, 'full preset inherits the main session defaults');
+  assert.match(h.activations[0].text, /开始执行时先用原生 send_message/);
+  const child = h.activations[0].childId;
+  h.end(child, 'completed', '完成');
+  await h.waitFor(async () => (await h.stateOf()).lanes[0].status === 'done', 'worker done');
+  assert.match(await h.tools.get('codrive_verify').execute({ laneId: 'l-1', verdict: 'accepted', summary: '通过', evidence: '真实证据' }, h.execFor('sess-a')), /验收通过/);
+  await h.waitFor(() => h.activations.some((a) => a.label.includes('总控集成')), 'legacy auto integration restored');
+});
+
 test('worker token usage accumulates in live activity and is persisted on the lane at settlement', async () => {
   const h = harness();
   await firstLane(h);
@@ -520,14 +681,12 @@ test('main-only update, design revision invalidation, restore-as-new-version and
   ] };
   await saveDesign(h, v4, { parentVersion: 'spec-v3', changeKind: 'amend', changeSummary: '恢复蓝色并新增文档任务', sourceUtteranceIds: ['u-3'] });
   await h.tools.get('codrive_dispatch').execute({ utteranceId: 'u-3', action: 'create', title: '更新文档', brief: '只更新 README 的使用章节', requirementIds: ['r-3'], acceptance: '文档存在对应章节' }, h.execFor('sess-a'));
-  // Acceptance of the only work lane now also spawns the independent final
-  // integration employee, so the newly dispatched docs worker is child-3.
   await h.waitFor(() => h.activations.some((a) => a.label.includes('更新文档')), 'docs worker');
   const docsActivation = h.activations.find((a) => a.label.includes('更新文档'));
-  assert.equal(h.activations.filter((a) => a.label.includes('总控集成')).length, 1, 'real integration employee was scheduled by accepted verification');
+  assert.equal(h.activations.filter((a) => a.label.includes('总控集成') || a.label.includes('按需集成')).length, 0, 'on-demand mode does not spawn an integration employee after a single accepted work lane');
   st = await h.stateOf();
   const docsLane = st.lanes.find((l) => l.title === '更新文档');
-  assert.ok(docsLane, 'the new work lane is created independently of the main-session integration record');
+  assert.ok(docsLane, 'the new work lane stays independent from any integration record');
   const vetoed = await h.tools.get('codrive_dispatch').execute({ utteranceId: 'u-3', action: 'veto', targetLaneId: docsLane.id }, h.execFor('sess-a'));
   assert.match(vetoed, /已否决并取消/);
   assert.ok(h.interrupts.some((x) => x.id === docsActivation.childId && x.opts.kind === 'user'));
@@ -843,10 +1002,11 @@ test('v0.34 pm-loop: dispatch returns before the employee is activated; the main
   assert.equal(h.activations[0].delivery, 'parent', 'employee final report is delivered back to the main by the host');
   assert.equal(h.activations[0].parentId, 'sess-a');
   const workerText = h.activations[0].text;
-  assert.match(workerText, /开始执行时先用原生 send_message.*已开始/);
-  assert.match(workerText, /阻塞\/需拍板.*send_message.*checkpoint/s);
+  assert.match(workerText, /不要发送「已开始」类汇报/);
+  assert.match(workerText, /阻塞\/需拍板.*原生 send_message.*codrive_lane action=checkpoint/s);
   assert.match(workerText, /完成\/失败：结果摘要/);
   assert.match(workerText, /不要给主会话发 wait_agent、等待完成、轮询/);
+  assert.ok(workerText.length < 1700, `compact worker prompt should stay small, got ${workerText.length}`);
   const state = await h.stateOf();
   assert.equal(state.lanes[0].status, 'running');
   assert.equal(state.lanes[0].ownerSessionId, 'child-1');
@@ -977,8 +1137,8 @@ test('v0.34.1 reuse: an accepted idle employee is woken in the same lane for a r
   assert.equal(st.lanes[0].resultStatus, 'completed');
   assert.equal(st.lanes[0].verificationStatus, 'pending');
   const oldEvidence = '第一轮验收：真实单测日志 12 passed，登录截图核对通过';
-  assert.match(await h.tools.get('codrive_verify').execute({ laneId: 'l-1', verdict: 'accepted', summary: '第一轮通过', evidence: oldEvidence }, h.execFor('sess-a')), /验收通过/);
-  await h.waitFor(() => h.activations.some((a) => a.label.includes('总控集成')), 'accepted work schedules its independent integration employee');
+  assert.match(await h.tools.get('codrive_verify').execute({ laneId: 'l-1', verdict: 'accepted', summary: '第一轮通过', evidence: oldEvidence }, h.execFor('sess-a')), /验收通过|按需集成模式/);
+  assert.equal(h.activations.filter((a) => a.label.includes('总控集成') || a.label.includes('按需集成')).length, 0, 'on-demand mode reuses evidence without spawning an integration employee');
   const baselineActivations = h.activations.length;
   st = await h.stateOf();
   assert.equal(st.lanes.find((l) => l.id === 'l-1').verificationStatus, 'accepted');
@@ -1124,8 +1284,8 @@ test('v0.34.1 reuse: updating a finished employee archives its accepted round, r
   assert.equal(main.wakeCount, 1);
   finishMainTurn(h);
   const oldEvidence = '第一轮真实测试输出：12 passed';
-  assert.match(await h.tools.get('codrive_verify').execute({ laneId: 'l-1', verdict: 'accepted', summary: '第一轮通过', evidence: oldEvidence }, h.execFor('sess-a')), /验收通过/);
-  await h.waitFor(() => h.activations.some((a) => a.label.includes('总控集成')), 'accepted work schedules its independent integration employee');
+  assert.match(await h.tools.get('codrive_verify').execute({ laneId: 'l-1', verdict: 'accepted', summary: '第一轮通过', evidence: oldEvidence }, h.execFor('sess-a')), /验收通过|按需集成模式/);
+  assert.equal(h.activations.filter((a) => a.label.includes('总控集成') || a.label.includes('按需集成')).length, 0, 'on-demand mode reuses evidence without spawning an integration employee');
   const baselineActivations = h.activations.length;
   assert.equal((await h.stateOf()).lanes[0].verificationStatus, 'accepted');
 

@@ -38,14 +38,14 @@ import { analyzeRequest } from './lib/intake.js';
 import { recoverHumanLedger } from './lib/human-ledger.js';
 import { deriveAttention } from './lib/attention.js';
 import { createInputReviews, requestInputReview, requestPlanReview } from './lib/input-review.js';
-import { createContinuity, deliveryGate, postReviewContext, postReviewSpecSummary, reviewFailure, shouldSkipPlanReview } from './lib/continuity.js';
+import { createContinuity, deliveryGate, mightChangePlan, postReviewContext, postReviewSpecSummary, reviewFailure, shouldSkipPlanReview, taskConflictReason } from './lib/continuity.js';
 import { createLiveActivity, attachLiveActivity } from './lib/live-activity.js';
 import { attachPrimaryToolGuard } from './lib/primary-policy.js';
 import {
   createJournal, currentSpec, diffSpecs, renderDiff, renderSpec,
   searchHistory,
 } from './lib/journal.js';
-import { createPrefs, EVENT_LIMITS } from './lib/prefs.js';
+import { createPrefs, EVENT_LIMITS, PLAN_REVIEW_MODES, PROMPT_MODES, INTEGRATION_MODES, PRESET_NAMES } from './lib/prefs.js';
 import { renderProgress, progressLine } from './lib/progress.js';
 import { AcceptanceError, buildChecks, normalizeAcceptanceItems, renderChecks, summarize as summarizeAcceptance } from './lib/acceptance.js';
 import { translateText } from './lib/translate.js';
@@ -524,15 +524,18 @@ function allowedWorkerRoutes(ctx) {
   return undefined;
 }
 
-/** Optional worker route from settings; never guessed, validated by the host. */
+/** Optional worker route merged with the economy defaults; validated by the host. */
 function workerAgentOptions(ctx, prefs, spawnProvider) {
   const route = prefs?.workerRoute;
-  if (!route) return undefined;
+  const defaults = prefs?.workerDefaults;
+  const maxTokens = route?.maxTokens !== undefined ? route.maxTokens : defaults?.maxTokens;
+  const effort = route?.effort || defaults?.effort;
+  if (!route && maxTokens === undefined && !effort) return undefined;
   if (spawnProvider && spawnProvider.capabilities && spawnProvider.capabilities.agentOptions === false) {
     throw new Error('当前 spawn 子 Agent 后端不支持 agentOptions，无法应用员工模型路由；请留空沿用主会话');
   }
   const options = {};
-  if (route.provider && route.model) {
+  if (route && route.provider && route.model) {
     const allowed = allowedWorkerRoutes(ctx);
     if (Array.isArray(allowed) && !allowed.some((item) => item && item.provider === route.provider && item.model === route.model)) {
       const names = allowed.map((item) => (item ? `${item.provider}/${item.model}` : '')).filter(Boolean).join('、') || '（无）';
@@ -541,9 +544,33 @@ function workerAgentOptions(ctx, prefs, spawnProvider) {
     options.provider = route.provider;
     options.model = route.model;
   }
-  if (route.maxTokens !== undefined) options.maxTokens = route.maxTokens;
-  if (route.effort) options.reasoningEffort = route.effort;
+  if (maxTokens !== undefined) options.maxTokens = maxTokens;
+  if (effort) options.reasoningEffort = effort;
   return Object.keys(options).length ? options : undefined;
+}
+
+/** Stop a runaway worker once its current run crosses the configured token budget. */
+function guardWorkerBudget(ctx, prefs, store, live, sessionId, usage) {
+  if (!prefs.enabled) return;
+  const budget = Number(prefs.workerTokenBudget) || 0;
+  if (budget <= 0) return;
+  const total = Math.max(0, Math.floor(Number(usage?.inputTokens) || 0)) + Math.max(0, Math.floor(Number(usage?.outputTokens) || 0));
+  if (total < budget) return;
+  for (const workspace of savedWorkspaces(store)) {
+    let state;
+    try { state = store.load(workspace); } catch { continue; }
+    const lane = state.lanes.find((l) => l.ownerSessionId === sessionId && l.status === 'running');
+    if (!lane) continue;
+    try {
+      store.addLanePark(workspace, lane.id, 'budget', `本任务 Token 已用 ${total}，达到预算上限 ${budget}，已自动挂起以避免继续消耗；原上下文保留，确认后可恢复。`, { usage });
+      interruptChild(ctx, sessionId);
+      live.resetUsage(sessionId);
+      logWarn(ctx, `[codrive] ${lane.id} 达到 token 预算 ${budget}，已挂起并中断；本次累计 ${total}`);
+    } catch (error) {
+      logWarn(ctx, '[codrive] 预算保护挂起失败:', errText(error));
+    }
+    return;
+  }
 }
 
 /** Start one ready lane as a real continuable DSH child Agent. */
@@ -571,17 +598,18 @@ async function startLane(ctx, store, workspace, laneId) {
     if (!rootWorkspace || rootWorkspace.key !== workspace.key) throw new Error('原会话已不属于这个工作区');
     const provider = typeof runtime.getProvider === 'function' ? runtime.getProvider('spawn') : undefined;
     if (!provider) throw new Error('当前宿主没有可用的 spawn 子 Agent 后端');
-    const agentOptions = workerAgentOptions(ctx, prefsOf(ctx), provider);
-    let promptText = workerPrompt(lane, workspace, state);
+    const prefs = prefsOf(ctx);
+    const agentOptions = workerAgentOptions(ctx, prefs, provider);
+    let promptText = workerPrompt(lane, workspace, state, { mode: prefs?.workerBriefingMode || 'compact' });
     const pending = (lane.updates || []).filter((u) => !u.delivered);
     if (pending.length) promptText += `\n\n【用户随后追加的指示（按时间顺序，仍然有效）】\n${pending.map((u) => `- ${u.text}`).join('\n')}`;
-    const activation = await runtime.startActivation({
+    const buildRequest = (options) => ({
       provider: 'spawn',
       name: `cd-${lane.id}-${randomUUID().slice(0, 6)}`,
       label: `共驾台 · ${String(lane.title).slice(0, 64)}`,
       parent: root,
       prompt: [{ type: 'text', text: promptText }],
-      ...(agentOptions ? { agentOptions } : {}),
+      ...(options ? { agentOptions: options } : {}),
       signal: AbortSignal.timeout(120_000),
       // Parent-delivered local children are cataloged by DSH: the host sends
       // the employee's final report/settlement back to this main session and
@@ -590,6 +618,22 @@ async function startLane(ctx, store, workspace, laneId) {
       // synthetic completion notice.
       delivery: 'parent',
     });
+    let activeOptions = agentOptions;
+    let activation;
+    try {
+      activation = await runtime.startActivation(buildRequest(activeOptions));
+    } catch (error) {
+      const message = errText(error);
+      if (activeOptions?.reasoningEffort && /UNSUPPORTED_REASONING_EFFORT|reasoning effort/i.test(message)) {
+        const fallback = { ...activeOptions };
+        delete fallback.reasoningEffort;
+        activeOptions = Object.keys(fallback).length ? fallback : undefined;
+        logWarn(ctx, '[codrive] 员工思考强度不被当前模型支持，已回退为模型默认:', message);
+        activation = await runtime.startActivation(buildRequest(activeOptions));
+      } else {
+        throw error;
+      }
+    }
     // Only a host-accepted activation becomes running. The employee id and
     // truthful running state are persisted together; a failed/timed-out call
     // never leaves a fake running lane behind.
@@ -1009,6 +1053,17 @@ function settingsPayload(ctx, prefs, store, sessionId) {
     userDictionaryMax: 100,
     userDictionaryTermMax: 40,
     workerRoute: raw.workerRoute ? { ...raw.workerRoute } : null,
+    reviewRoute: raw.reviewRoute ? { ...raw.reviewRoute } : null,
+    workerDefaults: raw.workerDefaults ? { ...raw.workerDefaults } : null,
+    workerTokenBudget: raw.workerTokenBudget,
+    planReviewMode: raw.planReviewMode,
+    planReviewModes: ['off', 'changes', 'always'],
+    routingPromptMode: raw.routingPromptMode,
+    workerBriefingMode: raw.workerBriefingMode,
+    promptModes: ['compact', 'full'],
+    integrationMode: raw.integrationMode,
+    integrationModes: ['on_demand', 'always'],
+    economyMode: prefs.isEconomyPreset(),
     paused: isSessionPaused(ctx, sessionId),
     updatedAt: raw.updatedAt || null,
     workspace: report,
@@ -1016,11 +1071,12 @@ function settingsPayload(ctx, prefs, store, sessionId) {
   };
 }
 
-async function modelReviewFor(ctx, raw, sessionId, dictionary = []) {
+async function modelReviewFor(ctx, raw, sessionId, dictionary = [], route = null) {
   try {
     const review = await requestInputReview({
       llm: service(ctx, 'llm'),
       selection: service(ctx, 'agentDefaultModel')?.currentSelection?.(),
+      route,
       raw,
       sessionId: sessionId || 'codrive-input-review',
       dictionary,
@@ -1169,6 +1225,9 @@ function onInboxInserted(ctx, prefs, store, journal, continuity, { agent, messag
     // Content-free acknowledgements cannot change the plan; skip the extra
     // background model call instead of billing a review turn for them.
     if (shouldSkipPlanReview(raw)) return;
+    const reviewMode = prefs.planReviewMode;
+    if (reviewMode === 'off') return;
+    if (reviewMode === 'changes' && !mightChangePlan(raw)) return;
     const messageId = typeof message.id === 'string' && message.id ? message.id : `anon-${Date.now()}`;
     const saved = continuity.beginReview(workspace, messageId, raw, { ownerSessionId: agent.id });
     if (saved.duplicate) return;
@@ -1198,6 +1257,7 @@ function onInboxInserted(ctx, prefs, store, journal, continuity, { agent, messag
           requestPlanReview({
             llm: service(ctx, 'llm'),
             selection: service(ctx, 'agentDefaultModel')?.currentSelection?.(),
+            route: prefs.reviewRoute,
             context, sessionId: agent.id, signal: controller.signal, timeoutMs: POST_REVIEW_TIMEOUT_MS,
           }),
           limit,
@@ -1229,30 +1289,62 @@ function onInboxInserted(ctx, prefs, store, journal, continuity, { agent, messag
   } catch (error) { logWarn(ctx, '[codrive] 安排发送后审校失败:', errText(error)); }
 }
 
-// Once every work lane has passed verification, schedule a real employee for
-// independent final integration. The main session stays a project manager: it
-// must not implement or run long checks itself. The integration lane uses the
-// ordinary worker scheduler, evidence trail and parent-delivered report/wake.
-function ensureIntegrationLane(ctx, store, journal, continuity, workspace) {
+function integrationEvidenceSummary(work) {
+  const lines = work.map((lane) => {
+    const verification = lane.verification && typeof lane.verification === 'object' ? lane.verification : null;
+    const checks = Array.isArray(verification?.checks)
+      ? verification.checks.slice(0, 4).map((c) => `${c.itemId}:${c.verdict}${c.evidence ? `(${String(c.evidence).replace(/\s+/g, ' ').slice(0, 100)})` : ''}`).join('；')
+      : '';
+    const evidence = verification?.evidence || checks || '';
+    return `- ${lane.id}《${lane.title}》：${lane.status}/${lane.verificationStatus || 'pending'}${verification?.summary ? `；结论：${String(verification.summary).replace(/\s+/g, ' ').slice(0, 120)}` : ''}${evidence ? `；证据：${String(evidence).replace(/\s+/g, ' ').slice(0, 260)}` : ''}`;
+  });
+  return lines.length ? lines.join('\n') : '- （暂无已验收证据）';
+}
+
+// Auto mode restores the historical "always integrate after all work passed"
+// flow. On-demand mode only creates an integration employee for a concrete
+// trigger (verification failure / task conflict) and tells it to reuse the
+// existing per-lane evidence instead of re-running unaffected checks.
+function ensureIntegrationLane(ctx, store, journal, continuity, workspace, options = {}) {
   if (!continuity) return null;
+  const prefs = prefsOf(ctx);
+  const mode = options.mode || prefs?.integrationMode || 'always';
   const state = store.load(workspace);
-  const gate = deliveryGate(state);
-  if (gate.status !== 'needs_integration') return null;
+  const gate = deliveryGate(state, { integrationMode: mode });
+  const existing = state.lanes.filter((lane) => lane.kind === 'integration' && lane.status !== 'cancelled');
+  if (existing.some((lane) => ['ready', 'running', 'parked'].includes(lane.status) || (lane.status === 'done' && lane.verificationStatus === 'accepted'))) return null;
+  if (mode === 'always') {
+    if (gate.status !== 'needs_integration') return null;
+  } else if (!options.trigger || options.trigger === 'auto') {
+    return null;
+  }
   const primaryId = journal.load(workspace).primary?.sessionId;
   const agent = primaryId ? liveAgent(ctx, primaryId) : null;
   if (!agent) return null;
   const work = state.lanes.filter((lane) => lane.kind !== 'integration' && lane.status !== 'cancelled');
   const c = journal.load(workspace);
   const spec = currentSpec(c);
-  const brief = `你是接受主会话委派的真实集成员工，负责最终集成与端到端验证，主会话不会亲自接手实现或跑长测试。所有工作子任务已通过各自验收，但自报不等于可交付：请读取并实际检查 ${work.map((lane) => `${lane.id} ${lane.title}`).join('、')} 的产物是否相互兼容、合并后是否覆盖原始目标与活设计，运行必要的端到端命令/测试并保存可核对证据。发现集成缺陷时由你修复、补回归并重新运行受影响检查；无法在本切片内修复或确实需要用户拍板的，如实向主会话汇报阻塞、事实与推荐，不伪造通过。完成后向主会话正式汇报：做了什么、逐项验收结果、实测数字/命令/流程证据、遗留风险与未验证项；先标记待验收，只有主会话能验收，你不能给自己通过。`;
+  const evidence = integrationEvidenceSummary(work);
+  const triggerLabel = options.trigger === 'verification_failed' ? '验收失败' : options.trigger === 'task_conflict' ? '任务冲突' : '按需复核';
+  const onDemand = mode === 'on_demand';
+  const title = onDemand
+    ? (options.trigger === 'task_conflict' ? '按需集成与冲突核对' : '按需集成与失败复核')
+    : '总控集成与最终验收';
+  const brief = onDemand
+    ? `你是按需启动的集成复核员工（触发：${triggerLabel}），主会话不亲自接手实现或长测试。触发原因：${options.reason || triggerLabel}。\n先复用已有验收证据，不要重复执行已验证且未受影响的检查：\n${evidence}\n只核对与触发原因相关的交叉点、冲突或失败原因；若现有证据已足以覆盖，直接汇总结论，无需重跑全量测试；只有证据不足或失败确实指向缺陷时，才运行最小必要复测/修复，并明确说明哪些结论来自复用证据、哪些来自新复测。无法在本切片修复或需用户拍板时，如实向主会话汇报阻塞、事实与推荐。完成后向主会话正式汇报：触发问题结论、复用/新增证据、改动、逐项验收结果、遗留风险；先标记待验收，只有主会话能验收，你不能给自己通过。`
+    : `你是接受主会话委派的真实集成员工，负责最终集成与端到端验证，主会话不会亲自接手实现或跑长测试。所有工作子任务已通过各自验收，但自报不等于可交付：请读取并实际检查 ${work.map((lane) => `${lane.id} ${lane.title}`).join('、')} 的产物是否相互兼容、合并后是否覆盖原始目标与活设计，优先复用下方已有逐项证据，只对未覆盖处运行必要复测并保存可核对证据。发现集成缺陷时由你修复、补回归并重新运行受影响检查；无法在本切片内修复或确实需要用户拍板的，如实向主会话汇报阻塞、事实与推荐，不伪造通过。完成后向主会话正式汇报：做了什么、逐项验收结果、实测数字/命令/流程证据、遗留风险与未验证项；先标记待验收，只有主会话能验收，你不能给自己通过。\n已有逐项证据（可复用）：\n${evidence}`;
   const extra = {
-    kind: 'integration', title: '总控集成与最终验收', brief, priority: 1,
+    kind: 'integration', title, brief, priority: 1,
     specVersion: spec?.id || '', requirementIds: (spec?.requirements || []).filter((r) => r.status !== 'removed').map((r) => r.id),
-    acceptance: '所有工作产物已实际整合，端到端结果符合原始目标；验收证据可核对，不能只汇总自报完成。',
-    acceptanceItems: [{ id: 'integration-e2e', text: '所有工作产物已实际整合；按原目标完成端到端验证并记录真实证据。' }],
+    acceptance: onDemand
+      ? '触发问题（验收失败或任务冲突）已查清；复用证据与必要的新证据可核对，未重复执行未受影响的全部检查。'
+      : '所有工作产物已实际整合，端到端结果符合原始目标；验收证据可核对，不能只汇总自报完成。',
+    acceptanceItems: onDemand
+      ? [{ id: 'integration-trigger', text: '触发原因已给出结论；明确复用/新增证据，未重复全量执行。' }]
+      : [{ id: 'integration-e2e', text: '所有工作产物已实际整合；按原目标完成端到端验证并记录真实证据。' }],
   };
   const { lane } = store.addLane(workspace, newLaneInput(workspace, agent, { text: brief, rootSessionId: agent.id }, extra), { role: 'agent', name: '共驾台' });
-  continuity.touchProject(workspace, store.load(workspace), c, { latest: '所有子任务已验收，已交给集成员工做最终端到端验证' });
+  continuity.touchProject(workspace, store.load(workspace), c, { latest: onDemand ? `已按需创建${title}（${triggerLabel}），复用已有验收证据` : '所有子任务已验收，已交给集成员工做最终端到端验证' });
   // addLane only queues the lane; explicitly kick the serialized scheduler so
   // the integration employee really starts without waiting for an unrelated
   // dispatch or host event. The main session still gets this tool return
@@ -1268,7 +1360,14 @@ async function rpc(ctx, prefs, store, journal, method, body, onUpdateIntervalCha
     if (body.eventLimit !== undefined && !EVENT_LIMITS.includes(Number(body.eventLimit))) throw new CoDriveError('INVALID_FIELD', `最近动态条数只能从 ${EVENT_LIMITS.join(' / ')} 中选择`);
     if (body.updateCheckMinutes !== undefined && !UPDATE_CHECK_MINUTES.includes(Number(body.updateCheckMinutes))) throw new CoDriveError('INVALID_FIELD', `自动检查更新间隔只能从 ${UPDATE_CHECK_MINUTES.join(' / ')} 分钟中选择`);
     if (body.userDictionary !== undefined && !Array.isArray(body.userDictionary)) throw new CoDriveError('INVALID_FIELD', '用户词典必须是词语列表');
-    if (body.enabled === undefined && body.eventLimit === undefined && body.updateCheckMinutes === undefined && body.userDictionary === undefined && body.workerRoute === undefined) throw new CoDriveError('INVALID_FIELD', 'enabled、eventLimit、updateCheckMinutes、userDictionary 或 workerRoute 至少提供一个');
+    if (body.preset !== undefined && !PRESET_NAMES.includes(body.preset)) throw new CoDriveError('INVALID_FIELD', 'preset 只能是 economy 或 full');
+    if (body.planReviewMode !== undefined && !PLAN_REVIEW_MODES.includes(body.planReviewMode)) throw new CoDriveError('INVALID_FIELD', 'planReviewMode 只能是 off / changes / always');
+    if (body.routingPromptMode !== undefined && !PROMPT_MODES.includes(body.routingPromptMode)) throw new CoDriveError('INVALID_FIELD', 'routingPromptMode 只能是 compact 或 full');
+    if (body.workerBriefingMode !== undefined && !PROMPT_MODES.includes(body.workerBriefingMode)) throw new CoDriveError('INVALID_FIELD', 'workerBriefingMode 只能是 compact 或 full');
+    if (body.integrationMode !== undefined && !INTEGRATION_MODES.includes(body.integrationMode)) throw new CoDriveError('INVALID_FIELD', 'integrationMode 只能是 on_demand 或 always');
+    const settingKeys = ['enabled', 'eventLimit', 'updateCheckMinutes', 'userDictionary', 'workerRoute', 'reviewRoute', 'workerDefaults', 'workerTokenBudget', 'planReviewMode', 'routingPromptMode', 'workerBriefingMode', 'integrationMode', 'preset'];
+    if (!settingKeys.some((key) => body[key] !== undefined)) throw new CoDriveError('INVALID_FIELD', `${settingKeys.join('、')} 至少提供一个`);
+    if (body.preset !== undefined) prefs.applyPreset(body.preset);
     if (body.enabled !== undefined) prefs.setEnabled(body.enabled);
     if (body.eventLimit !== undefined) prefs.setEventLimit(Number(body.eventLimit));
     if (body.updateCheckMinutes !== undefined) {
@@ -1282,17 +1381,33 @@ async function rpc(ctx, prefs, store, journal, method, body, onUpdateIntervalCha
         throw new CoDriveError('INVALID_FIELD', '每个词典词语需为 1–40 个字符、最多 100 个，且不能重复');
       }
     }
+    const routeError = (error, label) => {
+      const code = error instanceof RangeError ? error.message : '';
+      const detail = code === 'WORKER_ROUTE_PAIR_REQUIRED' ? 'provider 与 model 必须同时填写或同时留空'
+        : code === 'WORKER_ROUTE_MAX_TOKENS_INVALID' ? 'maxTokens 必须是 1–2000000 的整数'
+        : 'provider/model/effort 需为长度受限的非空字符串，或整体留空沿用主会话';
+      return new CoDriveError('INVALID_FIELD', `${label}无效：${detail}`);
+    };
     if (body.workerRoute !== undefined) {
-      try {
-        prefs.setWorkerRoute(body.workerRoute);
-      } catch (error) {
-        const code = error instanceof RangeError ? error.message : '';
-        const detail = code === 'WORKER_ROUTE_PAIR_REQUIRED' ? 'provider 与 model 必须同时填写或同时留空'
-          : code === 'WORKER_ROUTE_MAX_TOKENS_INVALID' ? 'maxTokens 必须是 1–2000000 的整数'
-          : 'provider/model/effort 需为长度受限的非空字符串，或整体留空沿用主会话';
-        throw new CoDriveError('INVALID_FIELD', `员工模型路由无效：${detail}`);
+      try { prefs.setWorkerRoute(body.workerRoute); } catch (error) { throw routeError(error, '员工模型路由'); }
+    }
+    if (body.reviewRoute !== undefined) {
+      try { prefs.setReviewRoute(body.reviewRoute); } catch (error) { throw routeError(error, '计划复审路由'); }
+    }
+    if (body.workerDefaults !== undefined) {
+      try { prefs.setWorkerDefaults(body.workerDefaults); } catch {
+        throw new CoDriveError('INVALID_FIELD', '员工默认预算无效：maxTokens 需为 1–2000000 的整数，effort 需为长度受限字符串，或整体留空继承主会话');
       }
     }
+    if (body.workerTokenBudget !== undefined) {
+      try { prefs.setWorkerTokenBudget(body.workerTokenBudget); } catch {
+        throw new CoDriveError('INVALID_FIELD', '单任务 Token 预算必须是 0–50000000 的整数（0 表示关闭）');
+      }
+    }
+    if (body.planReviewMode !== undefined) prefs.setPlanReviewMode(body.planReviewMode);
+    if (body.routingPromptMode !== undefined) prefs.setRoutingPromptMode(body.routingPromptMode);
+    if (body.workerBriefingMode !== undefined) prefs.setWorkerBriefingMode(body.workerBriefingMode);
+    if (body.integrationMode !== undefined) prefs.setIntegrationMode(body.integrationMode);
     return { settings: settingsPayload(ctx, prefs, store, body.sessionId) };
   }
   const workspace = workspaceForSession(ctx, body.sessionId);
@@ -1338,7 +1453,7 @@ async function rpc(ctx, prefs, store, journal, method, body, onUpdateIntervalCha
         postReviews,
         artifacts,
         projects,
-        deliveryGate: deliveryGate(state),
+        deliveryGate: deliveryGate(state, { integrationMode: prefs.integrationMode }),
         // Projection over the live records, never another stored to-do list.
         attention: deriveAttention({ state, reviews: inputReviews, canAct }),
         // The untruncated append-only journal is the sole source for what the
@@ -1500,7 +1615,7 @@ async function rpc(ctx, prefs, store, journal, method, body, onUpdateIntervalCha
       if (typeof body.text !== 'string' || !body.text.trim() || body.text.length > LIMITS.utterance) throw new CoDriveError('INVALID_FIELD', '原话不能为空且不能超过输入上限');
       if (body.useModel === true) {
         const original = body.text.trim();
-        const { review } = await modelReviewFor(ctx, original, body.sessionId, prefs.userDictionary);
+        const { review } = await modelReviewFor(ctx, original, body.sessionId, prefs.userDictionary, prefs.reviewRoute);
         const parsed = analyzeRequest(review.corrected);
         return {
           intake: {
@@ -1527,7 +1642,7 @@ async function rpc(ctx, prefs, store, journal, method, body, onUpdateIntervalCha
     case 'intake_prepare': {
       if (typeof body.raw !== 'string' || !body.raw.trim() || body.raw.length > LIMITS.utterance) throw new CoDriveError('INVALID_FIELD', '原话不能为空且不能超过输入上限');
       const original = body.raw.trim();
-      const { review } = await modelReviewFor(ctx, original, body.sessionId, prefs.userDictionary);
+      const { review } = await modelReviewFor(ctx, original, body.sessionId, prefs.userDictionary, prefs.reviewRoute);
       const parsed = analyzeRequest(review.corrected);
       const stored = reviews
         ? reviews.add(workspace, { ...review, sessionId: body.sessionId, quotes: parsed.quotes })
@@ -1698,7 +1813,7 @@ async function rpc(ctx, prefs, store, journal, method, body, onUpdateIntervalCha
       try { store.addUtterance(workspace, original, { role: 'human', name: '用户', sessionId: body.sessionId }, { id: utterance.id, origin: 'rpc-intake' }); } catch (error) { logWarn(ctx, '[codrive] mirror utterance:', errText(error)); }
       const core = store.load(workspace);
       const draft = [goal && `目标：${goal}`, constraints.length && `硬约束：\n${constraints.map((s) => `- ${s}`).join('\n')}`, tasks.length && `待办任务：\n${tasks.map((s) => `- ${s}`).join('\n')}`].filter(Boolean).join('\n');
-      const prompt = mainRoutingPrompt(utterance, workspace, afterRaw, core) + `\n\n用户已在后台预审并确认的解析草案（仅供参考；若与原文冲突，以原文和用户意图为准）：\n${draft}`;
+      const prompt = mainRoutingPrompt(utterance, workspace, afterRaw, core, { mode: prefs.routingPromptMode }) + `\n\n用户已在后台预审并确认的解析草案（仅供参考；若与原文冲突，以原文和用户意图为准）：\n${draft}`;
       const delivery = await deliverAnswer(ctx, body.sessionId, prompt, { kind: 'codrive-utterance-route', summary: `共驾台内部路由：${utterance.id}` });
       journal.markDelivery(workspace, utterance.id, delivery.delivered, delivery.error);
       return { ...persisted(), utteranceId: utterance.id, routed: 'main', delivered: delivery.delivered, intake: { goal, constraints, tasks }, ...(delivery.error ? { deliveryError: delivery.error } : {}) };
@@ -1713,7 +1828,7 @@ async function rpc(ctx, prefs, store, journal, method, body, onUpdateIntervalCha
       try { store.addUtterance(workspace, body.text, { role: 'human', name: '用户', sessionId: body.sessionId }, { id: utterance.id, origin: 'rpc-intake' }); } catch (error) { logWarn(ctx, '[codrive] mirror utterance:', errText(error)); }
       const core = store.load(workspace);
       // 2. ONLY the main session interprets it. No extra router model is spawned.
-      const prompt = mainRoutingPrompt(utterance, workspace, afterRaw, core);
+      const prompt = mainRoutingPrompt(utterance, workspace, afterRaw, core, { mode: prefs.routingPromptMode });
       const delivery = await deliverAnswer(ctx, body.sessionId, prompt, { kind: 'codrive-utterance-route', summary: `共驾台内部路由：${utterance.id}` });
       journal.markDelivery(workspace, utterance.id, delivery.delivered, delivery.error);
       return { ...persisted(), utteranceId: utterance.id, routed: 'main', delivered: delivery.delivered, ...(delivery.error ? { deliveryError: delivery.error } : {}) };
@@ -2096,7 +2211,12 @@ export function apply(ctx, config = {}) {
   const prefs = createPrefs(configRoot ? { root: configRoot } : {});
   const reviews = createInputReviews(configRoot ? { root: configRoot } : {});
   const continuity = createContinuity(configRoot ? { root: configRoot } : {});
-  const live = createLiveActivity();
+  const live = createLiveActivity({
+    onUsage: (sessionId, usage) => {
+      try { guardWorkerBudget(ctx, prefs, store, live, sessionId, usage); }
+      catch (error) { logWarn(ctx, '[codrive] 预算保护检查失败:', errText(error)); }
+    },
+  });
   PREFS.set(ctx, prefs);
   ledgerConfig.set(ctx, { ...(typeof config.transcriptFile === 'string' ? { transcriptFile: config.transcriptFile } : {}), ...(typeof config.sessionsRoot === 'string' ? { sessionsRoot: config.sessionsRoot } : {}) });
   // Enforced by the host before dispatch for the bound main session only.
@@ -2300,12 +2420,46 @@ export function apply(ctx, config = {}) {
             verificationStatus: 'accepted', resultStatus: 'accepted', verification: { ...verification, at },
           }, `${lane.id} 已验收通过：${String(args.summary).slice(0, 120)}`);
           let integration = null;
-          try { integration = ensureIntegrationLane(ctx, store, journal, continuity, workspace); }
-          catch (error) { logWarn(ctx, '[codrive] 自动创建集成任务失败:', errText(error)); }
-          return `已记录 ${lane.id} 验收通过，并保存实际检查依据。${structured ? `${renderChecks(verification, { detailed: false })}\n` : ''}只有当结果确实满足对应基线的需求与验收条件时才算有效；若之后某项需求或验收口径改变，只有相关验收项会失效，未变化项的证据保留。${integration ? `\n所有工作子任务已通过验收，已自动创建 ${integration.id}「${integration.title}」交给独立的集成员工排队执行；主会话不要接手实现或等待，收到其汇报后再验收。` : ''}`;
+          try {
+            if (prefs.integrationMode === 'always') {
+              integration = ensureIntegrationLane(ctx, store, journal, continuity, workspace, { mode: 'always', trigger: 'auto' });
+            } else {
+              const stateNow = store.load(workspace);
+              const workNow = stateNow.lanes.filter((l) => l.kind !== 'integration' && l.status !== 'cancelled');
+              const settled = workNow.every((l) => ['done', 'failed', 'cancelled'].includes(l.status));
+              const conflict = settled ? taskConflictReason(stateNow) : '';
+              if (conflict) {
+                integration = ensureIntegrationLane(ctx, store, journal, continuity, workspace, {
+                  mode: 'on_demand', trigger: 'task_conflict', reason: conflict,
+                });
+              }
+            }
+          } catch (error) { logWarn(ctx, '[codrive] 自动创建集成任务失败:', errText(error)); }
+          const gate = deliveryGate(store.load(workspace), { integrationMode: prefs.integrationMode });
+          const integrationNote = integration
+            ? `\n已按需创建 ${integration.id}「${integration.title}」复核触发问题；它应复用已有验收证据，不重复执行未受影响的检查，主会话不要接手实现或等待。`
+            : gate.evidenceReused
+              ? '\n所有工作子任务已验收；当前为按需集成模式，未自动另起集成员工，复用已有逐项证据完成交付。出现验收失败或任务冲突时插件才会按需启动集成复核。'
+              : '';
+          return `已记录 ${lane.id} 验收通过，并保存实际检查依据。${structured ? `${renderChecks(verification, { detailed: false })}\n` : ''}只有当结果确实满足对应基线的需求与验收条件时才算有效；若之后某项需求或验收口径改变，只有相关验收项会失效，未变化项的证据保留。${integrationNote}`;
         }
         store.patchLane(workspace, lane.id, { status: 'failed', verificationStatus: 'rejected', resultStatus: 'rejected', verification: { ...verification, at }, lastError: `验收退回：${String(args.summary).slice(0, 500)}`, endedAt: at }, `${lane.id} 验收退回：${String(args.summary).slice(0, 120)}`);
-        return `已记录 ${lane.id} 验收退回。${structured ? `${renderChecks(verification, { detailed: false })}\n` : ''}可用 codrive_dispatch update 将具体缺陷发给原执行者返工，或在修正后通过原名话要求主会话重新分派；被退回的交付不能算完成。`;
+        let rejectedIntegration = null;
+        try {
+          if (prefs.integrationMode === 'on_demand' && lane.kind !== 'integration') {
+            const work = store.load(workspace).lanes.filter((l) => l.kind !== 'integration' && l.status !== 'cancelled');
+            if (work.length >= 2) {
+              rejectedIntegration = ensureIntegrationLane(ctx, store, journal, continuity, workspace, {
+                mode: 'on_demand', trigger: 'verification_failed',
+                reason: `验收失败：${lane.id}「${lane.title}」— ${String(args.summary || '').slice(0, 160)}`,
+              });
+            }
+          }
+        } catch (error) { logWarn(ctx, '[codrive] 按需创建集成复核失败:', errText(error)); }
+        const rejectedNote = rejectedIntegration
+          ? `\n存在多个工作子任务且刚发生验收失败，已按需创建 ${rejectedIntegration.id}「${rejectedIntegration.title}」查清冲突与失败原因；它应先复用已有验收证据，不重复全量执行。主会话仍可用 update 让原执行者返工。`
+          : '';
+        return `已记录 ${lane.id} 验收退回。${structured ? `${renderChecks(verification, { detailed: false })}\n` : ''}可用 codrive_dispatch update 将具体缺陷发给原执行者返工，或在修正后通过原名话要求主会话重新分派；被退回的交付不能算完成。${rejectedNote}`;
       } catch (error) {
         return `codrive_verify 失败：${error instanceof CoDriveError ? error.message : '内部错误'}`;
       }
@@ -2626,7 +2780,7 @@ export function apply(ctx, config = {}) {
           if (!runtime || typeof runtime.sendMessage !== 'function') failure = '当前宿主没有可用的子 Agent 消息运行时';
           else if (root) {
             try {
-              await runtime.sendMessage(root, lane.ownerSessionId, [{ type: 'text', text: reuseMessage(lane, previous, workspace.path) }], { signal: AbortSignal.timeout(45_000) });
+              await runtime.sendMessage(root, lane.ownerSessionId, [{ type: 'text', text: reuseMessage(lane, previous, workspace.path, { mode: prefs.workerBriefingMode }) }], { signal: AbortSignal.timeout(45_000) });
             } catch (error) { failure = errText(error); }
           }
           if (failure) {

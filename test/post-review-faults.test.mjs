@@ -242,17 +242,20 @@ async function post(route, method, body) {
   return { status, json: text ? JSON.parse(text) : null };
 }
 
-function createEnv() {
+function createEnv({ planReviewMode = 'always', settings: extraSettings = {} } = {}) {
   const tmp = mkdtempSync(join(tmpdir(), 'codrive-post-review-host-'));
   const dirA = join(tmp, 'alpha');
   mkdirSync(dirA, { recursive: true });
   const stateDir = join(tmp, 'state');
+  mkdirSync(stateDir, { recursive: true });
+  writeFileSync(join(stateDir, 'settings.json'), JSON.stringify({ enabled: true, planReviewMode, ...extraSettings }), 'utf8');
   const roots = [{ id: 'a', title: 'Alpha', path: dirA }];
   const sessions = new Map([['sess-a', { id: 'sess-a', session: { header: { cwd: dirA, title: '协调者', agentPreset: 'orch-coordinator' } } }]]);
   let behavior = async function* () { throw new Error('unexpected model call'); };
   const model = {
     calls: 0,
-    stream(input) { model.calls += 1; return behavior(input); },
+    lastInput: null,
+    stream(input) { model.calls += 1; model.lastInput = input; return behavior(input); },
   };
   const services = {
     agents: { get: (id) => sessions.get(id) },
@@ -407,6 +410,46 @@ test('real inbox review failures end unavailable/interrupted, keep dispatch non-
     assert.equal(abortedAgain.status, 'interrupted');
     assert.equal(abortedAgain.reviewedAt, aborted.review.reviewedAt);
     assert.equal((await view(host)).attention.reviewIds.includes(aborted.review.id), false);
+  } finally { env.cleanup(); }
+});
+
+test('plan review policy selects off/changes/always and forwards an optional cheap review route', async () => {
+  const env = createEnv({ planReviewMode: 'changes' });
+  try {
+    const host = env.attach();
+    const goal = await post(host.route, 'set_goal', { sessionId: 'sess-a', text: '保持当前计划' });
+    assert.equal(goal.status, 200, JSON.stringify(goal.json));
+    env.setBehavior(async function* () {
+      yield { type: 'text-delta', text: '{"needsChoice":false,"summary":"一致"}' };
+      yield { type: 'finish', reason: { kind: 'stop' } };
+    });
+    emitReview(host, env, 'msg-ordinary', '请把登录页做得更好看');
+    await delay(50);
+    assert.equal(env.model.calls, 0, 'changes mode skips messages without plan-change signals');
+    assert.equal((await view(host)).postReviews.length, 0);
+
+    const route = await post(host.route, 'set_settings', { sessionId: 'sess-a', reviewRoute: { provider: 'cheap', model: 'mini', maxTokens: 321, effort: 'off' } });
+    assert.equal(route.status, 200, JSON.stringify(route.json));
+    emitReview(host, env, 'msg-change', '取消旧计划');
+    const reviewed = await untilReview(host, 'msg-change', (r) => r.status === 'passed', 'plan-change message reviewed');
+    assert.equal(env.model.calls, 1);
+    assert.equal(reviewed.review.raw, '取消旧计划');
+    assert.equal(env.model.lastInput.provider, 'cheap');
+    assert.equal(env.model.lastInput.model, 'mini');
+    assert.equal(env.model.lastInput.maxTokens, 321);
+    assert.equal(env.model.lastInput.reasoningEffort, 'off');
+
+    assert.equal((await post(host.route, 'set_settings', { sessionId: 'sess-a', planReviewMode: 'off' })).status, 200);
+    emitReview(host, env, 'msg-off', '取消这个计划');
+    await delay(50);
+    assert.equal(env.model.calls, 1, 'off mode never calls the review model');
+    assert.equal((await view(host)).postReviews.length, 1);
+
+    assert.equal((await post(host.route, 'set_settings', { sessionId: 'sess-a', planReviewMode: 'always' })).status, 200);
+    emitReview(host, env, 'msg-always', '顺手补个说明');
+    const always = await untilReview(host, 'msg-always', (r) => r.status === 'passed', 'always mode reviews ordinary message');
+    assert.equal(env.model.calls, 2);
+    assert.equal(always.review.raw, '顺手补个说明');
   } finally { env.cleanup(); }
 });
 

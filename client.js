@@ -2160,12 +2160,14 @@ window.__ModuleLoader__.load({
       const artifacts = Array.isArray(view.artifacts) ? view.artifacts : [];
       const projects = Array.isArray(view.projects) ? view.projects : [];
       const gate = view.deliveryGate || {};
-      const gateText = {
-        needs_integration: '子任务已全部通过验收，主会话将直接做最终集成与验证（不占执行队列）。',
-        integrating: '主会话正在做最终集成与端到端验证；完成前不算整项交付完成。',
-        verified: '主会话已完成最终集成验证。以下为它记录的真实证据。',
-        blocked: '主会话的最终验证未通过或存在阻塞，需要处理后再交付。',
-      }[gate.status];
+      const gateText = gate.status === 'verified' && !gate.integrationId
+        ? '所有子任务已通过验收；按需集成模式下复用已有逐项证据，未另起集成员工。'
+        : {
+          needs_integration: '子任务已全部通过验收，主会话将直接做最终集成与验证（不占执行队列）。',
+          integrating: '主会话正在做最终集成与端到端验证；完成前不算整项交付完成。',
+          verified: '主会话已完成最终集成验证。以下为它记录的真实证据。',
+          blocked: '主会话的最终验证未通过或存在阻塞，需要处理后再交付。',
+        }[gate.status];
       const acknowledge = async (id, kind = 'conflict') => {
         if (acking) return;
         setAcking(id);
@@ -3543,11 +3545,36 @@ window.__ModuleLoader__.load({
       const [busy, setBusy] = useState('');
       const [overrideText, setOverrideText] = useState('');
       const [dictionaryTerm, setDictionaryTerm] = useState('');
-      const [workerRouteDraft, setWorkerRouteDraft] = useState({ provider: '', model: '', maxTokens: '', effort: '' });
+      const [workerRouteDraft, setWorkerRouteDraft] = useState({ provider: '', model: '', maxTokens: '', effort: '', budget: '' });
+      const [reviewRouteDraft, setReviewRouteDraft] = useState({ provider: '', model: '', maxTokens: '', effort: '' });
       const [confirmAuto, setConfirmAuto] = useState(false);
       const dirty = useRef(false);
       const routeDirty = useRef(false);
+      const reviewDirty = useRef(false);
       const { update, updateBusy, downloadBusy, checkUpdate, downloadUpdate } = useUpdateStatus();
+      const workerDraftFrom = (s) => {
+        const route = s && s.workerRoute;
+        const defaults = s && s.workerDefaults;
+        const maxTokens = defaults && defaults.maxTokens !== undefined ? defaults.maxTokens
+          : route && route.maxTokens !== undefined ? route.maxTokens : '';
+        const effort = (defaults && defaults.effort) || (route && route.effort) || '';
+        return {
+          provider: (route && route.provider) || '',
+          model: (route && route.model) || '',
+          maxTokens: maxTokens === '' ? '' : String(maxTokens),
+          effort,
+          budget: s && s.workerTokenBudget !== undefined ? String(s.workerTokenBudget) : '',
+        };
+      };
+      const reviewDraftFrom = (s) => {
+        const route = s && s.reviewRoute;
+        return {
+          provider: (route && route.provider) || '',
+          model: (route && route.model) || '',
+          maxTokens: route && route.maxTokens !== undefined ? String(route.maxTokens) : '',
+          effort: (route && route.effort) || '',
+        };
+      };
       const refresh = useCallback(async () => {
         const id = LAST_SESSION.id || '';
         setSessionId(id);
@@ -3557,15 +3584,8 @@ window.__ModuleLoader__.load({
           setError('');
           const workspace = data.settings && data.settings.workspace;
           if (!dirty.current) setOverrideText((workspace && workspace.override) || '');
-          const route = data.settings && data.settings.workerRoute;
-          if (!routeDirty.current) {
-            setWorkerRouteDraft({
-              provider: (route && route.provider) || '',
-              model: (route && route.model) || '',
-              maxTokens: route && route.maxTokens !== undefined ? String(route.maxTokens) : '',
-              effort: (route && route.effort) || '',
-            });
-          }
+          if (!routeDirty.current) setWorkerRouteDraft(workerDraftFrom(data.settings));
+          if (!reviewDirty.current) setReviewRouteDraft(reviewDraftFrom(data.settings));
         } catch (e) {
           setError((e && e.message) || String(e));
         }
@@ -3646,21 +3666,17 @@ window.__ModuleLoader__.load({
           setBusy('');
         }
       };
-      const saveWorkerRoute = async (payload, message) => {
+      const saveStrategyPatch = async (patch, message) => {
         if (busy) return;
-        setBusy('workerRoute');
+        setBusy('strategy');
         setFlash(null);
         try {
-          const data = await call(LAST_SESSION.id || sessionId || '', 'set_settings', { workerRoute: payload });
+          const data = await call(LAST_SESSION.id || sessionId || '', 'set_settings', patch);
           setSettings(data.settings);
           routeDirty.current = false;
-          const route = data.settings && data.settings.workerRoute;
-          setWorkerRouteDraft({
-            provider: (route && route.provider) || '',
-            model: (route && route.model) || '',
-            maxTokens: route && route.maxTokens !== undefined ? String(route.maxTokens) : '',
-            effort: (route && route.effort) || '',
-          });
+          reviewDirty.current = false;
+          setWorkerRouteDraft(workerDraftFrom(data.settings));
+          setReviewRouteDraft(reviewDraftFrom(data.settings));
           setFlash({ tone: 'ok', text: message });
           if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
             window.dispatchEvent(new CustomEvent('codrive:settings', { detail: data.settings }));
@@ -3676,6 +3692,7 @@ window.__ModuleLoader__.load({
         const model = workerRouteDraft.model.trim();
         const effort = workerRouteDraft.effort.trim();
         const rawMax = String(workerRouteDraft.maxTokens || '').trim();
+        const rawBudget = String(workerRouteDraft.budget || '').trim();
         if ((provider && !model) || (!provider && model)) {
           setFlash({ tone: 'bad', text: 'provider 与 model 需同时填写，或同时留空以沿用主会话。' });
           return;
@@ -3689,11 +3706,45 @@ window.__ModuleLoader__.load({
           }
           maxTokens = n;
         }
-        const next = { provider, model, effort, ...(maxTokens !== undefined ? { maxTokens } : {}) };
-        const custom = Boolean(provider || maxTokens !== undefined || effort);
-        await saveWorkerRoute(next, custom
-          ? '已保存员工模型路由：新派发的员工将使用该路由；复用原员工沿用其原会话与路由。'
-          : '已清空员工模型路由：新派发的员工重新沿用主会话。');
+        let budget = 0;
+        if (rawBudget) {
+          const n = Number(rawBudget);
+          if (!Number.isInteger(n) || n < 0 || n > 50000000) {
+            setFlash({ tone: 'bad', text: '单任务 Token 预算必须是 0–50000000 的整数（0 表示关闭）。' });
+            return;
+          }
+          budget = n;
+        }
+        const defaults = { ...(maxTokens !== undefined ? { maxTokens } : {}), ...(effort ? { effort } : {}) };
+        await saveStrategyPatch({
+          workerRoute: { provider, model },
+          workerDefaults: Object.keys(defaults).length ? defaults : null,
+          workerTokenBudget: budget,
+        }, '已保存员工路由与预算设置：新派发的员工生效；复用原员工沿用其原会话与路由。');
+      };
+      const submitReviewRoute = async () => {
+        const provider = reviewRouteDraft.provider.trim();
+        const model = reviewRouteDraft.model.trim();
+        const effort = reviewRouteDraft.effort.trim();
+        const rawMax = String(reviewRouteDraft.maxTokens || '').trim();
+        if ((provider && !model) || (!provider && model)) {
+          setFlash({ tone: 'bad', text: '复审 provider 与 model 需同时填写，或同时留空沿用当前对话模型。' });
+          return;
+        }
+        let maxTokens;
+        if (rawMax) {
+          const n = Number(rawMax);
+          if (!Number.isInteger(n) || n < 1 || n > 2000000) {
+            setFlash({ tone: 'bad', text: '复审 maxTokens 必须是 1–2000000 的整数，或留空。' });
+            return;
+          }
+          maxTokens = n;
+        }
+        const route = { provider, model, ...(effort ? { effort } : {}), ...(maxTokens !== undefined ? { maxTokens } : {}) };
+        const custom = Boolean(provider || effort || maxTokens !== undefined);
+        await saveStrategyPatch({ reviewRoute: custom ? route : null }, custom
+          ? '已保存计划复审路由：后台复审将单独使用该模型/参数。'
+          : '已清除复审路由：后台复审重新沿用当前对话模型。');
       };
       const applyOverride = async (folder) => {
         if (!sessionId) return;
@@ -3746,6 +3797,14 @@ window.__ModuleLoader__.load({
       const workspace = settings && settings.workspace;
       const mode = settings && settings.policy ? settings.policy.mode : null;
       const workerRoute = settings && settings.workerRoute ? settings.workerRoute : null;
+      const reviewRoute = settings && settings.reviewRoute ? settings.reviewRoute : null;
+      const workerDefaults = settings && settings.workerDefaults ? settings.workerDefaults : null;
+      const economyMode = Boolean(settings && settings.economyMode);
+      const planReviewMode = (settings && settings.planReviewMode) || 'changes';
+      const routingPromptMode = (settings && settings.routingPromptMode) || 'compact';
+      const workerBriefingMode = (settings && settings.workerBriefingMode) || 'compact';
+      const integrationMode = (settings && settings.integrationMode) || 'on_demand';
+      const workerTokenBudget = settings && settings.workerTokenBudget !== undefined ? settings.workerTokenBudget : 200000;
       const updateStatus = (update && update.status) || 'checking';
       const currentVersion = (update && update.currentVersion) || '';
       const latestVersion = (update && update.latestVersion) || '';
@@ -3813,21 +3872,72 @@ window.__ModuleLoader__.load({
             ) : null,
           ) : h('div', { className: 'cdv-settings-muted' }, '尚未定位到活动会话。先在任意会话中打开共驾台，再回到这里设置。'),
         ),
-        h('div', { className: 'cdv-settings-card', 'data-tone': workerRoute ? 'green' : 'blue', 'data-testid': 'settings-worker-route' },
-          h('div', { className: 'cdv-settings-title' }, '员工模型路由', h('span', { className: 'cdv-settings-badge', 'data-tone': workerRoute ? 'green' : 'blue' }, workerRoute ? '已自定义' : '沿用主会话')),
-          h('div', { className: 'cdv-settings-desc' }, '默认情况下，共驾台派发的员工沿用主会话的模型与思考强度。可为之后新派发的员工指定更省成本的模型、单次输出上限或推理强度（如 off / high / max，具体取值由模型适配器定义）；复用原员工时沿用其既有会话路由。provider 与 model 需同时填写，且若宿主开启了「允许 Agent 为 Subagent 选择模型」，该路由必须在宿主授权清单内；留空即保持继承主会话。'),
+        h('div', { className: 'cdv-settings-card', 'data-tone': economyMode ? 'green' : 'blue', 'data-testid': 'settings-strategy' },
+          h('div', { className: 'cdv-settings-title' }, '成本与协作策略', h('span', { className: 'cdv-settings-badge', 'data-tone': economyMode ? 'green' : 'blue' }, economyMode ? '经济模式' : '自定义')),
+          h('div', { className: 'cdv-settings-desc' }, '经济模式（默认）：计划复审仅在检测到计划变化类词语时调用模型；路由提示与员工汇报使用精简模板（缓存稳定前缀 + 活动任务摘要、去掉开始类汇报）；自动集成仅在验收失败或任务冲突时按需触发并复用已有证据；员工默认 maxTokens 8192、effort off，单任务 Token 达到预算上限会自动挂起保护。可随时切回完整协作模式或逐项调整，不会硬删协作能力。'),
           h('div', { className: 'cdv-settings-row' },
-            h('input', { type: 'text', className: 'cdv-settings-input', 'data-testid': 'settings-worker-provider', 'aria-label': '员工模型 provider', placeholder: 'provider（如 deepseek-official）', value: workerRouteDraft.provider, disabled: busy === 'workerRoute', maxLength: 200, onChange: (event) => { routeDirty.current = true; setWorkerRouteDraft((prev) => ({ ...prev, provider: event.target.value })); } }),
-            h('input', { type: 'text', className: 'cdv-settings-input', 'data-testid': 'settings-worker-model', 'aria-label': '员工模型 model', placeholder: 'model（如 deepseek-chat）', value: workerRouteDraft.model, disabled: busy === 'workerRoute', maxLength: 200, onChange: (event) => { routeDirty.current = true; setWorkerRouteDraft((prev) => ({ ...prev, model: event.target.value })); } }),
+            h('button', { type: 'button', className: 'cdv-settings-btn', 'data-tone': 'green', 'data-testid': 'settings-preset-economy', disabled: busy === 'strategy' || economyMode, onClick: () => saveStrategyPatch({ preset: 'economy' }, '已应用经济模式：复审/提示/按需集成与预算恢复为省成本默认。') }, economyMode ? '✓ 经济模式' : '应用经济模式'),
+            h('button', { type: 'button', className: 'cdv-settings-btn', 'data-testid': 'settings-preset-full', disabled: busy === 'strategy', onClick: () => saveStrategyPatch({ preset: 'full' }, '已应用完整协作模式：每条原话计划复审、完整提示、自动集成，关闭默认输出上限与 Token 预算。') }, '应用完整协作模式'),
           ),
           h('div', { className: 'cdv-settings-row' },
-            h('input', { type: 'number', className: 'cdv-settings-input', 'data-testid': 'settings-worker-max-tokens', 'aria-label': '员工单次输出 token 上限', placeholder: 'maxTokens（可选，1–2000000）', min: 1, max: 2000000, step: 1, value: workerRouteDraft.maxTokens, disabled: busy === 'workerRoute', onChange: (event) => { routeDirty.current = true; setWorkerRouteDraft((prev) => ({ ...prev, maxTokens: event.target.value })); } }),
-            h('input', { type: 'text', className: 'cdv-settings-input', 'data-testid': 'settings-worker-effort', 'aria-label': '员工思考强度', placeholder: 'effort（可选，如 off / high / max）', value: workerRouteDraft.effort, disabled: busy === 'workerRoute', maxLength: 32, onChange: (event) => { routeDirty.current = true; setWorkerRouteDraft((prev) => ({ ...prev, effort: event.target.value })); } }),
+            h('label', { className: 'cdv-settings-muted', htmlFor: 'cdv-plan-review-mode' }, '计划复审'),
+            h('select', { id: 'cdv-plan-review-mode', className: 'cdv-settings-input cdv-settings-select', 'data-testid': 'settings-plan-review-mode', 'aria-label': '计划复审策略', value: planReviewMode, disabled: busy === 'strategy', onChange: (event) => { const v = event.target.value; saveStrategyPatch({ planReviewMode: v }, v === 'off' ? '计划复审已关闭：不再为原话发起后台复审模型调用。' : v === 'changes' ? '计划复审已改为仅计划变化时：普通原话不再额外调用模型。' : '计划复审已改为每条原话：每条真实原话都会后台复审。'); } },
+              h('option', { value: 'off' }, '关闭'),
+              h('option', { value: 'changes' }, '仅计划变化时（省）'),
+              h('option', { value: 'always' }, '每条原话'),
+            ),
           ),
           h('div', { className: 'cdv-settings-row' },
-            h('button', { type: 'button', className: 'cdv-settings-btn', 'data-tone': 'violet', 'data-testid': 'settings-worker-route-save', disabled: busy === 'workerRoute', onClick: submitWorkerRoute }, busy === 'workerRoute' ? '正在保存…' : '保存员工路由'),
-            h('button', { type: 'button', className: 'cdv-settings-btn', 'data-testid': 'settings-worker-route-clear', disabled: busy === 'workerRoute' || !workerRoute, onClick: () => saveWorkerRoute(null, '已清除员工模型路由：新派发的员工重新沿用主会话。') }, '恢复沿用主会话'),
-            workerRoute && h('span', { className: 'cdv-settings-muted' }, `当前：${workerRoute.provider}/${workerRoute.model}${workerRoute.maxTokens !== undefined ? ` · maxTokens ${workerRoute.maxTokens}` : ''}${workerRoute.effort ? ` · effort ${workerRoute.effort}` : ''}`),
+            h('input', { type: 'text', className: 'cdv-settings-input', 'data-testid': 'settings-review-provider', 'aria-label': '复审模型 provider', placeholder: '复审 provider（可选）', value: reviewRouteDraft.provider, disabled: busy === 'strategy', maxLength: 200, onChange: (event) => { reviewDirty.current = true; setReviewRouteDraft((prev) => ({ ...prev, provider: event.target.value })); } }),
+            h('input', { type: 'text', className: 'cdv-settings-input', 'data-testid': 'settings-review-model', 'aria-label': '复审模型 model', placeholder: '复审 model（可选，留空沿用当前）', value: reviewRouteDraft.model, disabled: busy === 'strategy', maxLength: 200, onChange: (event) => { reviewDirty.current = true; setReviewRouteDraft((prev) => ({ ...prev, model: event.target.value })); } }),
+          ),
+          h('div', { className: 'cdv-settings-row' },
+            h('input', { type: 'number', className: 'cdv-settings-input', 'data-testid': 'settings-review-max-tokens', 'aria-label': '复审单次输出 token 上限', placeholder: '复审 maxTokens（默认 1200）', min: 1, max: 2000000, step: 1, value: reviewRouteDraft.maxTokens, disabled: busy === 'strategy', onChange: (event) => { reviewDirty.current = true; setReviewRouteDraft((prev) => ({ ...prev, maxTokens: event.target.value })); } }),
+            h('input', { type: 'text', className: 'cdv-settings-input', 'data-testid': 'settings-review-effort', 'aria-label': '复审思考强度', placeholder: '复审 effort（可选，如 off）', value: reviewRouteDraft.effort, disabled: busy === 'strategy', maxLength: 32, onChange: (event) => { reviewDirty.current = true; setReviewRouteDraft((prev) => ({ ...prev, effort: event.target.value })); } }),
+          ),
+          h('div', { className: 'cdv-settings-row' },
+            h('button', { type: 'button', className: 'cdv-settings-btn', 'data-tone': 'violet', 'data-testid': 'settings-review-route-save', disabled: busy === 'strategy', onClick: submitReviewRoute }, busy === 'strategy' ? '正在保存…' : '保存复审路由'),
+            h('button', { type: 'button', className: 'cdv-settings-btn', 'data-testid': 'settings-review-route-clear', disabled: busy === 'strategy' || !reviewRoute, onClick: () => saveStrategyPatch({ reviewRoute: null }, '已清除复审路由：后台复审重新沿用当前对话模型。') }, '清除复审路由'),
+            reviewRoute && h('span', { className: 'cdv-settings-muted' }, `复审：${reviewRoute.provider ? `${reviewRoute.provider}/${reviewRoute.model}` : '当前模型'}${reviewRoute.maxTokens !== undefined ? ` · maxTokens ${reviewRoute.maxTokens}` : ''}${reviewRoute.effort ? ` · effort ${reviewRoute.effort}` : ''}`),
+          ),
+          h('div', { className: 'cdv-settings-row' },
+            h('label', { className: 'cdv-settings-muted', htmlFor: 'cdv-routing-mode' }, '路由提示'),
+            h('select', { id: 'cdv-routing-mode', className: 'cdv-settings-input cdv-settings-select', 'data-testid': 'settings-routing-prompt-mode', 'aria-label': '路由提示模式', value: routingPromptMode, disabled: busy === 'strategy', onChange: (event) => { const v = event.target.value; saveStrategyPatch({ routingPromptMode: v }, v === 'compact' ? '路由提示已改为精简模板（缓存稳定前缀 + 活动任务摘要）。' : '路由提示已恢复完整模板。'); } },
+              h('option', { value: 'compact' }, '精简（省）'),
+              h('option', { value: 'full' }, '完整'),
+            ),
+            h('label', { className: 'cdv-settings-muted', htmlFor: 'cdv-worker-briefing-mode' }, '员工汇报'),
+            h('select', { id: 'cdv-worker-briefing-mode', className: 'cdv-settings-input cdv-settings-select', 'data-testid': 'settings-worker-briefing-mode', 'aria-label': '员工提示词模式', value: workerBriefingMode, disabled: busy === 'strategy', onChange: (event) => { const v = event.target.value; saveStrategyPatch({ workerBriefingMode: v }, v === 'compact' ? '员工提示词已精简：去掉开始类汇报，只保留阻塞/完成汇报。' : '员工提示词已恢复完整模板。'); } },
+              h('option', { value: 'compact' }, '精简（省）'),
+              h('option', { value: 'full' }, '完整'),
+            ),
+          ),
+          h('div', { className: 'cdv-settings-row' },
+            h('label', { className: 'cdv-settings-muted', htmlFor: 'cdv-integration-mode' }, '自动集成'),
+            h('select', { id: 'cdv-integration-mode', className: 'cdv-settings-input cdv-settings-select', 'data-testid': 'settings-integration-mode', 'aria-label': '自动集成模式', value: integrationMode, disabled: busy === 'strategy', onChange: (event) => { const v = event.target.value; saveStrategyPatch({ integrationMode: v }, v === 'on_demand' ? '自动集成已改为按需：仅验收失败或任务冲突时创建，复用已有证据。' : '自动集成已恢复为每个子任务验收后自动创建。'); } },
+              h('option', { value: 'on_demand' }, '按需（省）'),
+              h('option', { value: 'always' }, '每轮自动'),
+            ),
+          ),
+        ),
+        h('div', { className: 'cdv-settings-card', 'data-tone': workerRoute || workerDefaults ? 'green' : 'blue', 'data-testid': 'settings-worker-route' },
+          h('div', { className: 'cdv-settings-title' }, '员工模型与预算', h('span', { className: 'cdv-settings-badge', 'data-tone': workerRoute || workerDefaults ? 'green' : 'blue' }, workerRoute ? '已覆盖模型' : workerDefaults ? '默认预算' : '沿用主会话')),
+          h('div', { className: 'cdv-settings-desc' }, '默认情况下员工沿用主会话模型，并使用本卡的默认 maxTokens、effort 与单任务 Token 预算；可额外指定更省成本的员工模型（provider/model 同时填写，且在宿主「允许 Agent 为 Subagent 选择模型」授权清单内）。复用原员工沿用其既有会话与路由；Token 超限会自动挂起保护，预算填 0 表示关闭，maxTokens/effort 留空表示继承主会话。'),
+          h('div', { className: 'cdv-settings-row' },
+            h('input', { type: 'text', className: 'cdv-settings-input', 'data-testid': 'settings-worker-provider', 'aria-label': '员工模型 provider', placeholder: 'provider（可选覆盖，如 deepseek-official）', value: workerRouteDraft.provider, disabled: busy === 'strategy', maxLength: 200, onChange: (event) => { routeDirty.current = true; setWorkerRouteDraft((prev) => ({ ...prev, provider: event.target.value })); } }),
+            h('input', { type: 'text', className: 'cdv-settings-input', 'data-testid': 'settings-worker-model', 'aria-label': '员工模型 model', placeholder: 'model（可选覆盖，如 deepseek-chat）', value: workerRouteDraft.model, disabled: busy === 'strategy', maxLength: 200, onChange: (event) => { routeDirty.current = true; setWorkerRouteDraft((prev) => ({ ...prev, model: event.target.value })); } }),
+          ),
+          h('div', { className: 'cdv-settings-row' },
+            h('input', { type: 'number', className: 'cdv-settings-input', 'data-testid': 'settings-worker-max-tokens', 'aria-label': '员工默认单次输出 token 上限', placeholder: '默认 maxTokens（如 8192，留空继承）', min: 1, max: 2000000, step: 1, value: workerRouteDraft.maxTokens, disabled: busy === 'strategy', onChange: (event) => { routeDirty.current = true; setWorkerRouteDraft((prev) => ({ ...prev, maxTokens: event.target.value })); } }),
+            h('input', { type: 'text', className: 'cdv-settings-input', 'data-testid': 'settings-worker-effort', 'aria-label': '员工默认思考强度', placeholder: '默认 effort（如 off / high / max，留空继承）', value: workerRouteDraft.effort, disabled: busy === 'strategy', maxLength: 32, onChange: (event) => { routeDirty.current = true; setWorkerRouteDraft((prev) => ({ ...prev, effort: event.target.value })); } }),
+          ),
+          h('div', { className: 'cdv-settings-row' },
+            h('input', { type: 'number', className: 'cdv-settings-input', 'data-testid': 'settings-worker-token-budget', 'aria-label': '单任务 Token 预算上限', placeholder: '单任务 Token 预算（0 关闭，默认 200000）', min: 0, max: 50000000, step: 1, value: workerRouteDraft.budget, disabled: busy === 'strategy', onChange: (event) => { routeDirty.current = true; setWorkerRouteDraft((prev) => ({ ...prev, budget: event.target.value })); } }),
+          ),
+          h('div', { className: 'cdv-settings-row' },
+            h('button', { type: 'button', className: 'cdv-settings-btn', 'data-tone': 'violet', 'data-testid': 'settings-worker-route-save', disabled: busy === 'strategy', onClick: submitWorkerRoute }, busy === 'strategy' ? '正在保存…' : '保存员工设置'),
+            h('button', { type: 'button', className: 'cdv-settings-btn', 'data-testid': 'settings-worker-route-clear', disabled: busy === 'strategy' || !workerRoute, onClick: () => saveStrategyPatch({ workerRoute: null }, '已清除员工模型覆盖：新派发的员工重新沿用主会话模型（默认预算与 effort 仍按本卡设置）。') }, '清除模型覆盖'),
+            h('span', { className: 'cdv-settings-muted' }, `当前：${workerRoute ? `${workerRoute.provider}/${workerRoute.model}` : '主会话模型'}${workerDefaults && workerDefaults.maxTokens !== undefined ? ` · maxTokens ${workerDefaults.maxTokens}` : ''}${workerDefaults && workerDefaults.effort ? ` · effort ${workerDefaults.effort}` : ''} · Token 预算 ${workerTokenBudget || '关闭'}`),
           ),
         ),
         h('div', { className: 'cdv-settings-card', 'data-tone': 'violet' },
